@@ -1327,6 +1327,20 @@ async def test_v2_github_document_and_wechat_mp_parsers(
     for var in ("ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"):
         monkeypatch.delenv(var, raising=False)
 
+    # HTTP is mocked below. Keep DNS deterministic on corporate and hosted CI networks
+    # while exercising the same URL and resolved-address checks as the production parser.
+    import asyncio
+    import socket
+    from app.core import net_guard
+
+    async def fixture_dns(host, port, **kwargs):
+        assert host in {"api.github.com", "github.com", "raw.githubusercontent.com",
+                        "mp.weixin.qq.com", "mmbiz.qpic.cn"}
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", 0))]
+
+    monkeypatch.setattr(net_guard, "_public_host_dns_cache", {})
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", fixture_dns)
+
     # 1. GitHub URL + Repo + Raw README + Release + Issue parsing
     assert parse_github_url("https://github.com/openai/openai-python") == {
         "owner": "openai",

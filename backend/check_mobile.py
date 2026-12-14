@@ -361,8 +361,10 @@ def verify(browser, url, screens, db_path, width=390, height=844):
         click("#feedList .feed-card")
         wait("!!state.currentDetailObj")
         click("#detailModal [data-study=single]")
-        wait("!!document.querySelector('#studyAnswer')")
-        assert page.locator("#studyCounter").inner_text() == "1 / 1"
+        # Wait for the single-card view and its counter together, including async modal transitions.
+        wait("""Study.isOpen() && !!document.querySelector('#studyModal #studyAnswer') &&
+                document.querySelector('#studyCounter')?.textContent.trim() === '1 / 1'""")
+        assert page.locator("#studyCounter").text_content().strip() == "1 / 1"
         page.keyboard.press("Escape")
         assert not page.evaluate("Study.isOpen()")
         with closing(sqlite3.connect(db_path, timeout=5)) as db:
