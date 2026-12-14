@@ -56,6 +56,10 @@ async def test_gateway_csp_and_private_health(edge):
     assert (await client.post("/api/v1/settings/session",params={"token":c.settings.access_token})).status_code==401
     with pytest.raises(RuntimeError):
         create_app(Settings(_env_file=None,echobox_edge=True))
+    with pytest.raises(RuntimeError):
+        create_app(Settings(_env_file=None,echobox_edge=True,
+                            access_token="change-me-to-a-strong-random-token",
+                            app_secret="change-me-to-a-32-char-random-secret"))
 
 
 async def test_media_server_expiry_and_rotation(edge):

@@ -27,6 +27,9 @@ object ServerTrust {
 
     fun valid(base: String): Boolean = base.isNotBlank() && parse(base) != null
 
+    fun isPlaceholder(base: String): Boolean =
+        parse(base)?.host?.equals("example.invalid", ignoreCase = true) == true
+
     fun sameOrigin(base: String, target: String): Boolean {
         val a = parse(base) ?: return false
         val b = target.toHttpUrlOrNull() ?: return false

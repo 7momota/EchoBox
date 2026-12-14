@@ -4,10 +4,10 @@ services:
       context: ./backend
       dockerfile: Dockerfile
       args:
-        INSTALL_PLAYWRIGHT: "true"
+        INSTALL_PLAYWRIGHT: "${INSTALL_PLAYWRIGHT:-true}"
         PIP_INDEX_URL: "${PIP_INDEX_URL:-}"
         PLAYWRIGHT_DOWNLOAD_HOST: "${PLAYWRIGHT_DOWNLOAD_HOST:-}"
-    container_name: echobox-backend
+    container_name: "${ECHOBOX_CONTAINER_NAME:-echobox-backend}"
     restart: unless-stopped
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--no-proxy-headers"]
     security_opt:

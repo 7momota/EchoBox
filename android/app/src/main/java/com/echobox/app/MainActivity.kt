@@ -456,6 +456,14 @@ class MainActivity : AppCompatActivity() {
         activeProfile = srv
         activeServerUrl = srv.baseUrl
         if (!isUnlocked) return
+        if (ServerTrust.isPlaceholder(srv.baseUrl)) {
+            pageReady = false
+            failedMainFrame = true
+            webView.visibility = View.INVISIBLE
+            progressBar.visibility = View.GONE
+            offlinePanel.setup()
+            return
+        }
         if (!ServerTrust.valid(srv.baseUrl)) {
             showNetworkFallback()
             Toast.makeText(this, "本服务器需要 HTTPS，请在设置中确认地址。原配置仍保留。", Toast.LENGTH_LONG).show()
@@ -786,6 +794,10 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val owner = store.getActiveServer()
+        if (ServerTrust.isPlaceholder(owner.baseUrl)) {
+            if (manual) Toast.makeText(this, "请先在设置中配置你的自托管 HTTPS 服务器", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (owner.accessToken.isBlank()) {
             if (manual) Toast.makeText(this, "请先登录再检查更新", Toast.LENGTH_SHORT).show()
             return

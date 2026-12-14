@@ -1,0 +1,57 @@
+name: Release Asset Verification
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to verify (e.g. v4.4.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify-release-apk:
+    name: Verify published APK checksum and signature
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Determine release tag
+        id: meta
+        env:
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${EVENT_TAG:-$INPUT_TAG}"
+          test -n "$TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Download release assets anonymously and verify SHA-256
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir -p /tmp/release-verify
+          cd /tmp/release-verify
+          APK="EchoBox-${TAG}.apk"
+          SUM="${APK}.sha256"
+          curl -fsSL "https://github.com/${REPO}/releases/download/${TAG}/${APK}" -o "$APK"
+          curl -fsSL "https://github.com/${REPO}/releases/download/${TAG}/${SUM}" -o "$SUM"
+          sha256sum -c "$SUM"
+
+      - name: Verify Android signing certificate and package metadata
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          cd /tmp/release-verify
+          APK="EchoBox-${TAG}.apk"
+          BUILD_TOOLS="$(find /usr/local/lib/android/sdk/build-tools -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)"
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK" | tee certs.txt
+          grep -qi "43292557561c1ca76257324b91d7648565d49c9dd5438702eaf8242ae9ae758f" certs.txt
+          "$BUILD_TOOLS/aapt" dump badging "$APK" | head -n 5 | tee badging.txt
+          grep -q "name='com.echobox.app'" badging.txt
+          VERSION="${TAG#v}"
+          grep -q "versionName='${VERSION}'" badging.txt

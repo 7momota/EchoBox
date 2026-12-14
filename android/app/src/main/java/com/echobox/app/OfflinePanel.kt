@@ -116,6 +116,19 @@ internal class OfflinePanel(
         return column
     }
 
+    fun setup() {
+        with(page(center = true)) {
+            panel(featured = true).apply {
+                line("✦   EchoBox     /     自托管首次配置", 14f, accent, true)
+                line("连接你的 EchoBox 服务器", 23f, bold = true, gap = 14)
+                line("开源版不绑定任何默认服务器。请先配置你自己的 HTTPS 地址与 ACCESS_TOKEN，凭据仅加密保存在本机。", 15f, muted, gap = 8)
+            }
+            action("配置自托管服务器", true, gap = 24, click = settings)
+            action("重新连接", click = retry)
+            action("离线阅读", click = read)
+        }
+    }
+
     fun connection() {
         with(page(center = true)) {
             panel(featured = true).apply {

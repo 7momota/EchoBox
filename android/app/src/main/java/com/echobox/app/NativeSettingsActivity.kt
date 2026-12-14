@@ -76,8 +76,13 @@ class NativeSettingsActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnSettingsBack).setOnClickListener { finish() }
 
         val active = store.getActiveServer()
-        etName.setText(active.name)
-        etUrl.setText(active.baseUrl)
+        if (ServerTrust.isPlaceholder(active.baseUrl)) {
+            etName.setText("")
+            etUrl.setText("")
+        } else {
+            etName.setText(active.name)
+            etUrl.setText(active.baseUrl)
+        }
         etToken.hint = if (active.accessToken.isNotBlank()) "已加密保存（留空保持不变）" else "填入 ACCESS_TOKEN"
 
         findViewById<Button>(R.id.btnSaveServer).setOnClickListener {
@@ -87,6 +92,10 @@ class NativeSettingsActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             val normalized = ServerConfigStore.normalizeBaseUrl(url)
+            if (ServerTrust.isPlaceholder(normalized)) {
+                Toast.makeText(this, "请将示例地址替换为你自己的 HTTPS 服务器地址", Toast.LENGTH_LONG).show()
+                return@setOnClickListener
+            }
             if (!ServerTrust.valid(normalized) || !store.storageAvailable) {
                 Toast.makeText(this, "请检查 HTTPS 地址及系统安全存储状态", Toast.LENGTH_LONG).show()
                 return@setOnClickListener
@@ -103,6 +112,10 @@ class NativeSettingsActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnTestServer).setOnClickListener {
             val url = etUrl.text.toString().trim().ifBlank { store.getActiveServer().baseUrl }
             val target = ServerConfigStore.normalizeBaseUrl(url)
+            if (ServerTrust.isPlaceholder(target)) {
+                Toast.makeText(this, "请先填写你自己的 HTTPS 服务器地址", Toast.LENGTH_LONG).show()
+                return@setOnClickListener
+            }
             val tok = etToken.text.toString().trim().ifBlank {
                 store.getServers().firstOrNull { it.baseUrl == target }?.accessToken.orEmpty()
             }

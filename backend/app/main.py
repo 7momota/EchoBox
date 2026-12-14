@@ -193,11 +193,15 @@ def build_container(settings: Settings) -> AppContainer:
     )
 
 
+_PLACEHOLDER_TOKENS = ("", "dev-access-token", "change-me-to-a-strong-random-token")
+_PLACEHOLDER_SECRETS = ("", "dev-app-secret-change-in-production", "change-me-to-a-32-char-random-secret")
+
+
 def create_app(custom_settings: Settings | None = None) -> FastAPI:
     settings = custom_settings or get_settings()
     if settings.echobox_edge and (
-        settings.access_token.strip() in ("", "dev-access-token") or
-        settings.app_secret.strip() in ("", "dev-app-secret-change-in-production")
+        settings.access_token.strip() in _PLACEHOLDER_TOKENS or
+        settings.app_secret.strip() in _PLACEHOLDER_SECRETS
     ):
         raise RuntimeError("请先为线上服务配置独立的 ACCESS_TOKEN 和 APP_SECRET")
     container = build_container(settings)
@@ -214,10 +218,10 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             logger.debug("Initial entity graph backfill skipped: %s", exc)
         await container.queue_worker.start()
         await container.digest_service.start_scheduler()
-        if settings.access_token.strip() == "dev-access-token":
-            logger.warning("SECURITY WARNING: ACCESS_TOKEN is still set to the default value; change it in .env!")
-        if settings.app_secret.strip() == "dev-app-secret-change-in-production":
-            logger.warning("SECURITY WARNING: APP_SECRET is still set to the default value; change it in .env!")
+        if settings.access_token.strip() in _PLACEHOLDER_TOKENS:
+            logger.warning("SECURITY WARNING: ACCESS_TOKEN is still set to a default/template value; change it in .env!")
+        if settings.app_secret.strip() in _PLACEHOLDER_SECRETS:
+            logger.warning("SECURITY WARNING: APP_SECRET is still set to a default/template value; change it in .env!")
         if container.settings_service.kf_gate.mode == "unrestricted":
             logger.warning(
                 "SECURITY NOTE: WeCom KF is enabled without WECOM_KF_ALLOWED_EXTERNAL_USERIDS allowlist."

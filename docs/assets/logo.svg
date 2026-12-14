@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="16 16 76 76" width="96" height="96" role="img" aria-label="EchoBox Logo">
+  <defs>
+    <linearGradient id="bg" x1="16" y1="16" x2="92" y2="92" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="62%" stop-color="#F7FAFF"/>
+      <stop offset="100%" stop-color="#E8F0FE"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="52" cy="55" r="35" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4285F4" stop-opacity="0.16"/>
+      <stop offset="60%" stop-color="#9B72CB" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#4285F4" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sp" x1="29" y1="30" x2="76" y2="80" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A73E8"/>
+      <stop offset="32%" stop-color="#4285F4"/>
+      <stop offset="68%" stop-color="#8B64E8"/>
+      <stop offset="100%" stop-color="#D96570"/>
+    </linearGradient>
+    <radialGradient id="sh" cx="49" cy="52" r="14" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.46"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="a1" x1="60" y1="34" x2="74" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A73E8"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="a2" x1="65" y1="28" x2="80" y2="43" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4285F4" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#22D3EE" stop-opacity="0.58"/>
+    </linearGradient>
+    <linearGradient id="sw" x1="28" y1="67" x2="41" y2="80" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8B64E8"/>
+      <stop offset="100%" stop-color="#D96570"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="76" height="76" rx="19" fill="url(#bg)"/>
+  <circle cx="52.5" cy="55.5" r="35" fill="url(#halo)"/>
+  <path d="M62.06,35.91 A21.8,21.8 0 0,1 72.09,45.94" fill="none" stroke="url(#a1)" stroke-width="3.6" stroke-linecap="round"/>
+  <path d="M66.70,30.90 A28.4,28.4 0 0,1 77.10,41.30" fill="none" stroke="url(#a2)" stroke-width="2.8" stroke-linecap="round"/>
+  <path d="M34.50,67.30 C34.69,70.15 37.85,73.31 40.70,73.50 C37.85,73.69 34.69,76.85 34.50,79.70 C34.31,76.85 31.15,73.69 28.30,73.50 C31.15,73.31 34.31,70.15 34.50,67.30 Z" fill="url(#sw)"/>
+  <path d="M52.50,30.00 C53.27,40.96 67.03,54.73 78.00,55.50 C67.03,56.27 53.27,70.03 52.50,81.00 C51.73,70.03 37.96,56.27 27.00,55.50 C37.96,54.73 51.73,40.96 52.50,30.00 Z" fill="url(#sp)"/>
+  <path d="M51.90,41.40 C52.30,47.61 59.19,54.49 65.40,54.90 C59.19,55.30 52.30,62.19 51.90,68.40 C51.49,62.19 44.61,55.30 38.40,54.90 C44.61,54.49 51.49,47.61 51.90,41.40 Z" fill="url(#sh)"/>
+</svg>

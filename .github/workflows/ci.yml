@@ -61,9 +61,9 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - name: Build the native app without release credentials
+      - name: Run unit tests and build the native app without release credentials
         run: |
-          sh ./gradlew --no-daemon :app:assembleDebug
+          sh ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug
           test -s app/build/outputs/apk/debug/app-debug.apk
 
   android-apk:
@@ -113,3 +113,32 @@ jobs:
         with:
           name: echobox-legacy-flutter-apk
           path: app/build/app/outputs/flutter-apk/app-release.apk
+
+  deploy-smoke:
+    name: One-click Docker Compose setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify setup.sh syntax and fresh Docker Compose deployment + idempotency
+        run: |
+          bash -n scripts/setup.sh
+          chmod +x scripts/setup.sh
+          ./scripts/setup.sh --skip-playwright --project-name ci-smoke --container-name echobox-ci-smoke --port 18080
+          curl -fsS http://127.0.0.1:18080/health | grep -q '"status":"ok"'
+          TOK="$(python3 -c 'import pathlib; print(dict(l.split("=",1) for l in pathlib.Path(".env").read_text().splitlines() if "=" in l and not l.startswith("#"))["ACCESS_TOKEN"])')"
+          SEC="$(python3 -c 'import pathlib; print(dict(l.split("=",1) for l in pathlib.Path(".env").read_text().splitlines() if "=" in l and not l.startswith("#"))["APP_SECRET"])')"
+          ITEM_ID="$(curl -fsS -X POST http://127.0.0.1:18080/api/v1/ingest \
+            -H "Authorization: Bearer $TOK" \
+            -H "Content-Type: application/json" \
+            -d '{"connector":"app_manual","raw_text":"CI setup smoke persistence check"}' \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["item_id"])')"
+          test -n "$ITEM_ID"
+          OUT2="$(./scripts/setup.sh --skip-playwright --project-name ci-smoke --container-name echobox-ci-smoke --port 18080)"
+          echo "$OUT2" | grep -qv "$TOK"
+          TOK2="$(python3 -c 'import pathlib; print(dict(l.split("=",1) for l in pathlib.Path(".env").read_text().splitlines() if "=" in l and not l.startswith("#"))["ACCESS_TOKEN"])')"
+          SEC2="$(python3 -c 'import pathlib; print(dict(l.split("=",1) for l in pathlib.Path(".env").read_text().splitlines() if "=" in l and not l.startswith("#"))["APP_SECRET"])')"
+          test "$TOK2" = "$TOK"
+          test "$SEC2" = "$SEC"
+          curl -fsS -H "Authorization: Bearer $TOK" http://127.0.0.1:18080/api/v1/items | grep -q "$ITEM_ID"
+          docker compose -p ci-smoke down -v

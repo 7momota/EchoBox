@@ -46,7 +46,6 @@ android/**/*.keystore
 .vscode/
 .DS_Store
 Thumbs.db
-
 .env.*
 !.env.example
 *.pem
@@ -58,4 +57,3 @@ Thumbs.db
 *.jks
 *.keystore
 *.log
-*.dpapi
