@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Subtle Ambient Gemini Halo -->
+    <path android:pathData="M52.5,20.5 A35,35 0 1,0 52.5,90.5 A35,35 0 1,0 52.5,20.5 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="52"
+                android:centerY="55"
+                android:gradientRadius="35"
+                android:type="radial">
+                <item android:color="#294285F4" android:offset="0.0" />
+                <item android:color="#0F9B72CB" android:offset="0.6" />
+                <item android:color="#004285F4" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Echo Inner Arc (NE) -->
+    <path
+        android:pathData="M62.06,35.91 A21.8,21.8 0 0,1 72.09,45.94"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.6">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:endX="74"
+                android:endY="48"
+                android:startX="60"
+                android:startY="34"
+                android:type="linear">
+                <item android:color="#FF1A73E8" android:offset="0.0" />
+                <item android:color="#FF06B6D4" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Echo Outer Arc (NE) -->
+    <path
+        android:pathData="M66.70,30.90 A28.4,28.4 0 0,1 77.10,41.30"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.8">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:endX="80"
+                android:endY="43"
+                android:startX="65"
+                android:startY="28"
+                android:type="linear">
+                <item android:color="#B84285F4" android:offset="0.0" />
+                <item android:color="#9422D3EE" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Companion Micro-Spark (SW) -->
+    <path android:pathData="M34.50,67.30 C34.69,70.15 37.85,73.31 40.70,73.50 C37.85,73.69 34.69,76.85 34.50,79.70 C34.31,76.85 31.15,73.69 28.30,73.50 C31.15,73.31 34.31,70.15 34.50,67.30 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="41"
+                android:endY="80"
+                android:startX="28"
+                android:startY="67"
+                android:type="linear">
+                <item android:color="#FF8B64E8" android:offset="0.0" />
+                <item android:color="#FFD96570" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Main Sculpted Gemini-Style Echo Spark -->
+    <path android:pathData="M52.50,30.00 C53.27,40.96 67.03,54.73 78.00,55.50 C67.03,56.27 53.27,70.03 52.50,81.00 C51.73,70.03 37.96,56.27 27.00,55.50 C37.96,54.73 51.73,40.96 52.50,30.00 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="76"
+                android:endY="80"
+                android:startX="29"
+                android:startY="30"
+                android:type="linear">
+                <item android:color="#FF1A73E8" android:offset="0.0" />
+                <item android:color="#FF4285F4" android:offset="0.32" />
+                <item android:color="#FF8B64E8" android:offset="0.68" />
+                <item android:color="#FFD96570" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Inner Luminous Prism Sheen -->
+    <path android:pathData="M51.90,41.40 C52.30,47.61 59.19,54.49 65.40,54.90 C59.19,55.30 52.30,62.19 51.90,68.40 C51.49,62.19 44.61,55.30 38.40,54.90 C44.61,54.49 51.49,47.61 51.90,41.40 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="49"
+                android:centerY="52"
+                android:gradientRadius="14"
+                android:type="radial">
+                <item android:color="#75FFFFFF" android:offset="0.0" />
+                <item android:color="#00FFFFFF" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

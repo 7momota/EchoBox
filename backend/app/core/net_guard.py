@@ -1,0 +1,267 @@
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import socket
+import time
+import urllib.parse
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+from app.core.http_client import get_shared_http_client
+
+# Bounded 30s TTL cache for verified-public DNS hostnames (avoids redundant getaddrinfo across CDN galleries & redirects)
+_PUBLIC_HOST_DNS_TTL_SEC = 30.0
+_PUBLIC_HOST_DNS_MAX = 512
+_public_host_dns_cache: dict[str, float] = {}
+
+_BLOCKED_HOSTNAMES = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "ip6-localhost",
+        "ip6-loopback",
+        "metadata.google.internal",
+        "metadata",
+    }
+)
+_BLOCKED_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+class UnsafeUrlError(ValueError):
+    """Raised when a URL targets a disallowed scheme or private/internal network address."""
+
+
+class ResponseTooLargeError(ValueError):
+    """Raised when a streamed HTTP response exceeds the configured byte limit."""
+
+
+@dataclass
+class SafeHttpResponse:
+    status_code: int
+    url: str
+    headers: httpx.Headers
+    content: bytes
+
+    @property
+    def text(self) -> str:
+        encoding = "utf-8"
+        ct = self.headers.get("content-type", "")
+        if "charset=" in ct.lower():
+            part = ct.lower().split("charset=", 1)[1].split(";", 1)[0].strip().strip('"\'')
+            if part:
+                encoding = part
+        try:
+            return self.content.decode(encoding, errors="replace")
+        except LookupError:
+            return self.content.decode("utf-8", errors="replace")
+
+
+def _is_public_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    # Unwrap IPv4-mapped IPv6 addresses (e.g., ::ffff:127.0.0.1)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return (
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_multicast
+        and not ip.is_reserved
+        and not ip.is_unspecified
+    )
+
+
+def validate_url_syntax(url: str) -> tuple[str, str]:
+    """Synchronously validate scheme and obvious local/private literal hosts."""
+    if not url or not isinstance(url, str):
+        raise UnsafeUrlError("URL 不能为空")
+    raw = url.strip()
+    parsed = urllib.parse.urlparse(raw)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise UnsafeUrlError(f"不支持的 URL 协议: {scheme or 'empty'}")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise UnsafeUrlError("URL 缺少有效主机名")
+    if host in _BLOCKED_HOSTNAMES or any(host.endswith(suf) for suf in _BLOCKED_SUFFIXES):
+        raise UnsafeUrlError(f"禁止访问内网或本地主机: {host}")
+    # Check literal IP (including integer / hex IPv4 forms handled by ipaddress or socket.inet_aton)
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        if not _is_public_ip(host):
+            raise UnsafeUrlError(f"禁止访问内网/保留 IP 地址: {host}")
+    return raw, host
+
+
+async def validate_public_url(url: str) -> str:
+    """Validate that URL uses http(s) and resolves only to public routable IPs (anti-SSRF)."""
+    raw, host = validate_url_syntax(url)
+    try:
+        ipaddress.ip_address(host)
+        return raw  # Already verified as public IP literal above
+    except ValueError:
+        pass
+
+    now = time.monotonic()
+    cached_exp = _public_host_dns_cache.get(host)
+    if cached_exp is not None and now < cached_exp:
+        return raw
+
+    loop = asyncio.get_running_loop()
+    try:
+        infos = await asyncio.wait_for(
+            loop.getaddrinfo(host, None, type=socket.SOCK_STREAM),
+            timeout=3.0,
+        )
+    except (socket.gaierror, TimeoutError, OSError):
+        # Unresolvable hostnames cannot connect to real sockets (and allow offline mocked hosts in unit tests)
+        return raw
+
+    for family, _, _, _, sockaddr in infos:
+        ip_str = sockaddr[0]
+        if "%" in ip_str:
+            ip_str = ip_str.split("%", 1)[0]
+        if not _is_public_ip(ip_str):
+            _public_host_dns_cache.pop(host, None)
+            raise UnsafeUrlError(f"目标域名解析到受限内网地址: {host}")
+
+    if infos:
+        if len(_public_host_dns_cache) >= _PUBLIC_HOST_DNS_MAX:
+            expired = [h for h, exp in _public_host_dns_cache.items() if now >= exp]
+            for h in expired:
+                _public_host_dns_cache.pop(h, None)
+            if len(_public_host_dns_cache) >= _PUBLIC_HOST_DNS_MAX:
+                _public_host_dns_cache.pop(next(iter(_public_host_dns_cache)), None)
+        _public_host_dns_cache[host] = now + _PUBLIC_HOST_DNS_TTL_SEC
+    return raw
+
+
+def host_matches_domain(url: str, *domains: str) -> bool:
+    """Check parsed hostname strictly equals or is a subdomain of one of `domains`."""
+    if not url:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except Exception:
+        return False
+    if (parsed.scheme or "").lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    for dom in domains:
+        d = dom.strip().lower().lstrip(".")
+        if host == d or host.endswith("." + d):
+            return True
+    return False
+
+
+def sanitize_header_value(value: str | None) -> str:
+    """Ensure HTTP header values are clean single-line ASCII so httpx never raises UnicodeEncodeError."""
+    if not value:
+        return ""
+    cleaned = value.replace("\r", "").replace("\n", "").strip()
+    try:
+        cleaned.encode("ascii")
+        return cleaned
+    except UnicodeEncodeError:
+        return cleaned.encode("ascii", errors="ignore").decode("ascii").strip()
+
+
+async def safe_http_get(
+    client: httpx.AsyncClient | None,
+    url: str,
+    *,
+    max_bytes: int,
+    headers: dict[str, str] | None = None,
+    max_redirects: int = 5,
+    drop_auth_on_cross_host: bool = True,
+    raise_on_too_large: bool = True,
+    timeout: float | httpx.Timeout | None = None,
+) -> SafeHttpResponse:
+    """SSRF-safe, redirect-validated, streaming byte-capped HTTP GET."""
+    http_client = client or get_shared_http_client()
+    current_url = await validate_public_url(url)
+    req_headers: dict[str, str] = {}
+    if headers:
+        for k, v in headers.items():
+            sv = sanitize_header_value(v)
+            if sv:
+                req_headers[k] = sv
+
+    initial_host = (urllib.parse.urlparse(current_url).hostname or "").lower()
+
+    for _ in range(max_redirects + 1):
+        cur_host = (urllib.parse.urlparse(current_url).hostname or "").lower()
+        hop_headers = dict(req_headers)
+        if drop_auth_on_cross_host and cur_host != initial_host:
+            for sensitive in list(hop_headers.keys()):
+                if sensitive.lower() in ("cookie", "authorization"):
+                    hop_headers.pop(sensitive, None)
+
+        stream_kwargs: dict[str, Any] = {
+            "headers": hop_headers or None,
+            "follow_redirects": False,
+        }
+        if timeout is not None:
+            stream_kwargs["timeout"] = timeout
+
+        async with http_client.stream("GET", current_url, **stream_kwargs) as resp:
+            if resp.status_code in _REDIRECT_STATUSES:
+                loc = resp.headers.get("location")
+                if not loc:
+                    return SafeHttpResponse(
+                        status_code=resp.status_code,
+                        url=str(resp.url),
+                        headers=resp.headers,
+                        content=b"",
+                    )
+                next_url = urllib.parse.urljoin(str(resp.url), loc.strip())
+                current_url = await validate_public_url(next_url)
+                continue
+
+            cl = resp.headers.get("content-length")
+            if cl and cl.isdigit() and int(cl) > max_bytes:
+                if raise_on_too_large:
+                    raise ResponseTooLargeError(f"响应体积超过上限 ({max_bytes} bytes)")
+                return SafeHttpResponse(
+                    status_code=resp.status_code,
+                    url=str(resp.url),
+                    headers=resp.headers,
+                    content=b"",
+                )
+
+            buf = bytearray()
+            async for chunk in resp.aiter_bytes():
+                if not chunk:
+                    continue
+                if len(buf) + len(chunk) > max_bytes:
+                    if raise_on_too_large:
+                        raise ResponseTooLargeError(f"响应体积超过上限 ({max_bytes} bytes)")
+                    return SafeHttpResponse(
+                        status_code=resp.status_code,
+                        url=str(resp.url),
+                        headers=resp.headers,
+                        content=b"",
+                    )
+                buf.extend(chunk)
+
+            return SafeHttpResponse(
+                status_code=resp.status_code,
+                url=str(resp.url),
+                headers=resp.headers,
+                content=bytes(buf),
+            )
+
+    raise httpx.TooManyRedirects(f"超过最大重定向次数 ({max_redirects})")

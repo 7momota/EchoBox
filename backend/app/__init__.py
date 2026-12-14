@@ -1,0 +1,1 @@
+"""EchoBox Backend Application."""

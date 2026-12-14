@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.EchoBox" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">#A8C7FA</item>
+        <item name="colorPrimaryVariant">#8AB4F8</item>
+        <item name="colorOnPrimary">#041E49</item>
+        <item name="colorSecondary">#C58AF9</item>
+        <item name="android:windowBackground">#131314</item>
+        <item name="android:statusBarColor">#131314</item>
+        <item name="android:navigationBarColor">#131314</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

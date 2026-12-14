@@ -1,0 +1,60 @@
+package com.echobox.app.data
+
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.AtomicFile
+import java.io.File
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/** Small read-only copies of the inbox and todos. Never used as a source of truth. */
+internal object PrivateSnapshots {
+    private const val KEY = "echobox_private_snapshots_1"
+    private const val LIMIT = 8 * 1024 * 1024
+
+    private fun secret(): SecretKey {
+        val keys = KeyStore.getInstance("AndroidKeyStore").also { it.load(null) }
+        (keys.getKey(KEY, null) as? SecretKey)?.let { return it }
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        generator.init(KeyGenParameterSpec.Builder(KEY,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256).build())
+        return generator.generateKey()
+    }
+
+    @Synchronized
+    fun save(root: File, name: String, content: String): Boolean = runCatching {
+        require(name.isNotEmpty() && content.length <= LIMIT)
+        val data = content.toByteArray(Charsets.UTF_8)
+        require(data.size <= LIMIT)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, secret())
+        cipher.updateAAD(name.toByteArray(Charsets.UTF_8))
+        val record = cipher.iv + cipher.doFinal(data)
+        val file = AtomicFile(File(root, "$name.sec"))
+        val out = file.startWrite()
+        try {
+            out.write(record)
+            file.finishWrite(out)
+        } catch (e: Exception) {
+            file.failWrite(out)
+            throw e
+        }
+        true
+    }.getOrDefault(false)
+
+    @Synchronized
+    fun read(root: File, name: String): String? = runCatching {
+        val record = AtomicFile(File(root, "$name.sec")).readFully()
+        require(record.size in 28..(LIMIT + 28))
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, secret(), GCMParameterSpec(128, record, 0, 12))
+        cipher.updateAAD(name.toByteArray(Charsets.UTF_8))
+        cipher.doFinal(record, 12, record.size - 12).toString(Charsets.UTF_8)
+    }.getOrNull()
+}

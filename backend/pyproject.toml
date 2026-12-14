@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "echobox-backend"
+version = "4.4.0"
+description = "Self-hosted Personal Intelligence OS — Multimodal AI Inbox, Quality Audit, Knowledge Graph, Decision Dossiers, Signal Radar & MCP Server"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "aiosqlite>=0.20.0",
+    "httpx[socks]>=0.27.2",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "cryptography>=43.0.0",
+    "Pillow>=10.4.0",
+    "trafilatura>=1.12.0",
+    "beautifulsoup4>=4.12.3",
+    "lxml>=5.3.0",
+    "jieba>=0.42.1",
+    "apscheduler>=3.10.4",
+    "python-multipart>=0.0.12",
+    "python-ulid>=2.7.0",
+    "openai>=1.55.0",
+    "pypdf>=5.0.0",
+    "python-docx>=1.1.0",
+]
+
+[project.optional-dependencies]
+playwright = [
+    "playwright>=1.48.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "respx>=0.21.1",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]
+
+[tool.setuptools.package-data]
+"app" = ["web/*.html", "web/*.css", "web/*.js"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

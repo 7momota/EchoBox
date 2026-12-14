@@ -1,0 +1,115 @@
+name: EchoBox CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Run pytest
+        run: pytest -v
+
+  mobile-web:
+    name: Mobile reading and study flows
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the browser test environment
+        run: |
+          python -m pip install -e ".[playwright]"
+          python -m playwright install --with-deps chromium
+      - name: Test reading, comparison, review and retry on synthetic data
+        run: python check_mobile.py
+
+  native-android:
+    name: Kotlin client debug build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Build the native app without release credentials
+        run: |
+          sh ./gradlew --no-daemon :app:assembleDebug
+          test -s app/build/outputs/apk/debug/app-debug.apk
+
+  android-apk:
+    name: Legacy Flutter client
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.24.5"
+          channel: stable
+          cache: true
+      - name: Bootstrap missing Android Gradle wrapper
+        run: |
+          if [ ! -f android/gradlew ]; then
+            flutter create . --platforms=android --org com.echobox --project-name echobox_app
+            rm -f test/widget_test.dart
+            git checkout -- \
+              pubspec.yaml \
+              lib/main.dart \
+              android/settings.gradle \
+              android/build.gradle \
+              android/gradle.properties \
+              android/gradle/wrapper/gradle-wrapper.properties \
+              android/app/build.gradle \
+              android/app/src/main/AndroidManifest.xml \
+              android/app/src/main/res/values/styles.xml \
+              android/app/src/main/kotlin/com/echobox/app/MainActivity.kt
+            chmod +x android/gradlew
+          fi
+      - name: Flutter pub get, analyze & test
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+      - name: Build Android Release APK
+        run: flutter build apk --release
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: echobox-legacy-flutter-apk
+          path: app/build/app/outputs/flutter-apk/app-release.apk

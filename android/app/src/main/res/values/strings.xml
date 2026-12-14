@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">EchoBox</string>
+    <string name="sc_ingest_short">随手投递</string>
+    <string name="sc_ingest_long">⚡ 随手投递链接或想法</string>
+    <string name="sc_voice_short">语音速记</string>
+    <string name="sc_voice_long">🎙️ 语音速记自动提待办</string>
+    <string name="sc_kb_short">问知识库</string>
+    <string name="sc_kb_long">🧠 问我的全部知识库</string>
+    <string name="sc_todos_short">今日待办</string>
+    <string name="sc_todos_long">✅ 查看今日待办清单</string>
+    <string name="widget_description">展示今日待办（可勾选）与快捷投递、语音速记入口</string>
+</resources>

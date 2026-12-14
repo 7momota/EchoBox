@@ -1,0 +1,6 @@
+include: package:flutter_lints/flutter_lints.yaml
+
+linter:
+  rules:
+    prefer_const_constructors: false
+    avoid_print: true

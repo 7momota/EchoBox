@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="sc_ingest"
+        android:enabled="true"
+        android:icon="@drawable/ic_sc_ingest"
+        android:shortcutShortLabel="@string/sc_ingest_short"
+        android:shortcutLongLabel="@string/sc_ingest_long">
+        <intent
+            android:action="com.echobox.app.SHORTCUT"
+            android:targetPackage="com.echobox.app"
+            android:targetClass="com.echobox.app.MainActivity">
+            <extra android:name="extra_tab" android:value="ingest" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="sc_voice"
+        android:enabled="true"
+        android:icon="@drawable/ic_sc_voice"
+        android:shortcutShortLabel="@string/sc_voice_short"
+        android:shortcutLongLabel="@string/sc_voice_long">
+        <intent
+            android:action="com.echobox.app.SHORTCUT"
+            android:targetPackage="com.echobox.app"
+            android:targetClass="com.echobox.app.MainActivity">
+            <extra android:name="extra_tab" android:value="voice" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="sc_kb"
+        android:enabled="true"
+        android:icon="@drawable/ic_sc_kb"
+        android:shortcutShortLabel="@string/sc_kb_short"
+        android:shortcutLongLabel="@string/sc_kb_long">
+        <intent
+            android:action="com.echobox.app.SHORTCUT"
+            android:targetPackage="com.echobox.app"
+            android:targetClass="com.echobox.app.MainActivity">
+            <extra android:name="extra_tab" android:value="kb" />
+        </intent>
+    </shortcut>
+    <shortcut
+        android:shortcutId="sc_todos"
+        android:enabled="true"
+        android:icon="@drawable/ic_sc_todos"
+        android:shortcutShortLabel="@string/sc_todos_short"
+        android:shortcutLongLabel="@string/sc_todos_long">
+        <intent
+            android:action="com.echobox.app.SHORTCUT"
+            android:targetPackage="com.echobox.app"
+            android:targetClass="com.echobox.app.MainActivity">
+            <extra android:name="extra_tab" android:value="todos" />
+        </intent>
+    </shortcut>
+</shortcuts>

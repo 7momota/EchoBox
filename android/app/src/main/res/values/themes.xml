@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.EchoBox" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/eb_primary</item>
+        <item name="colorPrimaryVariant">@color/eb_primary_dark</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondary">@color/eb_accent</item>
+        <item name="android:windowBackground">@color/eb_card</item>
+        <item name="android:statusBarColor">@color/eb_card</item>
+        <item name="android:navigationBarColor">@color/eb_bg</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+
+    <style name="Theme.EchoBox.TranslucentBottomSheet" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/eb_primary</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">#66000000</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>

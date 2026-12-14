@@ -1,0 +1,15 @@
+# Caddy 反向代理示例（自动申请并续期免费 Let's Encrypt HTTPS 证书）
+# 使用方式：把 echobox.yourdomain.com 替换为你的真实域名
+
+echobox.yourdomain.com {
+    # 用于企业微信「可信域名」校验：将企微下载的 WW_verify_xxxx.txt 放到 /srv/wecom-verify/ 目录即可
+    handle /WW_verify_*.txt {
+        root * /srv/wecom-verify
+        file_server
+    }
+
+    # 其余所有请求转发到 Docker 内的 EchoBox 后端
+    handle {
+        reverse_proxy 127.0.0.1:8000
+    }
+}
