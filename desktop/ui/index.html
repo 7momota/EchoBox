@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EchoBox · 服务器与多端同步设置</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="wrap">
+    <section class="hero">
+      <div class="hero-icon" aria-hidden="true">
+        <svg width="36" height="36" viewBox="16 16 76 76" xmlns="http://www.w3.org/2000/svg">
+          <path d="M52.5,30 C53.3,41 67,54.7 78,55.5 C67,56.3 53.3,70 52.5,81 C51.7,70 38,56.3 27,55.5 C38,54.7 51.7,41 52.5,30 Z" fill="#1A73E8"/>
+          <path d="M62.1,35.9 A21.8,21.8 0 0,1 72.1,45.9" fill="none" stroke="#06B6D4" stroke-width="4.2" stroke-linecap="round"/>
+          <path d="M34.5,67.3 C34.7,70.2 37.9,73.3 40.7,73.5 C37.9,73.7 34.7,76.8 34.5,79.7 C34.3,76.8 31.1,73.7 28.3,73.5 C31.1,73.3 34.3,70.2 34.5,67.3 Z" fill="#8B64E8"/>
+        </svg>
+      </div>
+      <div>
+        <h1>EchoBox 桌面客户端</h1>
+        <p>电脑与 Android 手机连接同一自托管服务器，收藏、研读、长期问题与待办实时双向同步。</p>
+        <div class="badge-row">
+          <span class="badge" id="badgeVersion">v4.4.0</span>
+          <span class="badge" id="badgeHotkey">全局速记：Ctrl+Shift+E</span>
+          <span class="badge">DPAPI 本机加密存储</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">
+        <span>🌐 连接服务器（与手机端同步）</span>
+        <button type="button" class="btn btn-ghost" id="btnFillLocal" style="padding:5px 11px;font-size:12px;">填入本机 127.0.0.1:8000</button>
+      </div>
+
+      <div class="sync-tip">
+        <strong>如何与 Android 手机实时同步？</strong><br />
+        只需在下方填入与手机端<strong>完全相同的 HTTPS 服务器地址</strong>和 <code>ACCESS_TOKEN</code>。手机系统分享的内容会毫秒级出现在电脑大屏，电脑按 <code id="inlineHotkey">Ctrl+Shift+E</code> 速记的链接也会立刻同步到手机。
+      </div>
+
+      <div class="field">
+        <label for="inName">服务器名称（可选，方便区分多台设备）</label>
+        <input class="input" id="inName" type="text" placeholder="例如：我的云服务器（与手机同步）/ 家里 NAS" />
+      </div>
+
+      <div class="field">
+        <label for="inUrl">服务器地址（远程需 https://，本机可用 http://127.0.0.1:8000）</label>
+        <input class="input" id="inUrl" type="url" placeholder="https://echobox.yourdomain.com" />
+      </div>
+
+      <div class="field">
+        <label for="inToken">ACCESS_TOKEN（使用 Windows DPAPI 加密保存在本机）</label>
+        <input class="input" id="inToken" type="password" placeholder="粘贴 .env 中的 ACCESS_TOKEN（修改名称时留空保持不变）" autocomplete="off" />
+      </div>
+
+      <div class="btn-row">
+        <button type="button" class="btn btn-primary" id="btnSaveConnect">保存并进入 EchoBox</button>
+        <button type="button" class="btn" id="btnTest">测试连接</button>
+        <button type="button" class="btn btn-ghost" id="btnOpenWorkspace" style="display:none;">直接返回主窗口</button>
+      </div>
+
+      <div class="status" id="statusBox" role="status"></div>
+    </section>
+
+    <section class="card" id="savedCard" style="display:none;">
+      <div class="card-title">
+        <span>🔁 已保存的服务器（一键切换）</span>
+      </div>
+      <div class="srv-list" id="serverList"></div>
+    </section>
+
+    <section class="card">
+      <div class="toggle-row">
+        <div>
+          <strong>开机自动启动（最小化到右下角系统托盘）</strong>
+          <div style="font-size:12px;color:var(--muted);">无需管理员权限，后台驻留随时按全局快捷键收藏剪贴板</div>
+        </div>
+        <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" id="chkAutostart" />
+          <span id="lblAutostart" style="font-size:12.5px;">已关闭</span>
+        </label>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>提示：点击窗口关闭会驻留到右下角托盘，右键托盘可随时切换服务器或退出。</span>
+      <button type="button" class="link-btn" id="btnOpenDocs">查看部署与同步文档</button>
+    </footer>
+  </div>
+
+  <script src="settings.js"></script>
+</body>
+</html>

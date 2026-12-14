@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EchoBox · 快速收藏</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="quick-wrap">
+    <div class="quick-head">
+      <h2>⚡ 快速收藏到 EchoBox</h2>
+      <span class="quick-hint">Ctrl+Enter 发送 · Esc 收起</span>
+    </div>
+
+    <div class="field">
+      <textarea class="textarea" id="qText" placeholder="粘贴小黑盒 / B站 / 网页链接，或直接记一条灵感..."></textarea>
+    </div>
+
+    <div class="field">
+      <input class="input" id="qNote" type="text" placeholder="顺手加一句批注（选填，例如：618 蹲这块显卡）" />
+    </div>
+
+    <div class="btn-row" style="justify-content:space-between;align-items:center;">
+      <button type="button" class="btn btn-ghost" id="btnGrabClip" style="padding:7px 12px;font-size:12.5px;">📋 读取剪贴板</button>
+      <div style="display:flex;gap:8px;">
+        <button type="button" class="btn" id="btnCancel">取消</button>
+        <button type="button" class="btn btn-primary" id="btnSend">收藏并同步</button>
+      </div>
+    </div>
+
+    <div class="status" id="qStatus" role="status"></div>
+  </div>
+
+  <script src="quick.js"></script>
+</body>
+</html>

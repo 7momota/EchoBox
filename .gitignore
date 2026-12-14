@@ -41,6 +41,11 @@ android/.kotlin/
 android/**/*.jks
 android/**/*.keystore
 
+# Desktop (Tauri / Rust)
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+dist-desktop/
+
 # IDE & OS
 .idea/
 .vscode/

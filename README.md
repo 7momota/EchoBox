@@ -24,7 +24,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/7momota/EchoBox/releases/latest"><strong>📥 下载 Android 客户端</strong></a>
+    <a href="https://github.com/7momota/EchoBox/releases/latest"><strong>📥 下载 Android / Windows 客户端</strong></a>
     &nbsp;·&nbsp;
     <a href="#quick-start"><strong>🚀 一键部署</strong></a>
     &nbsp;·&nbsp;
@@ -78,7 +78,16 @@
 > [!NOTE]
 > 公开正式版不包含任何默认云端服务器（示例地址为 `https://example.invalid:8000`）。已有旧版若保存了自定义 HTTP 地址，升级后会保留供手动修改为 HTTPS。
 
-### 2. 一键自托管后端（推荐 Docker Compose）
+### 2. Windows 桌面客户端（免安装绿色便携版 · 与手机实时同步）
+
+| 项目 | 说明 |
+| --- | --- |
+| **下载入口** | [GitHub Releases 最新正式版](https://github.com/7momota/EchoBox/releases/latest)（`EchoBox-Desktop-v4.4.0-windows-x64.zip` 及 `.sha256`） |
+| **系统要求** | Windows 10 / 11 (x64)，基于原生 WebView2，**解压双击 `EchoBox.exe` 即用**（无需装 Python / Node） |
+| **与手机实时同步** | 填入与 Android 客户端**完全相同的服务器 HTTPS 地址与 `ACCESS_TOKEN`**，收藏、研读、长期问题与待办实时双向同步 |
+| **原生效率特性** | 全局快捷键 `Ctrl+Shift+E` 呼出悬浮速记与剪贴板一键收藏、系统托盘驻留、多服务器切换、免管理员开机自启、Windows DPAPI 本机加密存储凭据 |
+
+### 3. 一键自托管后端（推荐 Docker Compose）
 
 **依赖要求**：Git、Docker Engine 或 Docker Desktop、Docker Compose v2（`docker compose version`）。
 
@@ -113,7 +122,7 @@ curl -s http://127.0.0.1:8000/health
 # 返回包含 "status":"ok" 与 "version":"4.4.0" 即部署成功
 ```
 
-### 3. 配置 HTTPS 反向代理（供 Android 手机访问）
+### 4. 配置 HTTPS 反向代理（供 Android 手机与 PC 远程同步访问）
 
 Docker Compose 默认仅监听本机回环地址 `127.0.0.1:8000`。**手机上的 `127.0.0.1` 指向手机自身**，供 Android 客户端或远程浏览器访问时，请使用 [Caddy](deploy/Caddyfile.example) 或 [Nginx](deploy/nginx.conf.example) 配置受信任 HTTPS 域名，并在 `.env` 中开启 `ECHOBOX_EDGE=true`。
 
@@ -264,6 +273,7 @@ EchoBox/
 │   ├── tests/                    # pytest 全链路测试套件
 │   └── check_mobile.py           # Playwright 多视口（320/390/430/1366）端到端验收脚本
 ├── android/                      # 当前正式 Android 客户端（Kotlin + 原生分享/离线/安全存储）
+├── desktop/                      # Windows 原生桌面客户端（Rust + Tauri v2 + WebView2，与手机实时同步）
 ├── app/                          # 早期 Flutter 客户端（仅保留兼容参考）
 └── docs/                         # 使用指南、部署运维、截图资源、企微教程与插件开发文档
 ```

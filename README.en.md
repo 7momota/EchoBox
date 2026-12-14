@@ -24,7 +24,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/7momota/EchoBox/releases/latest"><strong>📥 Download Android</strong></a>
+    <a href="https://github.com/7momota/EchoBox/releases/latest"><strong>📥 Download Android / Windows</strong></a>
     &nbsp;·&nbsp;
     <a href="#quick-start"><strong>🚀 One-Click Deploy</strong></a>
     &nbsp;·&nbsp;
@@ -78,7 +78,16 @@ Read the full illustrated walkthrough in [docs/GUIDE.en.md](docs/GUIDE.en.md).
 > [!NOTE]
 > The public release APK ships with no hosted backend (placeholder host: `https://example.invalid:8000`). Existing installations with legacy custom HTTP addresses keep those entries editable so you can switch them to HTTPS.
 
-### 2. One-Click Self-Hosted Server (Docker Compose Recommended)
+### 2. Windows Desktop Client (Portable · Real-Time Sync with Android)
+
+| Item | Details |
+| --- | --- |
+| **Download** | [GitHub Releases (Latest)](https://github.com/7momota/EchoBox/releases/latest) — `EchoBox-Desktop-v4.4.0-windows-x64.zip` and `.sha256` |
+| **System & Setup** | Windows 10 / 11 (x64), native WebView2; **extract and double-click `EchoBox.exe`** (no Python or Node required) |
+| **Mobile Sync** | Enter the **same EchoBox HTTPS server URL and `ACCESS_TOKEN`** used on Android for real-time two-way sync |
+| **Native Features** | Global `Ctrl+Shift+E` floating quick-capture & clipboard saver, system tray residency, multi-server switcher, non-admin auto-start, and Windows DPAPI encrypted credential storage |
+
+### 3. One-Click Self-Hosted Server (Docker Compose Recommended)
 
 **Prerequisites**: Git, Docker Engine or Docker Desktop, and Docker Compose v2 (`docker compose version`).
 
@@ -113,7 +122,7 @@ curl -s http://127.0.0.1:8000/health
 # Expect JSON containing "status":"ok" and "version":"4.4.0"
 ```
 
-### 3. Trusted HTTPS Reverse Proxy (Required for Android)
+### 4. Trusted HTTPS Reverse Proxy (Required for Android & Remote Sync)
 
 Docker Compose binds only to `127.0.0.1:8000` on the host. **On an Android phone, `127.0.0.1` points to the phone itself.** Before connecting the Android app or accessing EchoBox remotely, place [Caddy](deploy/Caddyfile.example) or [Nginx](deploy/nginx.conf.example) in front with a trusted TLS certificate and set `ECHOBOX_EDGE=true` in `.env`.
 
@@ -264,6 +273,7 @@ EchoBox/
 │   ├── tests/                    # pytest end-to-end test suite
 │   └── check_mobile.py           # Multi-viewport Playwright verification (320/390/430/1366)
 ├── android/                      # Official Android client (Kotlin + WebView + Native tools)
+├── desktop/                      # Official Windows desktop client (Rust + Tauri v2 + WebView2)
 ├── app/                          # Legacy Flutter client (kept for reference)
 └── docs/                         # Guides, deployment docs, screenshots & plugin docs
 ```
