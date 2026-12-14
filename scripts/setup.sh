@@ -329,7 +329,7 @@ if [[ "$HEALTH_OK" != "true" ]]; then
 fi
 
 log "EchoBox is healthy and ready!"
-printf '\n------------------------------------------------------------\n'
+printf '\n%s\n' '------------------------------------------------------------'
 printf ' Web Console (local):  http://127.0.0.1:%s/\n' "$EFFECTIVE_PORT"
 printf ' Health Check:         http://127.0.0.1:%s/health\n' "$EFFECTIVE_PORT"
 printf ' Data Directory:       %s\n' "$DATA_DIR"
@@ -342,4 +342,4 @@ fi
 printf '\n Android tip: 127.0.0.1 on a phone points to the phone itself.\n'
 printf ' Configure a trusted HTTPS reverse proxy (Caddy/Nginx) before\n'
 printf ' connecting the Android app. See docs/DEPLOYMENT.md.\n'
-printf '------------------------------------------------------------\n'
+printf '%s\n' '------------------------------------------------------------'
