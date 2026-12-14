@@ -50,7 +50,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "4.4.0"
+APP_VERSION = "4.4.1"
 
 _GZIP_BYPASS_PREFIXES = (
     "/api/v1/media/",

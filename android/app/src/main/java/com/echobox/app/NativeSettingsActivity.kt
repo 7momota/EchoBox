@@ -128,6 +128,48 @@ class NativeSettingsActivity : AppCompatActivity() {
             }
         }
 
+        val etPairCode = findViewById<EditText>(R.id.etPairCode)
+        etPairCode.isSaveEnabled = false
+        etPairCode.importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO
+        val btnClaimPair = findViewById<Button>(R.id.btnClaimPairCode)
+        btnClaimPair.setOnClickListener {
+            val url = etUrl.text.toString().trim()
+            val code = etPairCode.text.toString().trim()
+            if (url.isBlank()) {
+                Toast.makeText(this, "请先在上方填写你的 HTTPS 服务器地址", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val normalized = ServerConfigStore.normalizeBaseUrl(url)
+            if (ServerTrust.isPlaceholder(normalized) || !ServerTrust.valid(normalized)) {
+                Toast.makeText(this, "请填写你自己的受信任 HTTPS 服务器地址", Toast.LENGTH_LONG).show()
+                return@setOnClickListener
+            }
+            if (code.length < 4) {
+                Toast.makeText(this, "请填写电脑/网页生成的 8 位配对码", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            btnClaimPair.isEnabled = false
+            Toast.makeText(this, "正在用配对码获取访问密钥...", Toast.LENGTH_SHORT).show()
+            lifecycleScope.launch(Dispatchers.IO) {
+                val (ok, result) = api.claimPairCode(normalized, code)
+                withContext(Dispatchers.Main) {
+                    btnClaimPair.isEnabled = true
+                    if (ok && store.storageAvailable) {
+                        store.upsertAndActivateServer(etName.text.toString(), normalized, result)
+                        etUrl.setText(normalized)
+                        etToken.setText("")
+                        etPairCode.setText("")
+                        EchoBoxWidgetProvider.requestRefresh(applicationContext)
+                        Toast.makeText(this@NativeSettingsActivity, "✅ 配对成功，密钥已加密保存！", Toast.LENGTH_SHORT).show()
+                        setResult(RESULT_OK)
+                        finish()
+                    } else {
+                        Toast.makeText(this@NativeSettingsActivity, "❌ $result", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+
         findViewById<SwitchMaterial>(R.id.swClipboardHints).apply {
             isChecked = store.clipboardHints
             setOnCheckedChangeListener { _, checked ->

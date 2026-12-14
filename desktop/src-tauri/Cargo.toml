@@ -1,6 +1,6 @@
 [package]
 name = "echobox-desktop"
-version = "4.4.0"
+version = "4.4.1"
 description = "EchoBox Desktop — Lightweight self-hosted AI research & reading client with mobile sync"
 authors = ["7momota"]
 license = "MIT"

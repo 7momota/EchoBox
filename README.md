@@ -70,10 +70,10 @@
 
 | 项目 | 说明 |
 | --- | --- |
-| **下载入口** | [GitHub Releases 最新正式版](https://github.com/7momota/EchoBox/releases/latest)（含 `EchoBox-v4.4.0.apk` 与 `.sha256` 校验文件） |
+| **下载入口** | [GitHub Releases 最新正式版](https://github.com/7momota/EchoBox/releases/latest)（含 `EchoBox-v4.4.1.apk` 与 `.sha256` 校验文件） |
 | **包名与系统要求** | `com.echobox.app` · Android 8.0（API 26）及以上 |
-| **连接方式** | 首次打开引导填入你自己的**受信任 HTTPS 服务器地址**与 `ACCESS_TOKEN`（强制 HTTPS，不支持跳过证书校验） |
-| **校验下载包** | Linux/macOS：`sha256sum -c EchoBox-v4.4.0.apk.sha256`；Windows：`Get-FileHash EchoBox-v4.4.0.apk -Algorithm SHA256` |
+| **连接方式** | 首次打开引导填入你自己的**受信任 HTTPS 服务器地址**，支持直接用电脑/网页生成的 **8 位一次性配对码**一键获取密钥（或手填 `ACCESS_TOKEN`），强制 HTTPS 校验 |
+| **校验下载包** | Linux/macOS：`sha256sum -c EchoBox-v4.4.1.apk.sha256`；Windows：`Get-FileHash EchoBox-v4.4.1.apk -Algorithm SHA256` |
 
 > [!NOTE]
 > 公开正式版不包含任何默认云端服务器（示例地址为 `https://example.invalid:8000`）。已有旧版若保存了自定义 HTTP 地址，升级后会保留供手动修改为 HTTPS。
@@ -82,9 +82,9 @@
 
 | 项目 | 说明 |
 | --- | --- |
-| **下载入口** | [GitHub Releases 最新正式版](https://github.com/7momota/EchoBox/releases/latest)（`EchoBox-Desktop-v4.4.0-windows-x64.zip` 及 `.sha256`） |
+| **下载入口** | [GitHub Releases 最新正式版](https://github.com/7momota/EchoBox/releases/latest)（`EchoBox-Desktop-v4.4.1-windows-x64.zip` 及 `.sha256`） |
 | **系统要求** | Windows 10 / 11 (x64)，基于原生 WebView2，**解压双击 `EchoBox.exe` 即用**（无需装 Python / Node） |
-| **与手机实时同步** | 填入与 Android 客户端**完全相同的服务器 HTTPS 地址与 `ACCESS_TOKEN`**，收藏、研读、长期问题与待办实时双向同步 |
+| **与手机实时同步** | 支持 **8 位一次性配对码**（手机/网页「设置 → 生成配对码」）、**拖拽导入本机 `.env`** 或手动填入 `ACCESS_TOKEN`，收藏、研读、长期问题与待办实时双向同步 |
 | **原生效率特性** | 全局快捷键 `Ctrl+Shift+E` 呼出悬浮速记与剪贴板一键收藏、系统托盘驻留、多服务器切换、免管理员开机自启、Windows DPAPI 本机加密存储凭据 |
 
 ### 3. 一键自托管后端（推荐 Docker Compose）

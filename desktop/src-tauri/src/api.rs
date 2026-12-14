@@ -27,7 +27,7 @@ fn build_client() -> Result<reqwest::Client, String> {
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
-        .user_agent("EchoBoxDesktop/4.4.0")
+        .user_agent("EchoBoxDesktop/4.4.1")
         .build()
         .map_err(|e| format!("初始化网络客户端失败: {e}"))
 }

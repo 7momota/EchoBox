@@ -112,6 +112,33 @@ class EchoBoxApiClient(
         }
     }
 
+    fun claimPairCode(baseUrl: String, rawCode: String): Pair<Boolean, String> {
+        val cleanBase = ServerConfigStore.normalizeBaseUrl(baseUrl)
+        if (ServerTrust.isPlaceholder(cleanBase) || !ServerTrust.valid(cleanBase)) {
+            return false to "请先填写你自己的受信任 HTTPS 服务器地址"
+        }
+        val code = rawCode.trim()
+        if (code.length < 4) return false to "请填写 8 位配对码（例如 K7M9-P2QX）"
+        return try {
+            val body = JSONObject().put("code", code).toString().toRequestBody(jsonMedia)
+            val req = Request.Builder()
+                .url(ServerTrust.apiUrl(cleanBase, "/api/v1/settings/pair/claim"))
+                .post(body)
+                .build()
+            http.newCall(req).execute().use { resp ->
+                val txt = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return false to parseError(txt, "配对码无效或已过期，请在电脑/网页端重新生成")
+                }
+                val token = JSONObject(txt).optString("access_token", "").trim()
+                if (token.isBlank()) return false to "服务器未返回有效访问密钥"
+                true to token
+            }
+        } catch (e: Exception) {
+            false to "配对请求失败：${e.message}"
+        }
+    }
+
     fun ingestTextOrUrl(
         rawText: String,
         userNote: String = "",

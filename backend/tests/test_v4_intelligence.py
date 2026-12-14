@@ -129,7 +129,7 @@ def test_v4_health_etag_gzip_and_security_headers(tmp_path: Path) -> None:
         h = client.get("/health")
         assert h.status_code == 200
         data = h.json()
-        assert data["version"] == "4.4.0"
+        assert data["version"] == "4.4.1"
         assert data["worker_concurrency"] == 3
         assert data["mcp_enabled"] is True
         assert data["radar_enabled"] is True

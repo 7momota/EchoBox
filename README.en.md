@@ -70,10 +70,10 @@ Read the full illustrated walkthrough in [docs/GUIDE.en.md](docs/GUIDE.en.md).
 
 | Item | Details |
 | --- | --- |
-| **Download** | [GitHub Releases (Latest)](https://github.com/7momota/EchoBox/releases/latest) — includes `EchoBox-v4.4.0.apk` and `.sha256` checksum |
+| **Download** | [GitHub Releases (Latest)](https://github.com/7momota/EchoBox/releases/latest) — includes `EchoBox-v4.4.1.apk` and `.sha256` checksum |
 | **Package & OS** | `com.echobox.app` · Android 8.0 (API 26) or newer |
-| **Server Setup** | First launch guides you to configure your own **trusted HTTPS server URL** and `ACCESS_TOKEN` (strict TLS verification; no insecure bypass) |
-| **Verify Checksum** | Linux/macOS: `sha256sum -c EchoBox-v4.4.0.apk.sha256` · Windows: `Get-FileHash EchoBox-v4.4.0.apk -Algorithm SHA256` |
+| **Server Setup** | First launch guides you to enter your **trusted HTTPS server URL** and either pair with a **one-time 8-char code** from Web/PC or enter `ACCESS_TOKEN` (strict TLS verification) |
+| **Verify Checksum** | Linux/macOS: `sha256sum -c EchoBox-v4.4.1.apk.sha256` · Windows: `Get-FileHash EchoBox-v4.4.1.apk -Algorithm SHA256` |
 
 > [!NOTE]
 > The public release APK ships with no hosted backend (placeholder host: `https://example.invalid:8000`). Existing installations with legacy custom HTTP addresses keep those entries editable so you can switch them to HTTPS.
@@ -82,9 +82,9 @@ Read the full illustrated walkthrough in [docs/GUIDE.en.md](docs/GUIDE.en.md).
 
 | Item | Details |
 | --- | --- |
-| **Download** | [GitHub Releases (Latest)](https://github.com/7momota/EchoBox/releases/latest) — `EchoBox-Desktop-v4.4.0-windows-x64.zip` and `.sha256` |
+| **Download** | [GitHub Releases (Latest)](https://github.com/7momota/EchoBox/releases/latest) — `EchoBox-Desktop-v4.4.1-windows-x64.zip` and `.sha256` |
 | **System & Setup** | Windows 10 / 11 (x64), native WebView2; **extract and double-click `EchoBox.exe`** (no Python or Node required) |
-| **Mobile Sync** | Enter the **same EchoBox HTTPS server URL and `ACCESS_TOKEN`** used on Android for real-time two-way sync |
+| **Mobile Sync** | Pair via a **one-time 8-char code** from Android/Web, drag-and-drop a local `.env`, or enter `ACCESS_TOKEN` manually for real-time two-way sync |
 | **Native Features** | Global `Ctrl+Shift+E` floating quick-capture & clipboard saver, system tray residency, multi-server switcher, non-admin auto-start, and Windows DPAPI encrypted credential storage |
 
 ### 3. One-Click Self-Hosted Server (Docker Compose Recommended)
