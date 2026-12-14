@@ -15,8 +15,8 @@ use tauri::webview::PageLoadEvent;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use url::Url;
 
-use crate::api::{quick_ingest, test_connection, ConnectionCheckResult, QuickIngestResult};
-use crate::config::{default_config_path, same_origin, ConfigStore, PublicServer};
+use crate::api::{claim_pair_code, quick_ingest, test_connection, ConnectionCheckResult, QuickIngestResult};
+use crate::config::{default_config_path, parse_env_file_content, same_origin, ConfigStore, PublicServer};
 use crate::win_native::{
     get_autostart_enabled, read_clipboard_text, set_autostart_enabled, spawn_global_hotkey_listener,
 };
@@ -186,6 +186,58 @@ async fn save_and_connect_server(
 }
 
 #[tauri::command]
+async fn pair_and_connect_server(
+    name: String,
+    url: String,
+    code: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ConnectionCheckResult, String> {
+    let (clean_url, token) = claim_pair_code(&url, &code).await?;
+    let check = test_connection(&clean_url, &token).await;
+    if !check.ok {
+        return Ok(check);
+    }
+    state.store.upsert_and_activate(&name, &clean_url, &token)?;
+    open_or_reload_workspace(&app)?;
+    Ok(check)
+}
+
+#[tauri::command]
+async fn import_env_and_connect(
+    env_text: String,
+    custom_url: String,
+    name: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ConnectionCheckResult, String> {
+    let (port, token) = parse_env_file_content(&env_text)?;
+    let target_url = if custom_url.trim().is_empty() {
+        format!("http://127.0.0.1:{port}")
+    } else {
+        config::normalize_and_validate_url(&custom_url)?
+    };
+    let check = test_connection(&target_url, &token).await;
+    if !check.ok {
+        return Ok(check);
+    }
+    let display_name = if name.trim().is_empty() {
+        if custom_url.trim().is_empty() {
+            "本机 EchoBox".to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        name
+    };
+    state
+        .store
+        .upsert_and_activate(&display_name, &target_url, &token)?;
+    open_or_reload_workspace(&app)?;
+    Ok(check)
+}
+
+#[tauri::command]
 fn activate_server(id: String, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     state.store.set_active(&id)?;
     open_or_reload_workspace(&app)
@@ -267,6 +319,8 @@ pub fn run() {
             get_app_state,
             test_server_connection,
             save_and_connect_server,
+            pair_and_connect_server,
+            import_env_and_connect,
             activate_server,
             delete_server,
             open_workspace,

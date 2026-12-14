@@ -29,34 +29,69 @@
 
     <section class="card">
       <div class="card-title">
-        <span>🌐 连接服务器（与手机端同步）</span>
+        <span>🌐 连接服务器（三种傻瓜方式任选）</span>
         <button type="button" class="btn btn-ghost" id="btnFillLocal" style="padding:5px 11px;font-size:12px;">填入本机 127.0.0.1:8000</button>
       </div>
 
-      <div class="sync-tip">
-        <strong>如何与 Android 手机实时同步？</strong><br />
-        只需在下方填入与手机端<strong>完全相同的 HTTPS 服务器地址</strong>和 <code>ACCESS_TOKEN</code>。手机系统分享的内容会毫秒级出现在电脑大屏，电脑按 <code id="inlineHotkey">Ctrl+Shift+E</code> 速记的链接也会立刻同步到手机。
+      <div class="mode-tabs" role="tablist">
+        <button type="button" class="mode-tab active" data-mode="pair">📱 8位配对码（最省心）</button>
+        <button type="button" class="mode-tab" data-mode="env">📂 导入本机 .env</button>
+        <button type="button" class="mode-tab" data-mode="token">🔑 手动填密钥</button>
       </div>
 
+      <!-- 公共：服务器名称与地址 -->
       <div class="field">
         <label for="inName">服务器名称（可选，方便区分多台设备）</label>
         <input class="input" id="inName" type="text" placeholder="例如：我的云服务器（与手机同步）/ 家里 NAS" />
       </div>
 
       <div class="field">
-        <label for="inUrl">服务器地址（远程需 https://，本机可用 http://127.0.0.1:8000）</label>
+        <label for="inUrl">服务器地址（远程需 https://；导入本机 .env 时可留空自动识别端口）</label>
         <input class="input" id="inUrl" type="url" placeholder="https://echobox.yourdomain.com" />
       </div>
 
-      <div class="field">
-        <label for="inToken">ACCESS_TOKEN（使用 Windows DPAPI 加密保存在本机）</label>
-        <input class="input" id="inToken" type="password" placeholder="粘贴 .env 中的 ACCESS_TOKEN（修改名称时留空保持不变）" autocomplete="off" />
+      <!-- 模式 1：8 位一次性配对码 -->
+      <div class="mode-pane active" id="pane-pair">
+        <div class="sync-tip">
+          <strong>免翻 .env 长密钥：</strong>在已登录的 <strong>Android 手机 App 或网页</strong> 进入「<strong>设置 → 绑定电脑 → 生成配对码</strong>」，把屏幕上出现的 8 位短码填在下方（3 分钟有效、用完即废）。
+        </div>
+        <div class="field">
+          <label for="inPairCode">8 位一次性配对码</label>
+          <input class="input pair-input" id="inPairCode" type="text" maxlength="12" placeholder="例如 K7M9-P2QX" autocomplete="off" />
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary" id="btnPairConnect">🔗 一键配对并进入 EchoBox</button>
+          <button type="button" class="btn btn-ghost" id="btnOpenWorkspace1" style="display:none;">直接返回主窗口</button>
+        </div>
       </div>
 
-      <div class="btn-row">
-        <button type="button" class="btn btn-primary" id="btnSaveConnect">保存并进入 EchoBox</button>
-        <button type="button" class="btn" id="btnTest">测试连接</button>
-        <button type="button" class="btn btn-ghost" id="btnOpenWorkspace" style="display:none;">直接返回主窗口</button>
+      <!-- 模式 2：一键导入本机 .env 文件 -->
+      <div class="mode-pane" id="pane-env">
+        <div class="sync-tip">
+          <strong>在本机跑了 EchoBox？</strong>无需手动打开记事本找密钥，直接把项目目录下的 <code>.env</code> 文件拖进来或点击选择，自动提取端口与 <code>ACCESS_TOKEN</code> 并加密保存。
+        </div>
+        <input type="file" id="envFileInput" style="display:none;" />
+        <div class="drop-zone" id="envDropZone">
+          <div style="font-size:24px;margin-bottom:4px;">📂</div>
+          <div style="font-size:14px;font-weight:700;">点击选择 .env 文件，或直接拖拽到这里</div>
+          <div style="font-size:12px;color:var(--muted);margin-top:4px;">仅在当前电脑本地读取并加密，不上传任何第三方</div>
+        </div>
+      </div>
+
+      <!-- 模式 3：手动填密钥 -->
+      <div class="mode-pane" id="pane-token">
+        <div class="sync-tip">
+          <strong>密钥在哪里？</strong>首次运行 <code>./scripts/setup.sh</code> 或 <code>.\scripts\setup.ps1</code> 时会在终端绿框显示一次，也保存在服务器项目根目录的 <code>.env</code> 文件（<code>ACCESS_TOKEN=</code> 这一行）。
+        </div>
+        <div class="field">
+          <label for="inToken">ACCESS_TOKEN（使用 Windows DPAPI 加密保存在本机）</label>
+          <input class="input" id="inToken" type="password" placeholder="粘贴 ACCESS_TOKEN（修改名称时留空保持不变）" autocomplete="off" />
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary" id="btnSaveConnect">保存并进入 EchoBox</button>
+          <button type="button" class="btn" id="btnTest">测试连接</button>
+          <button type="button" class="btn btn-ghost" id="btnOpenWorkspace2" style="display:none;">直接返回主窗口</button>
+        </div>
       </div>
 
       <div class="status" id="statusBox" role="status"></div>
@@ -73,7 +108,7 @@
       <div class="toggle-row">
         <div>
           <strong>开机自动启动（最小化到右下角系统托盘）</strong>
-          <div style="font-size:12px;color:var(--muted);">无需管理员权限，后台驻留随时按全局快捷键收藏剪贴板</div>
+          <div style="font-size:12px;color:var(--muted);">无需管理员权限，后台驻留随时按 <code id="inlineHotkey">Ctrl+Shift+E</code> 收藏剪贴板</div>
         </div>
         <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
           <input type="checkbox" id="chkAutostart" />

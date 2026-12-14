@@ -247,3 +247,39 @@ pub async fn quick_ingest(
         },
     }
 }
+
+pub async fn claim_pair_code(raw_url: &str, raw_code: &str) -> Result<(String, String), String> {
+    let normalized = normalize_and_validate_url(raw_url)?;
+    let code = raw_code.trim();
+    if code.len() < 4 {
+        return Err("请填写手机或网页端生成的 8 位配对码（例如 K7M9-P2QX）".to_string());
+    }
+    let client = build_client()?;
+    let endpoint = format!("{normalized}/api/v1/settings/pair/claim");
+    let resp = client
+        .post(&endpoint)
+        .json(&serde_json::json!({ "code": code }))
+        .send()
+        .await
+        .map_err(|e| format!("无法连接服务器进行配对: {e}"))?;
+    if !resp.status().is_success() {
+        let detail = resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| v.get("detail").and_then(|d| d.as_str()).map(|s| s.to_string()))
+            .unwrap_or_else(|| "配对码无效或已过期，请在手机/网页端重新生成".to_string());
+        return Err(detail);
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|_| "服务器返回了无效的配对响应".to_string())?;
+    let tok = body
+        .get("access_token")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "配对成功但未返回有效访问密钥".to_string())?;
+    Ok((normalized, tok))
+}

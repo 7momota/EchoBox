@@ -23,6 +23,7 @@ from app.models.schemas import (
 )
 from app.parsers.bilibili_parser import parse_bilibili_cookie_input
 from app.services.kf_gate import KfGate
+from app.services.pair_gate import DevicePairGate
 from app.services.prompt_defaults import DEFAULT_PROMPTS
 
 
@@ -34,6 +35,7 @@ class SettingsService:
         self.settings = settings
         self.crypto = crypto
         self.kf_gate = KfGate(self)
+        self.pair_gate = DevicePairGate()
         self._cache: dict[str, dict[str, Any] | None] = {}
 
     def invalidate_cache(self, key: str | None = None) -> None:

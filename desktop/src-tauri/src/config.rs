@@ -90,6 +90,40 @@ pub fn same_origin(base: &str, target: &str) -> bool {
         && b.password().is_none()
 }
 
+pub fn parse_env_file_content(content: &str) -> Result<(u16, String), String> {
+    let mut port: u16 = 8000;
+    let mut token = String::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+        if key == "PORT" {
+            if let Ok(p) = val.parse::<u16>() {
+                if p > 0 {
+                    port = p;
+                }
+            }
+        } else if key == "ACCESS_TOKEN" {
+            token = val.to_string();
+        }
+    }
+    let blocked = [
+        "",
+        "change-me-to-a-strong-random-token",
+        "dev-access-token",
+    ];
+    if blocked.contains(&token.as_str()) {
+        return Err("该 .env 文件中未找到有效的 ACCESS_TOKEN（请确认不是 .env.example 模板）".to_string());
+    }
+    Ok((port, token))
+}
+
 pub fn default_config_path() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
@@ -343,5 +377,16 @@ mod tests {
         store.delete_server(&active2.id).unwrap();
         assert!(store.active_credentials().is_none());
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn parse_env_extracts_port_and_rejects_placeholders() {
+        let sample = "# comment\nPORT=8088\nACCESS_TOKEN=real-demo-value-9999\n";
+        let (p, t) = parse_env_file_content(sample).unwrap();
+        assert_eq!(p, 8088);
+        assert_eq!(t, "real-demo-value-9999");
+
+        let bad = "PORT=8000\nACCESS_TOKEN=change-me-to-a-strong-random-token\n";
+        assert!(parse_env_file_content(bad).is_err());
     }
 }

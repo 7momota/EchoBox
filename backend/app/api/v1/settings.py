@@ -96,6 +96,34 @@ async def change_kf_gate(body: KfGateEdit, container: AppContainer = Depends(get
         raise HTTPException(409, str(exc)) from exc
 
 
+class DevicePairAction(BaseModel):
+    action: Literal["issue", "cancel", "status"]
+
+
+class DevicePairClaim(BaseModel):
+    code: str = Field(min_length=4, max_length=24)
+
+
+@router.post("/pair", dependencies=[Depends(require_access_token)], summary="生成或撤销一次性新设备配对码（3 分钟有效）")
+async def manage_device_pair(body: DevicePairAction, container: AppContainer = Depends(get_container)) -> dict[str, Any]:
+    gate = container.settings_service.pair_gate
+    if body.action == "issue":
+        return gate.issue()
+    if body.action == "cancel":
+        return gate.cancel()
+    return gate.status()
+
+
+@router.post("/pair/claim", summary="使用一次性配对码换取本机访问密钥（单次有效，防爆破）")
+async def claim_device_pair(body: DevicePairClaim, container: AppContainer = Depends(get_container)) -> dict[str, Any]:
+    if not container.settings_service.pair_gate.claim(body.code):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="配对码无效、已过期或已失效，请在已登录设备（手机/网页）设置中重新生成",
+        )
+    return {"ok": True, "access_token": container.settings.access_token}
+
+
 @router.put("/llm", dependencies=[Depends(require_access_token)], summary="配置或更换大模型 API Key 与模型名")
 async def update_llm_settings(
     body: LlmSettingsUpdate,

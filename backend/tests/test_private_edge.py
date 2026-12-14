@@ -189,3 +189,29 @@ async def test_public_card_links_preserve_config_but_never_include_a_login(edge)
     computed = await c.settings_service.get_digest_schedule()
     assert computed["wecom_push_url"] == root and computed["daily_hour"] == 15
     assert await c.settings_service._get_raw("digest_schedule") == source
+
+
+async def test_device_pair_code_single_use_and_lockout(edge):
+    c, client = edge
+    assert (await client.post("/api/v1/settings/pair", json={"action": "issue"})).status_code == 401
+    issued = (await client.post("/api/v1/settings/pair", headers=AUTH, json={"action": "issue"})).json()
+    assert issued["active"] and len(issued["code"]) == 9 and "-" in issued["code"]
+
+    # Wrong code fails; valid code succeeds once and is consumed immediately
+    assert (await client.post("/api/v1/settings/pair/claim", json={"code": "XXXX-YYYY"})).status_code == 401
+    ok_resp = await client.post("/api/v1/settings/pair/claim", json={"code": issued["code"].lower()})
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["access_token"] == c.settings.access_token
+    assert "no-store" in ok_resp.headers["cache-control"]
+    assert (await client.post("/api/v1/settings/pair/claim", json={"code": issued["code"]})).status_code == 401
+
+    # Brute-force lockout after 5 failed attempts invalidates active code
+    issued2 = (await client.post("/api/v1/settings/pair", headers=AUTH, json={"action": "issue"})).json()
+    for _ in range(5):
+        assert (await client.post("/api/v1/settings/pair/claim", json={"code": "AAAA-BBBB"})).status_code == 401
+    assert (await client.post("/api/v1/settings/pair/claim", json={"code": issued2["code"]})).status_code == 401
+
+    # Cancel immediately revokes active code
+    issued3 = (await client.post("/api/v1/settings/pair", headers=AUTH, json={"action": "issue"})).json()
+    assert (await client.post("/api/v1/settings/pair", headers=AUTH, json={"action": "cancel"})).json()["active"] is False
+    assert (await client.post("/api/v1/settings/pair/claim", json={"code": issued3["code"]})).status_code == 401

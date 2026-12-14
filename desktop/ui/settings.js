@@ -6,16 +6,21 @@
   const inName = $('inName');
   const inUrl = $('inUrl');
   const inToken = $('inToken');
+  const inPairCode = $('inPairCode');
   const statusBox = $('statusBox');
   const serverList = $('serverList');
   const savedCard = $('savedCard');
   const btnSaveConnect = $('btnSaveConnect');
+  const btnPairConnect = $('btnPairConnect');
   const btnTest = $('btnTest');
   const btnFillLocal = $('btnFillLocal');
-  const btnOpenWorkspace = $('btnOpenWorkspace');
+  const btnOpenWorkspace1 = $('btnOpenWorkspace1');
+  const btnOpenWorkspace2 = $('btnOpenWorkspace2');
   const btnOpenDocs = $('btnOpenDocs');
   const chkAutostart = $('chkAutostart');
   const lblAutostart = $('lblAutostart');
+  const envDropZone = $('envDropZone');
+  const envFileInput = $('envFileInput');
 
   function setStatus(ok, msg) {
     statusBox.className = 'status ' + (ok ? 'ok' : 'err');
@@ -26,6 +31,20 @@
     statusBox.className = 'status';
     statusBox.textContent = '';
   }
+
+  function switchMode(mode) {
+    document.querySelectorAll('.mode-tab').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.mode === mode);
+    });
+    document.querySelectorAll('.mode-pane').forEach((pane) => {
+      pane.classList.toggle('active', pane.id === 'pane-' + mode);
+    });
+    clearStatus();
+  }
+
+  document.querySelectorAll('.mode-tab').forEach((btn) => {
+    btn.addEventListener('click', () => switchMode(btn.dataset.mode));
+  });
 
   async function refreshState() {
     try {
@@ -38,9 +57,12 @@
       lblAutostart.textContent = st.autostart ? '已开启' : '已关闭';
 
       serverList.innerHTML = '';
-      if (st.servers && st.servers.length > 0) {
-        savedCard.style.display = 'block';
-        btnOpenWorkspace.style.display = 'inline-block';
+      const hasServers = st.servers && st.servers.length > 0;
+      savedCard.style.display = hasServers ? 'block' : 'none';
+      btnOpenWorkspace1.style.display = hasServers ? 'inline-block' : 'none';
+      btnOpenWorkspace2.style.display = hasServers ? 'inline-block' : 'none';
+
+      if (hasServers) {
         for (const srv of st.servers) {
           const isActive = srv.id === st.active_server_id;
           if (isActive && !inUrl.value.trim()) {
@@ -101,9 +123,6 @@
           row.appendChild(actions);
           serverList.appendChild(row);
         }
-      } else {
-        savedCard.style.display = 'none';
-        btnOpenWorkspace.style.display = 'none';
       }
     } catch (err) {
       setStatus(false, '加载状态失败：' + String(err));
@@ -113,8 +132,66 @@
   btnFillLocal.addEventListener('click', () => {
     inName.value = '本机 EchoBox';
     inUrl.value = 'http://127.0.0.1:8000';
-    inToken.focus();
     clearStatus();
+  });
+
+  btnPairConnect.addEventListener('click', async () => {
+    btnPairConnect.disabled = true;
+    setStatus(true, '正在用配对码换取本机加密凭据...');
+    try {
+      const res = await invoke('pair_and_connect_server', {
+        name: inName.value,
+        url: inUrl.value,
+        code: inPairCode.value,
+      });
+      if (res.normalized_url) inUrl.value = res.normalized_url;
+      setStatus(res.ok, res.message);
+      if (res.ok) {
+        inPairCode.value = '';
+        await refreshState();
+      }
+    } catch (err) {
+      setStatus(false, String(err));
+    } finally {
+      btnPairConnect.disabled = false;
+    }
+  });
+
+  async function handleEnvFile(file) {
+    if (!file) return;
+    if (file.size > 128 * 1024) {
+      setStatus(false, '文件过大，请确认选择的是 EchoBox 的 .env 文件');
+      return;
+    }
+    setStatus(true, '正在读取 .env 并验证服务器连通性...');
+    try {
+      const text = await file.text();
+      const res = await invoke('import_env_and_connect', {
+        envText: text,
+        customUrl: inUrl.value,
+        name: inName.value,
+      });
+      if (res.normalized_url) inUrl.value = res.normalized_url;
+      setStatus(res.ok, res.message);
+      if (res.ok) await refreshState();
+    } catch (err) {
+      setStatus(false, String(err));
+    } finally {
+      envFileInput.value = '';
+    }
+  }
+
+  envDropZone.addEventListener('click', () => envFileInput.click());
+  envFileInput.addEventListener('change', (e) => handleEnvFile(e.target.files?.[0]));
+  envDropZone.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    envDropZone.classList.add('dragover');
+  });
+  envDropZone.addEventListener('dragleave', () => envDropZone.classList.remove('dragover'));
+  envDropZone.addEventListener('drop', (e) => {
+    e.preventDefault();
+    envDropZone.classList.remove('dragover');
+    handleEnvFile(e.dataTransfer?.files?.[0]);
   });
 
   btnTest.addEventListener('click', async () => {
@@ -156,13 +233,15 @@
     }
   });
 
-  btnOpenWorkspace.addEventListener('click', async () => {
+  const openWs = async () => {
     try {
       await invoke('open_workspace');
     } catch (err) {
       setStatus(false, String(err));
     }
-  });
+  };
+  btnOpenWorkspace1.addEventListener('click', openWs);
+  btnOpenWorkspace2.addEventListener('click', openWs);
 
   chkAutostart.addEventListener('change', async () => {
     try {
