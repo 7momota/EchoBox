@@ -391,6 +391,27 @@ def verify(browser, url, screens, db_path, width=390, height=844):
         click('#todoFilterPills [data-tfilter=false]')
         wait("document.querySelector('#todoList').innerText.includes('隔一周再做')")
         page.evaluate("switchTab('settings')")
+        wait("document.querySelector('#btnDevices').offsetWidth > 0")
+        click("#btnIssuePairCode")
+        wait("document.querySelector('#pairCodeText').textContent.length === 9")
+        label = "Desktop <test> 模拟设备"
+        response = page.request.post(url + "api/v1/settings/pair/claim", data={
+            "code": page.locator("#pairCodeText").text_content(), "label": label,
+        })
+        assert response.status == 200
+        auth = {"Authorization": "Bearer " + response.json()["access_token"]}
+        assert page.request.get(url + "api/v1/settings", headers=auth).status == 200
+        click("#btnCancelPairCode")
+        wait("!document.querySelector('#pairCodeText').textContent")
+        click("#btnDevices")
+        wait("document.querySelector('#pairedDevices').textContent.includes('<test>')")
+        assert page.locator("#pairedDevices test").count() == 0
+        capture("devices")
+        click("#pairedDevices button")
+        wait("document.querySelector('#pairedDevices').textContent.includes('暂无独立配对设备')")
+        assert page.request.get(url + "api/v1/settings", headers=auth).status == 401
+        click("#btnIssuePairCode")
+        wait("document.querySelector('#pairCodeText').textContent.length === 9")
         click("#btnCheckNativeOta")
         assert page.evaluate("window.updateChecked")
         page.evaluate("""() => {
@@ -406,11 +427,12 @@ def verify(browser, url, screens, db_path, width=390, height=844):
         assert page.evaluate("""!document.querySelector('#cfgTextKey').value && !document.querySelector('#cfgBiliCookie').value &&
                 !document.querySelector('#ingestNote').value && !state.selectedFile && !state.graphData &&
                 !state.nativeScreenshots.length && !state.lightboxImages.length""")
+        assert page.evaluate("!document.querySelector('#pairCodeText').textContent && !document.querySelector('#pairedDevices').textContent")
         assert page.evaluate("!state.token && !document.querySelector('#studyBody').innerText && !document.querySelector('#iqBody').innerText")
         assert not errors, errors
         print(f"PASS {width}x{height}, theme, auth, capture, filters, study, comparison, audio bridge, "
               "return, drafts, mock AI citations, local fallback, recall, task, notebook, custom pair, "
-              "revisit, timeline, undo, lost response, inquiry board, AI privacy, history, keep & restore, OTA, logout", flush=True)
+              "revisit, timeline, undo, lost response, inquiry board, AI privacy, history, keep & restore, device pairing and revocation, OTA, logout", flush=True)
     except Exception:
         print("Browser errors", errors, flush=True)
         if screens:

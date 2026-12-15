@@ -3407,56 +3407,52 @@
     devicesButton.addEventListener('click', refreshDevices);
 
     let _pairTimer = null;
-    async function issueDevicePairCode() {
+    const pairIssueButton = document.getElementById('btnIssuePairCode');
+    const pairCancelButton = document.getElementById('btnCancelPairCode');
+    function clearPairCode() {
+      clearInterval(_pairTimer);
+      _pairTimer = null;
+      document.getElementById('pairCodeBox').classList.add('hidden');
+      document.getElementById('pairCodeText').textContent = '';
+      pairCancelButton.classList.add('hidden');
+    }
+
+    async function changePairCode(action) {
+      if (pairIssueButton.disabled) return;
+      pairIssueButton.disabled = pairCancelButton.disabled = true;
+      const epoch = sessionEpoch;
       try {
         const res = await apiFetch('/api/v1/settings/pair', {
           method: 'POST',
-          body: JSON.stringify({ action: 'issue' }),
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ action }),
         });
-        const box = document.getElementById('pairCodeBox');
-        const txt = document.getElementById('pairCodeText');
-        const hint = document.getElementById('pairCodeHint');
-        const cancelBtn = document.getElementById('btnCancelPairCode');
-        if (txt) txt.textContent = res.code || '';
-        if (box) box.classList.remove('hidden');
-        if (cancelBtn) cancelBtn.classList.remove('hidden');
-        let left = Number(res.expires_in_sec || 180);
-        if (_pairTimer) clearInterval(_pairTimer);
+        if (epoch !== sessionEpoch) return;
+        clearPairCode();
+        if (action === 'cancel') {
+          showToast('已作废当前配对码');
+          return;
+        }
+        const deadline = Date.now() + Number(res.expires_in_sec || 180) * 1000;
+        document.getElementById('pairCodeText').textContent = res.code;
+        document.getElementById('pairCodeBox').classList.remove('hidden');
+        pairCancelButton.classList.remove('hidden');
         const tick = () => {
-          if (left <= 0) {
-            clearInterval(_pairTimer);
-            _pairTimer = null;
-            if (box) box.classList.add('hidden');
-            if (cancelBtn) cancelBtn.classList.add('hidden');
-            if (txt) txt.textContent = '';
-            return;
-          }
-          if (hint) hint.textContent = `${left} 秒后过期 · 仅可使用一次`;
-          left -= 1;
+          const left = Math.ceil((deadline - Date.now()) / 1000);
+          if (left <= 0) return clearPairCode();
+          document.getElementById('pairCodeHint').textContent = `${left} 秒后过期 · 仅可使用一次`;
         };
-        tick();
         _pairTimer = setInterval(tick, 1000);
+        tick();
         showToast('🔗 已生成 8 位新设备配对码');
       } catch (err) {
-        showToast('生成配对码失败：' + (err.message || err));
+        if (epoch === sessionEpoch) {
+          const label = action === 'cancel' ? '未能确认作废，请重试' : '生成配对码失败';
+          showToast(label + ' · ' + (err.message || err));
+        }
+      } finally {
+        pairIssueButton.disabled = pairCancelButton.disabled = false;
       }
-    }
-
-    async function cancelDevicePairCode() {
-      try {
-        await apiFetch('/api/v1/settings/pair', {
-          method: 'POST',
-          body: JSON.stringify({ action: 'cancel' }),
-        });
-      } catch {}
-      if (_pairTimer) { clearInterval(_pairTimer); _pairTimer = null; }
-      const box = document.getElementById('pairCodeBox');
-      const txt = document.getElementById('pairCodeText');
-      const cancelBtn = document.getElementById('btnCancelPairCode');
-      if (box) box.classList.add('hidden');
-      if (cancelBtn) cancelBtn.classList.add('hidden');
-      if (txt) txt.textContent = '';
-      showToast('已作废当前配对码');
     }
 
     let _promptResolver = null;
@@ -3637,6 +3633,7 @@
     let sessionEpoch = 0;
     function clearAuthSession(clearServerCookie = false) {
       devicesPanel.replaceChildren();
+      clearPairCode();
       sessionEpoch++;
       if (state.voiceRecording) cancelVoiceRecord();
       state.voiceChunks = [];
@@ -10671,8 +10668,8 @@
       exportAllZip(event) { exportAllZip() },
       cycleThemeMode(event) { cycleThemeMode() },
       openNativeSettings(event) { openNativeSettings() },
-      issueDevicePairCode(event) { issueDevicePairCode() },
-      cancelDevicePairCode(event) { cancelDevicePairCode() },
+      issueDevicePairCode(event) { changePairCode('issue') },
+      cancelDevicePairCode(event) { changePairCode('cancel') },
       saveGateToken(event) { saveGateToken() },
       retryReconnect(event) { retryReconnect() },
       clearSelectedFile(event) { clearSelectedFile() },
