@@ -10,12 +10,14 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
 
 from app.api.deps import AppContainer, get_container
+from app.core.devices import issue_device, rate_limit
 from app.core.http_client import get_http_pool_stats
 from app.core.security import (
     MEDIA_SESSION_COOKIE,
     MEDIA_SESSION_TTL,
     make_media_session_value,
     require_access_token,
+    require_owner,
 )
 from app.models.schemas import (
     CookieSettingsUpdate,
@@ -44,7 +46,7 @@ async def create_media_session(
     response: Response,
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
-    val = make_media_session_value(container.settings)
+    val = make_media_session_value(container.settings, getattr(request.state, "device_id", None))
     is_https = (container.settings.echobox_edge or request.url.scheme == "https"
                 or request.headers.get("x-forwarded-proto", "").lower() == "https")
     response.set_cookie(
@@ -69,9 +71,11 @@ async def clear_media_session(request: Request, response: Response,
 
 @router.get("", dependencies=[Depends(require_access_token)], summary="查看当前全部配置（敏感密钥已脱敏）")
 async def get_settings_snapshot(
+    request: Request,
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
     snapshot = await container.settings_service.get_masked_settings()
+    snapshot["is_owner"] = not getattr(request.state, "device_id", None)
     snapshot["connectors"] = container.connectors.all_status()
     snapshot["kf_gate"] = await container.settings_service.kf_gate.status()
     snapshot["supported_parsers"] = container.parser_registry.list_supported_types()
@@ -88,7 +92,7 @@ async def get_kf_gate(container: AppContainer = Depends(get_container)):
     return await container.settings_service.kf_gate.status()
 
 
-@router.post("/kf-gate", dependencies=[Depends(require_access_token)], summary="管理微信客服可信发送人")
+@router.post("/kf-gate", dependencies=[Depends(require_owner)], summary="管理微信客服可信发送人")
 async def change_kf_gate(body: KfGateEdit, container: AppContainer = Depends(get_container)):
     try:
         return await container.settings_service.kf_gate.edit(body.action, body.member)
@@ -101,10 +105,11 @@ class DevicePairAction(BaseModel):
 
 
 class DevicePairClaim(BaseModel):
+    label: str = Field(default="", max_length=48)
     code: str = Field(min_length=4, max_length=24)
 
 
-@router.post("/pair", dependencies=[Depends(require_access_token)], summary="生成或撤销一次性新设备配对码（3 分钟有效）")
+@router.post("/pair", dependencies=[Depends(require_owner)], summary="生成或撤销一次性新设备配对码（3 分钟有效）")
 async def manage_device_pair(body: DevicePairAction, container: AppContainer = Depends(get_container)) -> dict[str, Any]:
     gate = container.settings_service.pair_gate
     if body.action == "issue":
@@ -115,16 +120,35 @@ async def manage_device_pair(body: DevicePairAction, container: AppContainer = D
 
 
 @router.post("/pair/claim", summary="使用一次性配对码换取本机访问密钥（单次有效，防爆破）")
-async def claim_device_pair(body: DevicePairClaim, container: AppContainer = Depends(get_container)) -> dict[str, Any]:
+async def claim_device_pair(request: Request, body: DevicePairClaim, container: AppContainer = Depends(get_container)) -> dict[str, Any]:
+    rate_limit(request, "pair", request.client.host if request.client else "", 12)
     if not container.settings_service.pair_gate.claim(body.code):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="配对码无效、已过期或已失效，请在已登录设备（手机/网页）设置中重新生成",
         )
-    return {"ok": True, "access_token": container.settings.access_token}
+    device = await issue_device(container.db, container.settings, body.label)
+    return {"ok": True, **device}
 
 
-@router.put("/llm", dependencies=[Depends(require_access_token)], summary="配置或更换大模型 API Key 与模型名")
+@router.get("/devices", dependencies=[Depends(require_owner)], summary="查看配对设备")
+async def list_devices(container: AppContainer = Depends(get_container)) -> list[dict[str, Any]]:
+    async with container.db.connect() as conn:
+        rows = await (await conn.execute(
+            "SELECT id, label, created_at, last_seen FROM paired_devices ORDER BY last_seen DESC, id"
+        )).fetchall()
+        return [dict(row) for row in rows]
+
+
+@router.delete("/devices/{device_id}", dependencies=[Depends(require_owner)], summary="撤销指定设备及其媒体会话")
+async def revoke_device(device_id: str, container: AppContainer = Depends(get_container)) -> dict[str, bool]:
+    async with container.db.connect() as conn:
+        await conn.execute("DELETE FROM paired_devices WHERE id=?", (device_id,))
+        await conn.commit()
+    return {"ok": True}
+
+
+@router.put("/llm", dependencies=[Depends(require_owner)], summary="配置或更换大模型 API Key 与模型名")
 async def update_llm_settings(
     body: LlmSettingsUpdate,
     container: AppContainer = Depends(get_container),
@@ -132,7 +156,7 @@ async def update_llm_settings(
     return await container.settings_service.update_llm(body)
 
 
-@router.put("/cookies", dependencies=[Depends(require_access_token)], summary="热更新 B站 / 小黑盒 / 抖音 / 小红书 / 知乎 Cookie")
+@router.put("/cookies", dependencies=[Depends(require_owner)], summary="热更新 B站 / 小黑盒 / 抖音 / 小红书 / 知乎 Cookie")
 async def update_cookie_settings(
     body: CookieSettingsUpdate,
     container: AppContainer = Depends(get_container),
@@ -199,7 +223,7 @@ async def list_backups(
     return await asyncio.to_thread(container.backup_service.list_backups)
 
 
-@router.post("/optimize-db", dependencies=[Depends(require_access_token)], summary="一键执行 SQLite PRAGMA optimize + WAL 检查点压缩并返回实时引擎诊断")
+@router.post("/optimize-db", dependencies=[Depends(require_owner)], summary="一键执行 SQLite PRAGMA optimize + WAL 检查点压缩并返回实时引擎诊断")
 async def optimize_database(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
@@ -217,14 +241,14 @@ async def optimize_database(
     }
 
 
-@router.post("/backup", dependencies=[Depends(require_access_token)], summary="立即创建一份 SQLite 热备份")
+@router.post("/backup", dependencies=[Depends(require_owner)], summary="立即创建一份 SQLite 热备份")
 async def create_backup(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
     return await container.backup_service.create_backup(keep_last=7)
 
 
-@router.get("/backups/{filename}", dependencies=[Depends(require_access_token)], summary="下载指定 SQLite 备份文件")
+@router.get("/backups/{filename}", dependencies=[Depends(require_owner)], summary="下载指定 SQLite 备份文件")
 async def download_backup(
     filename: str,
     container: AppContainer = Depends(get_container),

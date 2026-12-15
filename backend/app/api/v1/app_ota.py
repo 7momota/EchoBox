@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Reques
 from fastapi.responses import FileResponse
 
 from app.api.deps import AppContainer, get_container
-from app.core.security import require_access_token
+from app.core.security import require_access_token, require_owner
 from app.models.domain import utc_now_iso
 from app.models.schemas import AppVersionResponse, PollEventsResponse
 
@@ -138,7 +138,7 @@ async def get_app_version(
     "/app/release",
     response_model=AppVersionResponse,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_access_token)],
+    dependencies=[Depends(require_owner)],
     summary="上传并发布新版 Android APK（用于自托管 OTA 更新）",
 )
 async def publish_app_release(

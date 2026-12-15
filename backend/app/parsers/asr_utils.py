@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from app.core.http_client import get_shared_http_client
+import httpx
 
 logger = logging.getLogger(__name__)
 
@@ -66,16 +66,25 @@ async def transcribe_audio_bytes(
 
     asr_endpoint = f"{base_url}/audio/transcriptions"
     try:
-        client = get_shared_http_client()
-        if include_timestamps:
-            resp = await client.post(
-                asr_endpoint,
-                headers={"Authorization": f"Bearer {api_key}"},
-                data={"model": model, "response_format": "verbose_json"},
-                files={"file": (filename, audio_bytes, content_type)},
-                timeout=180.0,
-            )
-            if resp.status_code >= 400:
+        # Owner-configured transcription endpoints may be local. Never use this client for article URLs.
+        async with httpx.AsyncClient(follow_redirects=False) as client:
+            if include_timestamps:
+                resp = await client.post(
+                    asr_endpoint,
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    data={"model": model, "response_format": "verbose_json"},
+                    files={"file": (filename, audio_bytes, content_type)},
+                    timeout=180.0,
+                )
+                if resp.status_code >= 400:
+                    resp = await client.post(
+                        asr_endpoint,
+                        headers={"Authorization": f"Bearer {api_key}"},
+                        data={"model": model},
+                        files={"file": (filename, audio_bytes, content_type)},
+                        timeout=180.0,
+                    )
+            else:
                 resp = await client.post(
                     asr_endpoint,
                     headers={"Authorization": f"Bearer {api_key}"},
@@ -83,17 +92,9 @@ async def transcribe_audio_bytes(
                     files={"file": (filename, audio_bytes, content_type)},
                     timeout=180.0,
                 )
-        else:
-            resp = await client.post(
-                asr_endpoint,
-                headers={"Authorization": f"Bearer {api_key}"},
-                data={"model": model},
-                files={"file": (filename, audio_bytes, content_type)},
-                timeout=180.0,
-            )
 
         if resp.status_code != 200:
-            logger.warning("ASR transcription HTTP %d: %s", resp.status_code, resp.text[:240])
+            logger.warning("ASR transcription HTTP %d", resp.status_code)
             return "", "voice_asr_failed"
 
         try:

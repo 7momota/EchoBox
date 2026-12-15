@@ -2750,10 +2750,12 @@
                 <div class="sub">生成一次性 8 位短码（3 分钟有效，用完即废），在 PC 端输入即可完成同步绑定</div>
               </div>
               <div class="row" style="gap:6px;">
+                <button type="button" class="btn btn-xs" id="btnDevices" aria-controls="pairedDevices">管理设备</button>
                 <button class="btn btn-xs btn-primary" id="btnIssuePairCode" data-ui-click="issueDevicePairCode">🔗 生成配对码</button>
                 <button class="btn btn-xs hidden" id="btnCancelPairCode" data-ui-click="cancelDevicePairCode">作废</button>
               </div>
             </div>
+            <div id="pairedDevices" class="sub" aria-live="polite"></div>
             <div id="pairCodeBox" class="hidden" style="margin-top:9px;padding:10px 12px;border-radius:10px;background:var(--surface-2,var(--bg));display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
               <code id="pairCodeText" style="font-size:20px;font-weight:800;letter-spacing:2px;color:var(--primary,#1a73e8);"></code>
               <span class="sub" id="pairCodeHint">3 分钟内有效 · 仅可使用一次</span>
@@ -3372,6 +3374,38 @@
       } catch {}
     }
 
+    const devicesPanel = document.getElementById('pairedDevices');
+    const devicesButton = document.getElementById('btnDevices');
+    async function refreshDevices() {
+      try {
+        const devices = await apiFetch('/api/v1/settings/devices');
+        devicesPanel.textContent = devices.length ? '仅列出使用独立密钥配对的设备' : '暂无独立配对设备';
+        for (const d of devices) {
+          const row = document.createElement('div');
+          row.className = 'row';
+          row.style.cssText = 'margin-top:8px;justify-content:space-between;gap:6px;flex-wrap:wrap';
+          const name = document.createElement('span');
+          name.style.overflowWrap = 'anywhere';
+          name.textContent = d.label + ' · ' + d.id.slice(-6) + ' · 最近访问 ' + new Date(d.last_seen * 1000).toLocaleString();
+          const revoke = document.createElement('button');
+          revoke.type = 'button';
+          revoke.textContent = '撤销';
+          revoke.className = 'btn btn-xs';
+          revoke.addEventListener('click', async () => {
+            if (!window.confirm('撤销 ' + d.label + ' 的访问权限？重新使用需要再次配对。')) return;
+            revoke.disabled = true;
+            try {
+              await apiFetch('/api/v1/settings/devices/' + encodeURIComponent(d.id), {method: 'DELETE'});
+              await refreshDevices();
+            } catch (err) { revoke.disabled = false; showToast(err.message); }
+          });
+          row.append(name, revoke);
+          devicesPanel.append(row);
+        }
+      } catch (err) { showToast(err.message); }
+    }
+    devicesButton.addEventListener('click', refreshDevices);
+
     let _pairTimer = null;
     async function issueDevicePairCode() {
       try {
@@ -3602,6 +3636,7 @@
 
     let sessionEpoch = 0;
     function clearAuthSession(clearServerCookie = false) {
+      devicesPanel.replaceChildren();
       sessionEpoch++;
       if (state.voiceRecording) cancelVoiceRecord();
       state.voiceChunks = [];
@@ -7001,6 +7036,9 @@
           apiFetch('/health').catch(() => null),
         ]);
         Privacy.render(cfg.kf_gate);
+        devicesButton.classList.toggle('hidden', cfg.is_owner !== true);
+        document.getElementById('btnIssuePairCode').classList.toggle('hidden', cfg.is_owner === false);
+        devicesPanel.textContent = cfg.is_owner === false ? '已使用独立设备密钥。配对、密钥管理和备份下载需要主密钥。' : '';
         const llm = cfg.llm || {};
         document.getElementById('cfgTextBase').value = llm.text?.base_url || '';
         document.getElementById('cfgTextModel').value = llm.text?.model || '';

@@ -5,7 +5,7 @@
   <p>收藏一篇文章之后，先试着复述，再对照原文。围绕一个问题积累证据，记录什么会改变你的判断。</p>
 
   <p>
-    <strong>简体中文</strong> · <a href="README.en.md">English</a>
+    <strong>简体中文</strong> · <a href="README.en.md">English</a> · <a href="CHANGELOG.md">更新记录</a> · <a href="SECURITY.md">升级与安全</a> · <a href="CONTRIBUTING.md">参与贡献</a>
   </p>
 
   <p>
@@ -59,7 +59,7 @@
 6. **记录判断与七天回访**：写下当前结论、**能推翻它的条件**和下一步验证行动（可选生成待办），设定 1 / 3 / 7 / 14 / 30 / 90 天回访周期，在 **时间线** 中回看每次观念变化。
 7. **待办保护与断网自测**：在 **待办** 中点 **保留** 可防止重新分析覆盖有用建议，被替换的 AI 建议可在 **待办 → 找回** 按出处恢复；Android 断网后可在 **离线阅读** 里使用加密本地缓存进行标题回忆自测。
 
-完整图文演练请参阅 [4.4.0 使用指南](docs/GUIDE.md)。
+完整图文演练请参阅 [4.4.1 使用指南](docs/GUIDE.md)。
 
 ---
 
@@ -110,6 +110,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 
 > 无 Docker 环境可使用本机 Python 3.12+ 快速体验：`./scripts/setup.sh --mode local`（Linux/macOS）或 `.\scripts\setup.ps1 -Mode local`（Windows）。
 
+**从旧版升级**请先备份 `data/` 和 `.env`。当前源码默认使用非 root 容器，旧挂载目录需满足[权限要求](SECURITY.md)。新配对的设备可以在「设置 → 管理设备」中单独撤销。
+
 **首次启动自动完成**：
 - 仅在缺少 `.env` 时从模板创建，用密码学安全随机数分别生成独立的 `ACCESS_TOKEN` 与 `APP_SECRET`，收紧 `.env` 文件权限（`600` / 当前用户 NTFS ACL），并在终端显示一次首次登录密钥（不写入日志）；
 - 拒绝模板占位值进入部署；重复执行自动保留原有 `.env` 密钥、配置与 `data/` 中的数据，不重置数据库；
@@ -119,7 +121,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 
 ```bash
 curl -s http://127.0.0.1:8000/health
-# 返回包含 "status":"ok" 与 "version":"4.4.0" 即部署成功
+# 返回包含 "status":"ok" 与 "version":"4.4.1" 即部署成功
 ```
 
 ### 4. 配置 HTTPS 反向代理（供 Android 手机与 PC 远程同步访问）

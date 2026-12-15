@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import secrets
 import logging
 from functools import lru_cache
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
@@ -24,7 +25,8 @@ from app.core.crypto import CryptoManager
 from app.core.db import Database
 from app.core.events import EventBus
 from app.core.http_client import close_shared_http_client
-from app.core.security import _verify_token
+from app.core.devices import rate_limit
+from app.core.security import authenticate
 from app.parsers.heybox_parser import _pw_manager
 from app.parsers.registry import ParserRegistry
 from app.services.backup_service import BackupService
@@ -90,11 +92,14 @@ class TelemetryAndSecurityMiddleware:
             await self.app(scope, receive, send)
             return
         t0 = time.perf_counter()
+        request_id = secrets.token_hex(12)
+        scope.setdefault("state", {})["request_id"] = request_id
 
         async def send_with_headers(message: dict) -> None:
             if message.get("type") == "http.response.start":
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 headers = list(message.get("headers") or [])
+                headers.append((b"x-request-id", request_id.encode("ascii")))
                 existing = {k.lower() for k, _ in headers}
                 if b"x-process-time-ms" not in existing:
                     headers.append((b"x-process-time-ms", f"{elapsed_ms:.1f}".encode("ascii")))
@@ -111,6 +116,15 @@ class TelemetryAndSecurityMiddleware:
                 message = {**message, "headers": headers}
             await send(message)
 
+        if scope["path"].startswith(("/api/", "/mcp")):
+            request = Request(scope)
+            try:
+                rate_limit(request, "api", request.client.host if request.client else "", 1200)
+            except HTTPException as exc:
+                await JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)(
+                    scope, receive, send_with_headers
+                )
+                return
         await self.app(scope, receive, send_with_headers)
 
 
@@ -385,7 +399,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     @app.get("/health", tags=["6. 内部与回调（图片 / 企微 / 健康检查）"], summary="检查服务运行状态")
     async def health(request: Request) -> dict:
         auth = request.headers.get("authorization", "")
-        logged_in = auth.startswith("Bearer ") and _verify_token(auth[7:], settings.access_token)
+        logged_in = auth.startswith("Bearer ") and await authenticate(request, auth[7:].strip())
         if settings.echobox_edge and not logged_in and (
             not request.client or request.client.host not in ("127.0.0.1", "::1") or request.headers.get("x-forwarded-proto")
         ):

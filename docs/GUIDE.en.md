@@ -1,4 +1,4 @@
-# EchoBox 4.4.0 User Guide · Organizing Long-Term Reading Around a Question
+# EchoBox 4.4.1 User Guide · Organizing Long-Term Reading Around a Question
 
 > [简体中文](GUIDE.md) · [Back to README](../README.en.md) · [Deployment Guide](DEPLOYMENT.en.md)
 

@@ -22,12 +22,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install backend dependencies
+      - name: Check and install locked backend dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
-      - name: Run pytest
-        run: pytest -v
+          python -m pip install uv==0.13.15
+          uv lock --check
+          uv audit --frozen
+          uv sync --frozen --extra dev --no-install-project
+      - name: Lint backend and type-check trust boundaries
+        run: |
+          .venv/bin/ruff check app tests
+          .venv/bin/python -m mypy app/core/security.py app/core/devices.py app/services/pair_gate.py app/core/http_client.py app/core/net_guard.py
+      - name: Run tests with branch coverage
+        run: .venv/bin/python -m pytest -q --cov=app --cov-report=term --cov-fail-under=70
 
   mobile-web:
     name: Mobile reading and study flows
@@ -43,10 +49,11 @@ jobs:
           python-version: "3.12"
       - name: Install the browser test environment
         run: |
-          python -m pip install -e ".[playwright]"
-          python -m playwright install --with-deps chromium
+          python -m pip install uv==0.13.15
+          uv sync --frozen --extra playwright --no-install-project
+          .venv/bin/python -m playwright install --with-deps chromium
       - name: Test reading, comparison, review and retry on synthetic data
-        run: python check_mobile.py
+        run: .venv/bin/python check_mobile.py
 
   native-android:
     name: Kotlin client debug build
@@ -124,7 +131,9 @@ jobs:
         run: |
           bash -n scripts/setup.sh
           chmod +x scripts/setup.sh
-          ./scripts/setup.sh --skip-playwright --project-name ci-smoke --container-name echobox-ci-smoke --port 18080
+          ./scripts/setup.sh --skip-playwright --project-name ci-smoke --container-name echobox-ci-smoke --port 18080 >/dev/null
+          test "$(docker exec echobox-ci-smoke id -u)" != 0
+          test "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' echobox-ci-smoke)" = true
           curl -fsS http://127.0.0.1:18080/health | grep -q '"status":"ok"'
           TOK="$(python3 -c 'import pathlib; print(dict(l.split("=",1) for l in pathlib.Path(".env").read_text().splitlines() if "=" in l and not l.startswith("#"))["ACCESS_TOKEN"])')"
           SEC="$(python3 -c 'import pathlib; print(dict(l.split("=",1) for l in pathlib.Path(".env").read_text().splitlines() if "=" in l and not l.startswith("#"))["APP_SECRET"])')"
@@ -135,7 +144,7 @@ jobs:
             | python3 -c 'import json,sys; print(json.load(sys.stdin)["item_id"])')"
           test -n "$ITEM_ID"
           OUT2="$(./scripts/setup.sh --skip-playwright --project-name ci-smoke --container-name echobox-ci-smoke --port 18080)"
-          echo "$OUT2" | grep -qv "$TOK"
+          if [[ "$OUT2" == *"$TOK"* || "$OUT2" == *"$SEC"* ]]; then exit 1; fi
           TOK2="$(python3 -c 'import pathlib; print(dict(l.split("=",1) for l in pathlib.Path(".env").read_text().splitlines() if "=" in l and not l.startswith("#"))["ACCESS_TOKEN"])')"
           SEC2="$(python3 -c 'import pathlib; print(dict(l.split("=",1) for l in pathlib.Path(".env").read_text().splitlines() if "=" in l and not l.startswith("#"))["APP_SECRET"])')"
           test "$TOK2" = "$TOK"

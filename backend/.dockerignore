@@ -1,0 +1,13 @@
+**
+!Dockerfile
+!pyproject.toml
+!uv.lock
+!app/
+!app/**/*.py
+!app/web/
+!app/web/*.html
+!app/web/*.css
+!app/web/*.js
+!app/web/*.svg
+!app/web/*.png
+!app/web/*.webmanifest

@@ -9,7 +9,7 @@ from app.api.deps import AppContainer, get_container
 from app.core.security import require_access_token
 from app.models.domain import IngestPayload, SourceType
 from app.models.schemas import IngestRequest, IngestResponse
-from app.parsers.document_parser import IMAGE_EXTENSIONS, _is_image_bytes, is_document_filename
+from app.parsers.document_parser import IMAGE_EXTENSIONS, _is_image_bytes
 from app.parsers.voice_parser import is_audio_filename
 from app.parsers.wechat_zip_utils import is_zip_archive, unpack_wechat_chat_zip
 

@@ -215,6 +215,30 @@ if ! [[ "$EFFECTIVE_PORT" =~ ^[0-9]+$ ]] || (( EFFECTIVE_PORT < 1 || EFFECTIVE_P
   fail "Invalid port: $EFFECTIVE_PORT"
 fi
 
+# Match a regular Linux caller on bind mounts. Preserve explicit deployment overrides.
+if [[ "$MODE" == "docker" && "$(uname -s)" == Linux ]]; then
+  RUN_UID="${ECHOBOX_UID:-$(read_env_value ECHOBOX_UID "$ENV_FILE")}"
+  RUN_GID="${ECHOBOX_GID:-$(read_env_value ECHOBOX_GID "$ENV_FILE")}"
+  if [[ -z "$RUN_UID" || -z "$RUN_GID" ]]; then
+    if [[ "$(id -u)" == 0 ]]; then
+      RUN_UID="${RUN_UID:-10001}"
+      RUN_GID="${RUN_GID:-10001}"
+    else
+      RUN_UID="${RUN_UID:-$(id -u)}"
+      RUN_GID="${RUN_GID:-$(id -g)}"
+    fi
+  fi
+  [[ "$RUN_UID" =~ ^[1-9][0-9]*$ && "$RUN_GID" =~ ^[1-9][0-9]*$ ]] || fail "Choose non-root numeric ECHOBOX_UID/GID."
+  export ECHOBOX_UID="$RUN_UID" ECHOBOX_GID="$RUN_GID"
+  if [[ "$GENERATED_NEW_ENV" == true ]]; then
+    set_env_value ECHOBOX_UID "$RUN_UID" "$ENV_FILE"
+    set_env_value ECHOBOX_GID "$RUN_GID" "$ENV_FILE"
+  fi
+  if [[ ! -e "$DATA_DIR" && "$(id -u)" == 0 ]]; then
+    install -d -m 0700 -o "$RUN_UID" -g "$RUN_GID" "$DATA_DIR" "$DATA_DIR/media" "$DATA_DIR/releases"
+  fi
+fi
+
 if [[ -d "$DATA_DIR" && -f "$DATA_DIR/echobox.db" ]]; then
   log "Existing database detected at $DATA_DIR/echobox.db; existing data will be preserved."
 else
@@ -262,7 +286,15 @@ if [[ "$MODE" == "docker" ]]; then
   fi
 
   log "Building and starting EchoBox via Docker Compose on 127.0.0.1:${EFFECTIVE_PORT}..."
-  docker compose "${COMPOSE_ARGS[@]}" up -d --build
+  docker compose "${COMPOSE_ARGS[@]}" build echobox
+  # A failed preflight must not replace the running container or chown an existing volume.
+  docker compose "${COMPOSE_ARGS[@]}" run --no-deps --rm -T echobox sh -ec '
+    test "$(id -u)" -ne 0
+    for f in /app/data /app/data/echobox.db* /app/data/media /app/data/releases /app/data/backups; do
+      if [ -e "$f" ]; then test -r "$f" && test -w "$f" || exit 1; fi
+    done
+  ' || fail "Check data/ permissions and ECHOBOX_UID/GID. Back up before migrating legacy root-owned files. See SECURITY.md."
+  docker compose "${COMPOSE_ARGS[@]}" up -d --no-build
 else
   PYTHON_BIN=""
   if [[ -x "$ROOT_DIR/backend/.venv/bin/python" ]]; then
@@ -277,12 +309,19 @@ else
     fail "Python 3.12+ is required (found $("$PYTHON_BIN" --version 2>&1))."
 
   PID_FILE="$DATA_DIR/echobox.pid"
-  if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
-    log "Stopping previous local EchoBox process (PID $(cat "$PID_FILE")) for clean restart..."
-    kill "$(cat "$PID_FILE")" 2>/dev/null || true
-    sleep 1
-  elif port_in_use "$EFFECTIVE_PORT"; then
-    fail "127.0.0.1:${EFFECTIVE_PORT} is already in use by another process. Free the port or pass --port <free-port>."
+  OLD_PID=""
+  if [[ -f "$PID_FILE" ]]; then
+    OLD_PID="$(cat "$PID_FILE")"
+    [[ "$OLD_PID" =~ ^[1-9][0-9]*$ && "$OLD_PID" != 1 ]] || fail "Invalid echobox.pid; check the local service."
+    if ! kill -0 "$OLD_PID" 2>/dev/null; then
+      OLD_PID=""
+    else
+      OLD_CMD="$(ps -p "$OLD_PID" -o args=)"
+      [[ "$OLD_CMD" == *"$ROOT_DIR/backend/.venv/bin/python -m uvicorn app.main:app "* ]] || fail "PID does not belong to this EchoBox."
+    fi
+  fi
+  if [[ -z "$OLD_PID" ]] && port_in_use "$EFFECTIVE_PORT"; then
+    fail "127.0.0.1:${EFFECTIVE_PORT} is already in use by another process."
   fi
 
   if [[ "$DRY_RUN" == "true" ]]; then
@@ -293,9 +332,19 @@ else
   if [[ ! -x "$ROOT_DIR/backend/.venv/bin/python" ]]; then
     log "Creating Python virtual environment at backend/.venv..."
     "$PYTHON_BIN" -m venv "$ROOT_DIR/backend/.venv"
-    "$ROOT_DIR/backend/.venv/bin/python" -m pip install --upgrade pip >/dev/null
-    "$ROOT_DIR/backend/.venv/bin/python" -m pip install -e "$ROOT_DIR/backend"
   fi
+  if [[ -n "$OLD_PID" ]]; then
+    log "Stopping previous local EchoBox process (PID $OLD_PID)..."
+    kill "$OLD_PID"
+    for _ in {1..30}; do
+      if ! kill -0 "$OLD_PID" 2>/dev/null; then break; fi
+      sleep 1
+    done
+    if kill -0 "$OLD_PID" 2>/dev/null; then fail "Previous EchoBox process is still stopping."; fi
+  fi
+  "$ROOT_DIR/backend/.venv/bin/python" -m pip install uv==0.13.15
+  UV_PROJECT_ENVIRONMENT="$ROOT_DIR/backend/.venv" "$ROOT_DIR/backend/.venv/bin/python" -m uv sync \
+    --project "$ROOT_DIR/backend" --frozen --inexact --no-install-project
 
   log "Starting EchoBox locally on 127.0.0.1:${EFFECTIVE_PORT}..."
   export DATA_DIR="$DATA_DIR"

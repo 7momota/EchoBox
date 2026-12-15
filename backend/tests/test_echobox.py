@@ -16,7 +16,7 @@ from app.models.domain import ParsedContent, SourceType
 from app.models.schemas import DigestBlocks, DigestThemeCluster, DigestTopPick, SummaryOutput
 from app.parsers.base import ParseInput, ParserContext
 from app.parsers.bilibili_parser import BilibiliParser, merge_subtitle_segments, sign_wbi_params
-from app.parsers.heybox_parser import HeyboxParser, _parse_heybox_html
+from app.parsers.heybox_parser import _parse_heybox_html
 from app.parsers.image_parser import ImageParser
 from app.services.llm_service import parse_summary_output
 from app.main import create_app
@@ -622,9 +622,8 @@ async def test_article_images_download_vision_and_cleanup(
     respx_mock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from app.models.domain import ImageAttachment
     from app.parsers.media_utils import ArticleImageCandidate, download_and_store_article_images
-    from app.services.llm_service import LLMService, normalize_digest_payload
+    from app.services.llm_service import normalize_digest_payload
 
     for var in ("ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"):
         monkeypatch.delenv(var, raising=False)

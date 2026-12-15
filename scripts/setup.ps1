@@ -224,18 +224,22 @@ try {
         }
 
         $pidFile = Join-Path $DataDir 'echobox.pid'
+        $oldProc = $null
         if (Test-Path -LiteralPath $pidFile -PathType Leaf) {
             $oldPidRaw = (Get-Content -LiteralPath $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1)
             if ($oldPidRaw -and $oldPidRaw.Trim() -match '^\d+$') {
                 $oldPidInt = [int]$oldPidRaw.Trim()
                 $oldProc = Get-Process -Id $oldPidInt -ErrorAction SilentlyContinue
                 if ($oldProc) {
-                    Write-Info "Stopping previous local EchoBox process (PID $oldPidInt) for clean restart..."
-                    & taskkill.exe /T /F /PID $oldPidInt 2>&1 | Out-Null
-                    Start-Sleep -Seconds 1
+                    $command = (Get-CimInstance Win32_Process -Filter "ProcessId = $oldPidInt").CommandLine
+                    if (-not $command -or $command.IndexOf($venvPy, [StringComparison]::OrdinalIgnoreCase) -lt 0 -or
+                        $command -notmatch ' -m uvicorn app\.main:app ') {
+                        throw "The recorded PID does not belong to this EchoBox."
+                    }
                 }
             }
-        } elseif (Test-PortInUse $EffectivePort) {
+        }
+        if (-not $oldProc -and (Test-PortInUse $EffectivePort)) {
             throw "127.0.0.1:$EffectivePort is already in use by another process. Free the port or pass -Port <free-port>."
         }
 
@@ -248,9 +252,21 @@ try {
             Write-Info "Creating Python virtual environment at backend\.venv ..."
             & $basePy -m venv (Join-Path $RootDir 'backend\.venv')
             if ($LASTEXITCODE -ne 0) { throw "Failed to create virtual environment." }
-            & $venvPy -m pip install --upgrade pip | Out-Null
-            & $venvPy -m pip install -e (Join-Path $RootDir 'backend')
-            if ($LASTEXITCODE -ne 0) { throw "Failed to install EchoBox backend dependencies." }
+        }
+        if ($oldProc -and -not $oldProc.HasExited) {
+            Write-Info "Stopping previous local EchoBox process (PID $oldPidInt) for clean restart..."
+            & taskkill.exe /T /F /PID $oldPidInt 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Could not stop the local EchoBox process." }
+        }
+        & $venvPy -m pip install uv==0.13.15
+        if ($LASTEXITCODE -ne 0) { throw "Failed to install uv." }
+        $prevUv = $env:UV_PROJECT_ENVIRONMENT
+        try {
+            $env:UV_PROJECT_ENVIRONMENT = Join-Path $RootDir 'backend\.venv'
+            & $venvPy -m uv sync --project (Join-Path $RootDir 'backend') --frozen --inexact --no-install-project
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install locked EchoBox dependencies." }
+        } finally {
+            $env:UV_PROJECT_ENVIRONMENT = $prevUv
         }
 
         $stdoutLog = Join-Path $DataDir 'echobox-stdout.log'

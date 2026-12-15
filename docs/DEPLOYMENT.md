@@ -60,7 +60,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Mode local
    - **禁止模板占位值启动**：若检测到 `ACCESS_TOKEN` 或 `APP_SECRET` 仍是示例默认值，脚本与后端生产校验都会拒绝启动。
 3. **重复执行幂等保护**：
    - 若目录内**已存在 `.env` 或 `data/echobox.db`**，脚本会完整保留原有密钥、配置与全部数据，不会覆盖 `.env`、不会清空数据卷，也不会再次在屏幕打印密钥。
-4. **构建并等待就绪**：执行 `docker compose up -d --build`（或启动本地 `uvicorn`），轮询 `http://127.0.0.1:8000/health` 直到返回 `{"status":"ok",...}`。
+4. **构建并等待就绪**：Linux 脚本先构建镜像、检查非 root 用户的数据权限，再启动容器。升级前请阅读[备份和挂载目录迁移](../SECURITY.md)。本地模式启动 `uvicorn`，轮询 `http://127.0.0.1:8000/health` 直到返回 `{"status":"ok",...}`。
 
 ### 验证成功标志
 
@@ -68,7 +68,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Mode local
 curl -s http://127.0.0.1:8000/health
 ```
 
-返回包含 `"status":"ok"` 与当前版本号（例如 `"version":"4.4.0"`）即表示后端启动成功。在**同一台机器的浏览器**访问 `http://127.0.0.1:8000/` 并输入 `ACCESS_TOKEN` 即可登录。
+返回包含 `"status":"ok"` 与当前版本号（例如 `"version":"4.4.1"`）即表示后端启动成功。在**同一台机器的浏览器**访问 `http://127.0.0.1:8000/` 并输入 `ACCESS_TOKEN` 即可登录。
 
 ---
 
@@ -210,5 +210,5 @@ curl -fsS http://127.0.0.1:8000/health
 | **磁盘空间不足 / 构建失败** | 执行 `df -h` 与 `docker system df`；清理无用构建缓存 `docker builder prune`；若内存或磁盘偏小，使用 `./scripts/setup.sh --skip-playwright`。 |
 | **容器启动但 `/health` 超时** | 执行 `docker compose logs --tail=80 echobox` 检查是否因 `.env` 中仍是占位密钥、文件权限或依赖下载超时导致。 |
 | **需要隔离部署第二套实例** | 使用独立目录与参数避免与默认 `echobox-backend` 冲突：`./scripts/setup.sh --project-name echobox-test --container-name echobox-test --port 18000`。 |
-| **国内网络拉取 PyPI / Playwright 较慢** | 在 `.env` 中设置可选镜像变量 `PIP_INDEX_URL` 和 `PLAYWRIGHT_DOWNLOAD_HOST` 后重新执行 `./scripts/setup.sh`。 |
+| **国内网络拉取 PyPI / Playwright 较慢** | `PIP_INDEX_URL` 仅用于安装 uv。锁定依赖仍需访问公共 PyPI 文件源。浏览器下载可配置 `PLAYWRIGHT_DOWNLOAD_HOST`。 |
 | **Android 客户端提示连不上服务器** | 确认填入的是 `https://你的域名`（非 `127.0.0.1`、非 `http://`、非自签名证书），并先在手机浏览器打开 `https://你的域名/health` 验证证书受系统信任。 |

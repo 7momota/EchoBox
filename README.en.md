@@ -5,7 +5,7 @@
   <p>Recall what you read, check it against the source, and track which evidence changes your mind.</p>
 
   <p>
-    <a href="README.md">简体中文</a> · <strong>English</strong>
+    <a href="README.md">简体中文</a> · <strong>English</strong> · <a href="CHANGELOG.md">Changelog</a> · <a href="SECURITY.md">Upgrades &amp; security</a> · <a href="CONTRIBUTING.md">Contributing</a>
   </p>
 
   <p>
@@ -110,6 +110,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 
 > No Docker? Try local Python 3.12+ mode: `./scripts/setup.sh --mode local` (Linux/macOS) or `.\scripts\setup.ps1 -Mode local` (Windows).
 
+**Upgrading an existing installation?** Back up `data/` and `.env` together and review [bind mount permissions](SECURITY.md) before switching to the non-root container. You can revoke newly paired devices individually in Settings.
+
 **What the script handles automatically**:
 - Creates `.env` from `.env.example` **only on first run**, generating independent cryptographically random `ACCESS_TOKEN` and `APP_SECRET`, locking down permissions (`chmod 600` / user-only NTFS ACL), and printing the initial login token once on the terminal (never logged);
 - Blocks template placeholder credentials; subsequent re-runs preserve existing `.env` secrets, settings, and `./data` intact without re-printing secrets;
@@ -119,7 +121,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1
 
 ```bash
 curl -s http://127.0.0.1:8000/health
-# Expect JSON containing "status":"ok" and "version":"4.4.0"
+# Expect JSON containing "status":"ok" and "version":"4.4.1"
 ```
 
 ### 4. Trusted HTTPS Reverse Proxy (Required for Android & Remote Sync)

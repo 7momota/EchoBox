@@ -4,7 +4,6 @@ import json
 import logging
 import re
 import urllib.parse
-from typing import Any
 
 from app.core.http_client import get_shared_http_client
 from app.core.net_guard import (

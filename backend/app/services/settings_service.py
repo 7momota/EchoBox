@@ -569,14 +569,14 @@ class SettingsService:
                 return (resp.text or "")[:140].strip()
 
             try:
-                client = get_shared_http_client()
-                resp = await client.post(
-                    f"{base_url}/audio/transcriptions",
-                    headers={"Authorization": f"Bearer {api_key}"},
-                    data={"model": model},
-                    files={"file": ("probe.wav", silent_wav, "audio/wav")},
-                    timeout=20.0,
-                )
+                async with httpx.AsyncClient(follow_redirects=False) as client:
+                    resp = await client.post(
+                        f"{base_url}/audio/transcriptions",
+                        headers={"Authorization": f"Bearer {api_key}"},
+                        data={"model": model},
+                        files={"file": ("probe.wav", silent_wav, "audio/wav")},
+                        timeout=20.0,
+                    )
                 if resp.status_code == 200:
                     return TestConnectionResponse(
                         ok=True,

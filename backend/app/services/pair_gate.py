@@ -58,7 +58,7 @@ class DevicePairGate:
         if not self._hash:
             return False
         norm = _normalize(raw_code)
-        if len(norm) == 8 and hmac.compare_digest(_digest(norm), self._hash):
+        if len(norm) == 8 and norm.isascii() and hmac.compare_digest(_digest(norm), self._hash):
             self.cancel()
             return True
         self._attempts += 1

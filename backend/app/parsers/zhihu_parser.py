@@ -4,7 +4,6 @@ import asyncio
 import json
 import logging
 import re
-from typing import Any
 
 from bs4 import BeautifulSoup
 import trafilatura

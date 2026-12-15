@@ -14,6 +14,7 @@ import trafilatura
 
 from app.core.http_client import get_shared_http_client
 from app.core.net_guard import (
+    UnsafeUrlError,
     host_matches_domain,
     safe_http_get,
     sanitize_header_value,
@@ -32,6 +33,22 @@ from app.parsers.media_utils import (
 from app.parsers.snapshot_utils import save_offline_snapshot
 
 logger = logging.getLogger(__name__)
+
+
+async def _guard_request(route: Any) -> None:
+    try:
+        await validate_public_url(route.request.url, fresh=True)
+    except (UnsafeUrlError, ValueError):
+        await route.abort()
+        return
+    await route.continue_()
+
+
+async def _guarded_page(context: Any) -> Any:
+    await context.route("**/*", _guard_request)
+    await context.route_web_socket("**/*", lambda ws: ws.close())
+    return await context.new_page()
+
 
 _HEYBOX_PATH_ID_RE = re.compile(r"/app/bbs/link/([0-9A-Za-z]+)", re.IGNORECASE)
 _ALNUM_ID_RE = re.compile(r"^[0-9A-Za-z]+$")
@@ -178,6 +195,7 @@ class LazyPlaywrightManager:
         context = None
         try:
             context = await browser.new_context(
+                service_workers="block",
                 user_agent=_BROWSER_HEADERS["User-Agent"],
                 locale="zh-CN",
             )
@@ -197,7 +215,7 @@ class LazyPlaywrightManager:
                 if pw_cookies:
                     await context.add_cookies(pw_cookies)
 
-            page = await context.new_page()
+            page = await _guarded_page(context)
             result = RenderedHeyboxResult()
             got_tree = asyncio.Event()
             got_collection = asyncio.Event()
@@ -319,6 +337,7 @@ class LazyPlaywrightManager:
         context = None
         try:
             context = await browser.new_context(
+                service_workers="block",
                 user_agent=_BROWSER_HEADERS["User-Agent"],
                 locale="zh-CN",
             )
@@ -336,7 +355,7 @@ class LazyPlaywrightManager:
                 if pw_cookies:
                     await context.add_cookies(pw_cookies)
 
-            page = await context.new_page()
+            page = await _guarded_page(context)
             await page.goto(url, wait_until="domcontentloaded", timeout=20000)
             await page.wait_for_timeout(1800)
             return await asyncio.wait_for(page.content(), timeout=8.0)
@@ -387,6 +406,7 @@ class LazyPlaywrightManager:
         context = None
         try:
             context = await browser.new_context(
+                service_workers="block",
                 user_agent=_BROWSER_HEADERS["User-Agent"],
                 viewport={"width": 1280, "height": 800},
                 locale="zh-CN",
@@ -410,13 +430,13 @@ class LazyPlaywrightManager:
                 if pw_cookies:
                     await context.add_cookies(pw_cookies)
 
-            page = await context.new_page()
+            page = await _guarded_page(context)
             # Abort heavy video/audio/image/css/font downloads so small-RAM ECS stays fast and stable
             await page.route(
                 "**/*",
                 lambda route: route.abort()
                 if route.request.resource_type in ("media", "font", "image", "stylesheet")
-                else route.continue_(),
+                else route.fallback(),
             )
 
             result = RenderedDouyinResult(final_url=url)

@@ -7,7 +7,6 @@ import json
 import logging
 import random
 import re
-import sqlite3
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -229,24 +228,73 @@ class ItemService:
     def set_entity_sync_hook(self, hook: Any) -> None:
         self._entity_sync_hook = hook
 
+    async def _merge_duplicate(self, conn: aiosqlite.Connection, payload: IngestPayload, canonical_url: str,
+                               ext_msg_id: str | None) -> IngestResponse | None:
+        """Called with the writer reservation held; concurrent note appends cannot be lost."""
+        dup_cur = await conn.execute(
+            """
+            SELECT id, status, source_type, parsed_title, user_note, created_at,
+                   summary_tldr, summary_blocks_json, raw_text, category, tags_json
+            FROM items
+            WHERE canonical_url = ?
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT 1
+            """,
+            (canonical_url,),
+        )
+        dup_row = await dup_cur.fetchone()
+        if dup_row:
+            note_appended = False
+            incoming_note = (payload.user_note or "").strip()
+            now_dup = utc_now_iso()
+            if payload.append_note_on_duplicate and incoming_note:
+                prev_note = (dup_row["user_note"] or "").strip()
+                merged_note = f"{prev_note}\n---\n{incoming_note}" if prev_note else incoming_note
+                await conn.execute(
+                    "UPDATE items SET user_note = ?, updated_at = ? WHERE id = ?",
+                    (merged_note, now_dup, dup_row["id"]),
+                )
+                tags_list = _item_tags(dup_row["tags_json"])
+                await self.db.sync_item_fts(
+                    conn,
+                    item_id=dup_row["id"],
+                    title=dup_row["parsed_title"] or "",
+                    summary_text=_item_search_text(dup_row, merged_note),
+                    tags_text=" ".join([dup_row["category"] or "", *tags_list]),
+                )
+                note_appended = True
+            if payload.collection_id:
+                c_ok = await conn.execute(
+                    "SELECT 1 FROM collections WHERE id = ?", (payload.collection_id.strip(),)
+                )
+                if await c_ok.fetchone():
+                    await conn.execute(
+                        "INSERT OR IGNORE INTO collection_items (collection_id, item_id, added_at) VALUES (?, ?, ?)",
+                        (payload.collection_id.strip(), dup_row["id"], now_dup),
+                    )
+                    await conn.execute("UPDATE collections SET updated_at=? WHERE id=?",
+                                       (now_dup, payload.collection_id.strip()))
+            if ext_msg_id:
+                await conn.execute(
+                    "INSERT INTO ingest_receipts(external_msg_id,item_id) VALUES(?,?)",
+                    (ext_msg_id, dup_row["id"]),
+                )
+            if note_appended or payload.collection_id or ext_msg_id:
+                await conn.commit()
+                self.db.bump_version()
+            return IngestResponse(
+                item_id=dup_row["id"],
+                status=dup_row["status"],
+                source_type=dup_row["source_type"],
+                deduplicated=True,
+                existing_title=dup_row["parsed_title"],
+                existing_created_at=dup_row["created_at"],
+                note_appended=note_appended,
+            )
+        return None
+
     async def ingest(self, payload: IngestPayload, *, priority: int = 0) -> IngestResponse:
         ext_msg_id = (payload.external_msg_id or "").strip() or None
-        # Idempotent deduplication for external webhook retries (e.g. WeCom MsgId)
-        if ext_msg_id:
-            async with self.db.connect() as conn:
-                cur = await conn.execute(
-                    "SELECT id, status, source_type FROM items WHERE external_msg_id = ?",
-                    (ext_msg_id,),
-                )
-                existing = await cur.fetchone()
-            if existing:
-                return IngestResponse(
-                    item_id=existing["id"],
-                    status=existing["status"],
-                    source_type=existing["source_type"],
-                    deduplicated=True,
-                )
-
         effective_url = payload.raw_url or extract_first_url(payload.raw_text)
         canonical_url = normalize_url(effective_url) if effective_url else None
         source_type = self.parser_registry.detect_source_type(
@@ -255,61 +303,7 @@ class ItemService:
             explicit_source_type=payload.source_type,
         )
 
-        # Canonical URL deduplication (unless force_duplicate=True or raw media upload without URL)
-        if canonical_url and not payload.force_duplicate and not payload.media_bytes:
-            async with self.db.connect() as conn:
-                dup_cur = await conn.execute(
-                    """
-                    SELECT id, status, source_type, parsed_title, user_note, created_at,
-                           summary_tldr, summary_blocks_json, raw_text, category, tags_json
-                    FROM items
-                    WHERE canonical_url = ?
-                    ORDER BY created_at DESC
-                    LIMIT 1
-                    """,
-                    (canonical_url,),
-                )
-                dup_row = await dup_cur.fetchone()
-                if dup_row:
-                    note_appended = False
-                    incoming_note = (payload.user_note or "").strip()
-                    now_dup = utc_now_iso()
-                    if payload.append_note_on_duplicate and incoming_note:
-                        prev_note = (dup_row["user_note"] or "").strip()
-                        merged_note = f"{prev_note}\n---\n{incoming_note}" if prev_note else incoming_note
-                        await conn.execute(
-                            "UPDATE items SET user_note = ?, updated_at = ? WHERE id = ?",
-                            (merged_note, now_dup, dup_row["id"]),
-                        )
-                        tags_list = _item_tags(dup_row["tags_json"])
-                        await self.db.sync_item_fts(
-                            conn,
-                            item_id=dup_row["id"],
-                            title=dup_row["parsed_title"] or "",
-                            summary_text=_item_search_text(dup_row, merged_note),
-                            tags_text=" ".join([dup_row["category"] or "", *tags_list]),
-                        )
-                        note_appended = True
-                    if payload.collection_id:
-                        c_ok = await conn.execute(
-                            "SELECT 1 FROM collections WHERE id = ?", (payload.collection_id.strip(),)
-                        )
-                        if await c_ok.fetchone():
-                            await conn.execute(
-                                "INSERT OR IGNORE INTO collection_items (collection_id, item_id, added_at) VALUES (?, ?, ?)",
-                                (payload.collection_id.strip(), dup_row["id"], now_dup),
-                            )
-                    if note_appended or payload.collection_id:
-                        await conn.commit()
-                    return IngestResponse(
-                        item_id=dup_row["id"],
-                        status=dup_row["status"],
-                        source_type=dup_row["source_type"],
-                        deduplicated=True,
-                        existing_title=dup_row["parsed_title"],
-                        existing_created_at=dup_row["created_at"],
-                        note_appended=note_appended,
-                    )
+        dedup = bool(canonical_url and not payload.force_duplicate and not payload.media_bytes)
 
         # If user sent mixed text like "【B站视频】 https://b23.tv/xxx 晚上看", keep text intact
         item_id = new_id()
@@ -333,19 +327,41 @@ class ItemService:
                 payload.media_filename or (payload.extra_meta or {}).get("filename"),
             )
 
-        # Pre-tokenize FTS fields off-thread BEFORE opening the SQLite write transaction
-        title_seg, summary_seg, tags_seg = await self.db.prepare_fts_segments(
-            initial_title, payload.raw_text or payload.user_note or "", source_type
-        )
         try:
+            # Pre-tokenize FTS fields off-thread BEFORE opening the SQLite write transaction
+            title_seg, summary_seg, tags_seg = await self.db.prepare_fts_segments(
+                initial_title, "\n".join(filter(None, (payload.raw_text, payload.user_note))), source_type
+            )
             async with self.db.connect() as conn:
+                await conn.execute("BEGIN IMMEDIATE")
+                if ext_msg_id:
+                    cur = await conn.execute(
+                        """SELECT id,status,source_type FROM items WHERE external_msg_id=?
+                           UNION ALL SELECT i.id,i.status,i.source_type FROM ingest_receipts r
+                           JOIN items i ON i.id=r.item_id WHERE r.external_msg_id=? LIMIT 1""",
+                        (ext_msg_id, ext_msg_id),
+                    )
+                    existing = await cur.fetchone()
+                    if existing:
+                        await conn.rollback()
+                        if staged_rel:
+                            try:
+                                (self.settings.media_path / staged_rel).unlink(missing_ok=True)
+                            except OSError:
+                                logger.warning("Unable to remove duplicate upload for %s", item_id)
+                        return IngestResponse(item_id=existing["id"], status=existing["status"],
+                                              source_type=existing["source_type"], deduplicated=True)
+                if dedup and canonical_url:
+                    duplicate = await self._merge_duplicate(conn, payload, canonical_url, ext_msg_id)
+                    if duplicate is not None:
+                        return duplicate
                 ins_cur = await conn.execute(
                     """
                     INSERT INTO items (
                         id, connector, source_type, status, raw_url, canonical_url, raw_text, user_note,
-                        media_path, parsed_title, parsed_meta_json, external_msg_id, created_at, updated_at
+                        media_path, parsed_title, parsed_meta_json, external_msg_id, created_at, updated_at, dedup_primary
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         item_id,
@@ -362,6 +378,7 @@ class ItemService:
                         ext_msg_id,
                         now,
                         now,
+                        int(dedup),
                     ),
                 )
                 if payload.collection_id:
@@ -383,26 +400,12 @@ class ItemService:
                 )
                 await conn.commit()
             self.db.bump_version()
-        except sqlite3.IntegrityError:
+        except Exception:
             if staged_rel:
                 try:
                     (self.settings.media_path / staged_rel).unlink(missing_ok=True)
                 except OSError:
-                    pass
-            if ext_msg_id:
-                async with self.db.connect() as conn:
-                    cur = await conn.execute(
-                        "SELECT id, status, source_type FROM items WHERE external_msg_id = ?",
-                        (ext_msg_id,),
-                    )
-                    existing = await cur.fetchone()
-                if existing:
-                    return IngestResponse(
-                        item_id=existing["id"],
-                        status=existing["status"],
-                        source_type=existing["source_type"],
-                        deduplicated=True,
-                    )
+                    logger.warning("Unable to clean up staged upload for %s", item_id)
             raise
 
         await self.queue_worker.enqueue(
@@ -1808,13 +1811,14 @@ class ItemService:
     async def retry_item(self, item_id: str, reparse: bool = True) -> bool:
         async with self.db.connect() as conn:
             cur = await conn.execute(
-                "UPDATE items SET status = ?, error_message = NULL, updated_at = ? WHERE id = ?",
-                (ItemStatus.PENDING, utc_now_iso(), item_id),
+                "UPDATE items SET status = ?, error_message = NULL, retry_at=NULL, retry_count=0, retry_reparse=?, updated_at = ? WHERE id = ?",
+                (ItemStatus.PENDING, int(reparse), utc_now_iso(), item_id),
             )
             await conn.commit()
             if cur.rowcount == 0:
                 return False
 
+        self.db.bump_version()
         await self.queue_worker.enqueue(item_id=item_id, reparse=reparse)
         return True
 

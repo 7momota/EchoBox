@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import aclosing
 import logging
 import urllib.parse
 from typing import Any, Literal
@@ -8,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from fastapi.responses import StreamingResponse
 
 from app.api.deps import AppContainer, get_container
+from app.core.devices import device_active
 from app.core.security import require_access_token, require_media_token
 from app.models.schemas import (
     AutoRuleCreateRequest,
@@ -252,10 +254,19 @@ async def delete_rule(
     summary="实时 SSE 事件流（推送解析阶段进度、新入库、研报与雷达通知）",
 )
 async def stream_events(
+    request: Request,
     container: AppContainer = Depends(get_container),
 ) -> StreamingResponse:
+    async def authorized_events():
+        device_id = getattr(request.state, "device_id", None)
+        async with aclosing(container.event_bus.subscribe()) as events:
+            async for frame in events:
+                if device_id and not await device_active(request, device_id):
+                    break
+                yield frame
+
     return StreamingResponse(
-        container.event_bus.subscribe(),
+        authorized_events(),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",

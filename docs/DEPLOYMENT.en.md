@@ -60,7 +60,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Mode local
    - **Blocks template defaults**: Refuses to start if `ACCESS_TOKEN` or `APP_SECRET` still holds an example/dev placeholder.
 3. **Idempotent Re-Runs**:
    - Detects existing `.env` and `data/echobox.db`, preserving all secrets, settings, and records without resetting volumes or re-printing secrets.
-4. **Build & Health Wait**: Runs `docker compose up -d --build` (or local `uvicorn`) and polls `http://127.0.0.1:8000/health` until `{"status":"ok",...}` is returned.
+4. **Build & Health Wait**: Review [backup and mount permissions](../SECURITY.md) before upgrading. The Linux script checks data access as a non-root user before replacing a container. The installer starts the container or local `uvicorn` and polls `http://127.0.0.1:8000/health` until `{"status":"ok",...}` is returned.
 
 ### Verify Deployment
 
@@ -68,7 +68,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup.ps1 -Mode local
 curl -s http://127.0.0.1:8000/health
 ```
 
-A JSON response containing `"status":"ok"` and `"version":"4.4.0"` confirms the backend is live. Open `http://127.0.0.1:8000/` in a browser **on the same host** and sign in with your `ACCESS_TOKEN`.
+A JSON response containing `"status":"ok"` and `"version":"4.4.1"` confirms the backend is live. Open `http://127.0.0.1:8000/` in a browser **on the same host** and sign in with your `ACCESS_TOKEN`.
 
 ---
 
@@ -207,5 +207,5 @@ curl -fsS http://127.0.0.1:8000/health
 | **Low disk space / build failure** | Inspect `df -h` and `docker system df`; run `docker builder prune`; pass `--skip-playwright` on small instances. |
 | **`/health` timeout** | Inspect `docker compose logs --tail=80 echobox` for placeholder credentials, permission issues, or slow network downloads. |
 | **Running an isolated second instance** | Use a separate directory and custom identifiers so you never collide with `echobox-backend`: `./scripts/setup.sh --project-name echobox-test --container-name echobox-test --port 18000`. |
-| **Slow PyPI / Playwright downloads** | Set optional `PIP_INDEX_URL` and `PLAYWRIGHT_DOWNLOAD_HOST` in `.env` before re-running `./scripts/setup.sh`. |
+| **Slow PyPI / Playwright downloads** | `PIP_INDEX_URL` applies to uv bootstrap. Locked dependencies require access to public PyPI files. Set `PLAYWRIGHT_DOWNLOAD_HOST` for Chromium downloads. |
 | **Android app cannot connect** | Ensure you entered a public `https://yourdomain.com` URL (never `127.0.0.1`, never `http://`, never untrusted self-signed certs). Verify `https://yourdomain.com/health` in the phone's browser first. |

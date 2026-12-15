@@ -542,12 +542,15 @@ class LLMService:
                         self._no_json_mode_models.add(model_key)
                     continue
                 last_exc = exc
+                # A persisted summary job owns its retry budget. Never multiply attempts here.
+                if operation == "summarize" and item_id:
+                    raise
                 if attempt < max_attempts - 1 and self._is_retryable_error(exc):
                     delay = (0.8 * (2**attempt)) + random.uniform(0.05, 0.35)
                     logger.warning(
                         "Transient LLM error on %s (%s), retrying in %.2fs (attempt %d/%d)",
                         operation,
-                        type(exc).__name__ if operation == "study_coach" else exc,
+                        type(exc).__name__,
                         delay,
                         attempt + 1,
                         max_attempts,

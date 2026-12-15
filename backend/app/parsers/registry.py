@@ -3,7 +3,6 @@ from __future__ import annotations
 import re
 import urllib.parse
 
-from app.models.domain import SourceType
 from app.parsers.base import BaseParser
 from app.parsers.bilibili_parser import BilibiliParser
 from app.parsers.document_parser import DocumentParser

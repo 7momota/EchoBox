@@ -10,7 +10,6 @@ from typing import Any
 
 import httpx
 
-from app.core.http_client import get_shared_http_client
 
 # Bounded 30s TTL cache for verified-public DNS hostnames (avoids redundant getaddrinfo across CDN galleries & redirects)
 _PUBLIC_HOST_DNS_TTL_SEC = 30.0
@@ -84,12 +83,18 @@ def validate_url_syntax(url: str) -> tuple[str, str]:
     if not url or not isinstance(url, str):
         raise UnsafeUrlError("URL 不能为空")
     raw = url.strip()
-    parsed = urllib.parse.urlparse(raw)
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        _ = parsed.port
+    except ValueError as exc:
+        raise UnsafeUrlError("URL 格式不正确") from exc
+    if parsed.username is not None or "\\" in raw or any(ord(c) < 32 for c in raw):
+        raise UnsafeUrlError("禁止使用带凭据或控制字符的 URL")
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
         raise UnsafeUrlError(f"不支持的 URL 协议: {scheme or 'empty'}")
     host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host:
+    if not host or "%" in host:
         raise UnsafeUrlError("URL 缺少有效主机名")
     if host in _BLOCKED_HOSTNAMES or any(host.endswith(suf) for suf in _BLOCKED_SUFFIXES):
         raise UnsafeUrlError(f"禁止访问内网或本地主机: {host}")
@@ -104,7 +109,27 @@ def validate_url_syntax(url: str) -> tuple[str, str]:
     return raw, host
 
 
-async def validate_public_url(url: str) -> str:
+async def public_addresses(host: str) -> list[str]:
+    """Never use cached DNS results for a new socket."""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            infos = await asyncio.wait_for(
+                asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM), 3.0
+            )
+        except (OSError, TimeoutError, UnicodeError) as exc:
+            raise UnsafeUrlError("无法验证目标域名") from exc
+        addresses = list(dict.fromkeys(str(info[4][0]) for info in infos))
+    else:
+        addresses = [host]
+    if not addresses or any("%" in addr or not _is_public_ip(addr) for addr in addresses):
+        _public_host_dns_cache.pop(host, None)
+        raise UnsafeUrlError("目标域名未解析到安全的公网地址")
+    return addresses
+
+
+async def validate_public_url(url: str, *, fresh: bool = False) -> str:
     """Validate that URL uses http(s) and resolves only to public routable IPs (anti-SSRF)."""
     raw, host = validate_url_syntax(url)
     try:
@@ -115,28 +140,10 @@ async def validate_public_url(url: str) -> str:
 
     now = time.monotonic()
     cached_exp = _public_host_dns_cache.get(host)
-    if cached_exp is not None and now < cached_exp:
+    if not fresh and cached_exp is not None and now < cached_exp:
         return raw
 
-    loop = asyncio.get_running_loop()
-    try:
-        infos = await asyncio.wait_for(
-            loop.getaddrinfo(host, None, type=socket.SOCK_STREAM),
-            timeout=3.0,
-        )
-    except (socket.gaierror, TimeoutError, OSError):
-        # Unresolvable hostnames cannot connect to real sockets (and allow offline mocked hosts in unit tests)
-        return raw
-
-    for family, _, _, _, sockaddr in infos:
-        ip_str = sockaddr[0]
-        if "%" in ip_str:
-            ip_str = ip_str.split("%", 1)[0]
-        if not _is_public_ip(ip_str):
-            _public_host_dns_cache.pop(host, None)
-            raise UnsafeUrlError(f"目标域名解析到受限内网地址: {host}")
-
-    if infos:
+    if await public_addresses(host):
         if len(_public_host_dns_cache) >= _PUBLIC_HOST_DNS_MAX:
             expired = [h for h, exp in _public_host_dns_cache.items() if now >= exp]
             for h in expired:
@@ -191,6 +198,7 @@ async def safe_http_get(
     timeout: float | httpx.Timeout | None = None,
 ) -> SafeHttpResponse:
     """SSRF-safe, redirect-validated, streaming byte-capped HTTP GET."""
+    from app.core.http_client import get_shared_http_client
     http_client = client or get_shared_http_client()
     current_url = await validate_public_url(url)
     req_headers: dict[str, str] = {}
@@ -200,15 +208,17 @@ async def safe_http_get(
             if sv:
                 req_headers[k] = sv
 
-    initial_host = (urllib.parse.urlparse(current_url).hostname or "").lower()
+    def origin(value: str) -> tuple[str, str, int | None]:
+        u = httpx.URL(value)
+        return u.scheme, u.host, u.port
+
+    initial_origin = origin(current_url)
 
     for _ in range(max_redirects + 1):
-        cur_host = (urllib.parse.urlparse(current_url).hostname or "").lower()
+        if drop_auth_on_cross_host and origin(current_url) != initial_origin:
+            req_headers = {k: v for k, v in req_headers.items()
+                           if k.lower() not in {"cookie", "authorization", "proxy-authorization", "x-api-key"}}
         hop_headers = dict(req_headers)
-        if drop_auth_on_cross_host and cur_host != initial_host:
-            for sensitive in list(hop_headers.keys()):
-                if sensitive.lower() in ("cookie", "authorization"):
-                    hop_headers.pop(sensitive, None)
 
         stream_kwargs: dict[str, Any] = {
             "headers": hop_headers or None,

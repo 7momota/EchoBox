@@ -1,4 +1,4 @@
-# EchoBox 4.4.0 使用指南 · 用一个问题组织长期阅读
+# EchoBox 4.4.1 使用指南 · 用一个问题组织长期阅读
 
 > [English Version](GUIDE.en.md) · [返回首页](../README.md) · [部署指南](DEPLOYMENT.md)
 

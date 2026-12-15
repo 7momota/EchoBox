@@ -4,14 +4,17 @@ import asyncio
 import itertools
 import json
 import logging
+import time
+
+import httpx
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable
+from typing import Awaitable, Callable
 
 from app.connectors.registry import ConnectorRegistry
 from app.core.config import Settings
 from app.core.db import Database
 from app.core.events import EventBus
-from app.models.domain import ItemStatus, ParsedContent, new_id, utc_now_iso
+from app.models.domain import ItemStatus, ParsedContent, utc_now_iso
 from app.models.schemas import QualityAuditOutput, SummaryOutput
 from app.parsers.base import ParseInput, ParserContext
 from app.parsers.media_utils import load_gallery_attachments
@@ -60,6 +63,7 @@ class QueueWorker:
         self._queue: asyncio.PriorityQueue[tuple[int, int, QueueJob]] = asyncio.PriorityQueue()
         self._seq = itertools.count()
         self._queued_jobs: dict[str, QueueJob] = {}
+        self._delayed: dict[str, asyncio.TimerHandle] = {}
         self._active_ids: set[str] = set()
         self._tasks: list[asyncio.Task[None]] = []
         self._running = False
@@ -96,6 +100,10 @@ class QueueWorker:
 
     async def stop(self) -> None:
         self._running = False
+        for iid, timer in self._delayed.items():
+            timer.cancel()
+            self._queued_jobs.pop(iid, None)
+        self._delayed.clear()
         for t in self._tasks:
             t.cancel()
         if self._tasks:
@@ -117,10 +125,14 @@ class QueueWorker:
             # Allow upgrading a queued audit_only job to a full reparse/retry job
             if audit_only and not existing.audit_only:
                 return
-            if existing.audit_only == audit_only and eff_priority >= existing.priority:
+            if (item_id not in self._delayed and existing.audit_only == audit_only
+                    and eff_priority >= existing.priority and existing.reparse == reparse):
                 return
         if item_id in self._active_ids and audit_only and not force_audit:
             return
+        timer = self._delayed.pop(item_id, None)
+        if timer:
+            timer.cancel()
         job = QueueJob(
             item_id=item_id,
             reparse=reparse,
@@ -139,7 +151,7 @@ class QueueWorker:
         """Re-enqueue items stuck in pending/processing after an unexpected restart."""
         async with self.db.connect() as conn:
             cur = await conn.execute(
-                "SELECT id FROM items WHERE status IN (?, ?) ORDER BY created_at ASC",
+                "SELECT id, retry_at, retry_reparse FROM items WHERE status IN (?, ?) ORDER BY created_at ASC",
                 (ItemStatus.PENDING, ItemStatus.PROCESSING),
             )
             rows = await cur.fetchall()
@@ -147,13 +159,78 @@ class QueueWorker:
         for row in rows:
             iid = row["id"]
             if iid not in self._queued_jobs and iid not in self._active_ids:
-                job = QueueJob(item_id=iid, reparse=True, priority=1)
-                self._queued_jobs[iid] = job
-                await self._queue.put((1, next(self._seq), job))
+                self._schedule(iid, bool(row["retry_reparse"]), row["retry_at"] or 0)
                 recovered += 1
         if recovered:
             logger.info("Recovered %d pending items into worker queue", recovered)
         return recovered
+
+    def _schedule(self, iid: str, reparse: bool, due: float) -> None:
+        job = QueueJob(item_id=iid, reparse=reparse, priority=1)
+        self._queued_jobs[iid] = job
+
+        def ready() -> None:
+            self._delayed.pop(iid, None)
+            if self._queued_jobs.get(iid) is job and iid not in self._active_ids:
+                self._queue.put_nowait((job.priority, next(self._seq), job))
+
+        delay = min(300, due - time.time())
+        if delay > 0:
+            self._delayed[iid] = asyncio.get_running_loop().call_later(delay, ready)
+        else:
+            ready()
+
+    @staticmethod
+    def _retry_delay(exc: Exception, attempts: int) -> float | None:
+        # Bound both the provider's delay and the total number of attempts.
+        if attempts >= 3:
+            return None
+        delay = 5.0 * 4 ** attempts
+        if LLMService._is_retryable_error(exc):
+            response = getattr(exc, "response", None)
+            if response is None:
+                return delay
+        elif isinstance(exc, httpx.HTTPStatusError):
+            response = exc.response
+        elif isinstance(exc, (TimeoutError, httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)):
+            return delay
+        else:
+            return None
+        if response is not None:
+            if response.status_code not in {408, 429, 500, 502, 503, 504}:
+                return None
+            value = response.headers.get("retry-after", "")
+            if value.isascii() and value.isdigit() and len(value) <= 9:
+                delay = max(delay, min(300, int(value)))
+        return delay
+
+    async def _record_failure(self, job: QueueJob, exc: Exception) -> None:
+        # Never persist exception text: provider URLs may carry credentials.
+        logger.warning("Job %s stopped (%s)", job.item_id, type(exc).__name__)
+        if job.audit_only:
+            return
+        async with self.db.connect() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
+            row = await (await conn.execute(
+                "SELECT status, retry_count, retry_reparse FROM items WHERE id=?", (job.item_id,)
+            )).fetchone()
+            if not row or row["status"] != ItemStatus.PROCESSING:
+                return  # Deleted, explicitly resubmitted or committed before a slow post-hook.
+            delay = self._retry_delay(exc, row["retry_count"])
+            due = time.time() + delay if delay else None
+            message = f"服务暂时不可用，{int(delay)} 秒后重试" if due else "处理失败，请检查来源及服务设置后重试"
+            await conn.execute(
+                """UPDATE items SET status=?, retry_count=retry_count+?, retry_at=?,
+                   error_message=?, updated_at=? WHERE id=?""",
+                (ItemStatus.PENDING if due else ItemStatus.FAILED, int(bool(due)), due,
+                 message, utc_now_iso(), job.item_id),
+            )
+            await conn.commit()
+            self.db.bump_version()
+        pending = self._queued_jobs.get(job.item_id)
+        if due and (pending is None or pending.audit_only):
+            self._schedule(job.item_id, bool(row["retry_reparse"]), due)
+        self._emit_stage(job.item_id, "queued" if due else "failed", message)
 
     async def _run_loop(self, worker_idx: int) -> None:
         while self._running:
@@ -168,36 +245,31 @@ class QueueWorker:
                 self._active_ids.add(job.item_id)
                 try:
                     await asyncio.wait_for(self.process_item(job), timeout=self.job_timeout_sec)
-                except asyncio.TimeoutError:
-                    logger.error("Worker %d timed out processing item %s (>%ss)", worker_idx, job.item_id, self.job_timeout_sec)
-                    if not job.audit_only:
-                        now = utc_now_iso()
-                        async with self.db.connect() as conn:
-                            await conn.execute(
-                                "UPDATE items SET status = ?, error_message = ?, updated_at = ? WHERE id = ?",
-                                (ItemStatus.FAILED, "处理超时，请稍后点击重试", now, job.item_id),
-                            )
-                            await conn.commit()
-                        self._emit_stage(job.item_id, "failed", "处理超时")
                 except Exception as exc:
-                    logger.exception("Unhandled error in worker %d processing item %s: %s", worker_idx, job.item_id, exc)
+                    try:
+                        await self._record_failure(job, exc)
+                    except Exception as save_error:
+                        logger.error("Worker %d could not store failure for %s (%s)",
+                                     worker_idx, job.item_id, type(save_error).__name__)
                 finally:
                     self._active_ids.discard(job.item_id)
                     # Follow-up work may have been queued during this run. Only
                     # make it available after the current job has finished.
                     pending = self._queued_jobs.get(job.item_id)
-                    if pending is not None:
+                    if pending is not None and job.item_id not in self._delayed:
                         self._queue.put_nowait((pending.priority, next(self._seq), pending))
                     self._queue.task_done()
             except asyncio.CancelledError:
                 break
 
-    def _safe_unlink(self, rel_path: str | None) -> None:
+    def _safe_unlink(self, item_id: str, rel_path: str | None) -> None:
         if not rel_path:
             return
         try:
             media_root_resolved = self.settings.media_path.resolve()
             f = (media_root_resolved / rel_path).resolve()
+            if not f.name.startswith((item_id + "_", item_id + ".")):
+                return
             if f.is_relative_to(media_root_resolved) and f.is_file():
                 f.unlink()
         except Exception as exc:
@@ -253,6 +325,7 @@ class QueueWorker:
 
         now = utc_now_iso()
         async with self.db.connect() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
             fresh_cur = await conn.execute("SELECT quality_override FROM items WHERE id = ?", (job.item_id,))
             fresh = await fresh_cur.fetchone()
             if not fresh:
@@ -280,6 +353,7 @@ class QueueWorker:
                     (job.item_id,),
                 )
             await conn.commit()
+            self.db.bump_version()
 
     async def process_item(self, job: QueueJob) -> None:
         if job.audit_only:
@@ -292,8 +366,8 @@ class QueueWorker:
             if not row:
                 return
             await conn.execute(
-                "UPDATE items SET status = ?, error_message = NULL, updated_at = ? WHERE id = ?",
-                (ItemStatus.PROCESSING, utc_now_iso(), job.item_id),
+                "UPDATE items SET status = ?, error_message = NULL, retry_at=NULL, retry_reparse=?, updated_at = ? WHERE id = ?",
+                (ItemStatus.PROCESSING, int(job.reparse), utc_now_iso(), job.item_id),
             )
             await conn.commit()
 
@@ -307,283 +381,265 @@ class QueueWorker:
         old_gallery = self._extract_gallery_paths(extra_meta)
         newly_created_files: set[str] = set()
 
-        try:
-            max_article_images = await self.settings_service.get_max_article_images()
-            asr_config = await self.settings_service.get_asr_config()
+        max_article_images = await self.settings_service.get_max_article_images()
+        asr_config = await self.settings_service.get_asr_config()
 
-            # Step 1: Parse or reuse previously parsed content
-            if did_reparse:
-                self._emit_stage(job.item_id, "parsing", f"正在解析 {source_type} 原始正文与媒体")
-                cookies = await self.settings_service.get_cookies()
-                ctx = ParserContext(
-                    settings=self.settings,
-                    media_root=self.settings.media_path,
-                    cookies=cookies,
-                    wecom_connector=self.connectors.wecom if self.connectors.wecom.is_enabled() else None,
-                    wecom_kf_connector=self.connectors.wecom_kf if self.connectors.wecom_kf.is_enabled() else None,
-                    max_article_images=max_article_images,
-                    asr_config=asr_config,
-                )
-                # Direct-image URL items keep raw_url; allow WebParser re-fetch on explicit reparse
-                resolve_explicit = None if (source_type == "image" and row["raw_url"]) else source_type
-                parser = self.parser_registry.resolve(row["raw_url"], explicit_source_type=resolve_explicit)
-                parsed = await parser.parse(
-                    ParseInput(
-                        item_id=job.item_id,
-                        source_type=source_type,
-                        raw_url=row["raw_url"],
-                        raw_text=row["raw_text"],
-                        user_note=row["user_note"],
-                        media_bytes=job.media_bytes,
-                        media_path=row["media_path"],
-                        extra_meta=extra_meta,
-                    ),
-                    ctx,
-                )
-                degraded_reason = parsed.degraded_reason
-
-                new_gallery = self._extract_gallery_paths(parsed.meta)
-                new_snapshot_path = (parsed.meta or {}).get("snapshot_path")
-                newly_created_files = set(new_gallery - old_gallery)
-                if parsed.media_path and parsed.media_path != old_media_path:
-                    newly_created_files.add(parsed.media_path)
-                if parsed.thumb_path and parsed.thumb_path != old_thumb_path:
-                    newly_created_files.add(parsed.thumb_path)
-                if new_snapshot_path and new_snapshot_path != old_snapshot_path:
-                    newly_created_files.add(str(new_snapshot_path))
-
-                # Clean up stale gallery / thumb / media / snapshot files left behind by an earlier parse
-                for stale_rel in old_gallery - new_gallery:
-                    self._safe_unlink(stale_rel)
-                if old_thumb_path and parsed.thumb_path and parsed.thumb_path != old_thumb_path:
-                    self._safe_unlink(old_thumb_path)
-                if old_media_path and parsed.media_path and parsed.media_path != old_media_path:
-                    self._safe_unlink(old_media_path)
-                if old_snapshot_path and new_snapshot_path and new_snapshot_path != old_snapshot_path:
-                    self._safe_unlink(str(old_snapshot_path))
-            else:
-                # Re-summarize using cached parsed_content (and reload screenshot / gallery images)
-                image_b64 = None
-                if source_type == "image" and row["media_path"]:
-                    import base64
-
-                    img_file = self.settings.media_path / row["media_path"]
-                    if img_file.exists():
-                        image_b64 = base64.b64encode(await asyncio.to_thread(img_file.read_bytes)).decode("ascii")
-
-                gallery_attachments = await asyncio.to_thread(
-                    load_gallery_attachments,
-                    extra_meta.get("gallery"),
-                    media_root=self.settings.media_path,
-                    max_images=max_article_images,
-                )
-                prev_degraded = row["degraded_reason"]
-                if prev_degraded == "llm_json_fallback":
-                    prev_degraded = None
-
-                parsed = ParsedContent(
+        # Step 1: Parse or reuse previously parsed content
+        if did_reparse:
+            self._emit_stage(job.item_id, "parsing", f"正在解析 {source_type} 原始正文与媒体")
+            cookies = await self.settings_service.get_cookies()
+            ctx = ParserContext(
+                settings=self.settings,
+                media_root=self.settings.media_path,
+                cookies=cookies,
+                wecom_connector=self.connectors.wecom if self.connectors.wecom.is_enabled() else None,
+                wecom_kf_connector=self.connectors.wecom_kf if self.connectors.wecom_kf.is_enabled() else None,
+                max_article_images=max_article_images,
+                asr_config=asr_config,
+            )
+            # Direct-image URL items keep raw_url; allow WebParser re-fetch on explicit reparse
+            resolve_explicit = None if (source_type == "image" and row["raw_url"]) else source_type
+            parser = self.parser_registry.resolve(row["raw_url"], explicit_source_type=resolve_explicit)
+            parsed = await parser.parse(
+                ParseInput(
+                    item_id=job.item_id,
                     source_type=source_type,
-                    title=row["parsed_title"] or "未命名情报",
-                    content=row["parsed_content"] or row["raw_text"] or "",
-                    meta=extra_meta,
-                    media_path=row["media_path"],
-                    thumb_path=row["thumb_path"],
-                    degraded_reason=prev_degraded,
-                    image_base64=image_b64,
-                    images=gallery_attachments,
-                )
-                degraded_reason = parsed.degraded_reason
-
-            # Step 2: Persist parsed artifacts before LLM (abort cleanly if deleted mid-flight)
-            merged_meta = {**extra_meta, **(parsed.meta or {})}
-            if did_reparse:
-                # Never retain deleted gallery entries when reparse produced no gallery
-                merged_meta["gallery"] = (parsed.meta or {}).get("gallery", [])
-            has_snap = 1 if (merged_meta.get("snapshot_path") or "") else 0
-            async with self.db.connect() as conn:
-                cur2 = await conn.execute(
-                    """
-                    UPDATE items
-                    SET source_type = ?, parsed_title = ?, parsed_content = ?,
-                        parsed_meta_json = ?, has_snapshot = ?,
-                        media_path = COALESCE(?, media_path),
-                        thumb_path = COALESCE(?, thumb_path), updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        parsed.source_type,
-                        parsed.title,
-                        parsed.content,
-                        json.dumps(merged_meta, ensure_ascii=False),
-                        has_snap,
-                        parsed.media_path,
-                        parsed.thumb_path,
-                        utc_now_iso(),
-                        job.item_id,
-                    ),
-                )
-                await conn.commit()
-                if cur2.rowcount == 0:
-                    logger.info("Item %s was deleted during parse; cleaning up new files and aborting", job.item_id)
-                    for rel in newly_created_files:
-                        self._safe_unlink(rel)
-                    return
-
-            # Step 3: Stage-1 LLM structured block summary
-            self._emit_stage(job.item_id, "summarizing", "阶段 1：AI 结构化提炼与要点拆解")
-            summary, used_fallback = await self.llm_service.summarize_item(parsed, item_id=job.item_id)
-            if used_fallback and not degraded_reason:
-                degraded_reason = "llm_json_fallback"
-
-            # Step 4: Stage-2 independent critical reviewer & risk audit (graceful fallback if unavailable)
-            self._emit_stage(job.item_id, "auditing", "阶段 2：AI 鉴真核查、批判审视与风控")
-            audit: QualityAuditOutput | None = None
-            try:
-                audit = await self.llm_service.audit_item_quality(
-                    parsed,
-                    summary,
                     raw_url=row["raw_url"],
+                    raw_text=row["raw_text"],
                     user_note=row["user_note"],
-                    item_id=job.item_id,
+                    media_bytes=job.media_bytes,
+                    media_path=row["media_path"],
+                    extra_meta=extra_meta,
+                ),
+                ctx,
+            )
+            degraded_reason = parsed.degraded_reason
+
+            new_gallery = self._extract_gallery_paths(parsed.meta)
+            new_snapshot_path = (parsed.meta or {}).get("snapshot_path")
+            newly_created_files = set(new_gallery - old_gallery)
+            if parsed.media_path and parsed.media_path != old_media_path:
+                newly_created_files.add(parsed.media_path)
+            if parsed.thumb_path and parsed.thumb_path != old_thumb_path:
+                newly_created_files.add(parsed.thumb_path)
+            if new_snapshot_path and new_snapshot_path != old_snapshot_path:
+                newly_created_files.add(str(new_snapshot_path))
+
+        else:
+            # Re-summarize using cached parsed_content (and reload screenshot / gallery images)
+            image_b64 = None
+            if source_type == "image" and row["media_path"]:
+                import base64
+
+                img_file = self.settings.media_path / row["media_path"]
+                if img_file.exists():
+                    image_b64 = base64.b64encode(await asyncio.to_thread(img_file.read_bytes)).decode("ascii")
+
+            gallery_attachments = await asyncio.to_thread(
+                load_gallery_attachments,
+                extra_meta.get("gallery"),
+                media_root=self.settings.media_path,
+                max_images=max_article_images,
+            )
+            prev_degraded = row["degraded_reason"]
+            if prev_degraded == "llm_json_fallback":
+                prev_degraded = None
+
+            parsed = ParsedContent(
+                source_type=source_type,
+                title=row["parsed_title"] or "未命名情报",
+                content=row["parsed_content"] or row["raw_text"] or "",
+                meta=extra_meta,
+                media_path=row["media_path"],
+                thumb_path=row["thumb_path"],
+                degraded_reason=prev_degraded,
+                image_base64=image_b64,
+                images=gallery_attachments,
+            )
+            degraded_reason = parsed.degraded_reason
+
+        # Step 2: Persist parsed artifacts before LLM (abort cleanly if deleted mid-flight)
+        merged_meta = {**extra_meta, **(parsed.meta or {})}
+        if did_reparse:
+            # Never retain deleted gallery entries when reparse produced no gallery
+            merged_meta["gallery"] = (parsed.meta or {}).get("gallery", [])
+        has_snap = 1 if (merged_meta.get("snapshot_path") or "") else 0
+        async with self.db.connect() as conn:
+            cur2 = await conn.execute(
+                """
+                UPDATE items
+                SET source_type = ?, parsed_title = ?, parsed_content = ?, retry_reparse=0,
+                    parsed_meta_json = ?, has_snapshot = ?,
+                    media_path = COALESCE(?, media_path),
+                    thumb_path = COALESCE(?, thumb_path), updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    parsed.source_type,
+                    parsed.title,
+                    parsed.content,
+                    json.dumps(merged_meta, ensure_ascii=False),
+                    has_snap,
+                    parsed.media_path,
+                    parsed.thumb_path,
+                    utc_now_iso(),
+                    job.item_id,
+                ),
+            )
+            await conn.commit()
+            if cur2.rowcount == 0:
+                logger.info("Item %s was deleted during parse; cleaning up new files and aborting", job.item_id)
+                for rel in newly_created_files:
+                    self._safe_unlink(job.item_id, rel)
+                return
+
+        if did_reparse:
+            retained = new_gallery | {parsed.media_path or old_media_path, parsed.thumb_path or old_thumb_path,
+                                      merged_meta.get("snapshot_path")}
+            for stale in (old_gallery | {old_media_path, old_thumb_path, old_snapshot_path}) - retained:
+                self._safe_unlink(job.item_id, stale)
+
+        # Step 3: Stage-1 LLM structured block summary
+        self._emit_stage(job.item_id, "summarizing", "阶段 1：AI 结构化提炼与要点拆解")
+        summary, used_fallback = await self.llm_service.summarize_item(parsed, item_id=job.item_id)
+        if used_fallback and not degraded_reason:
+            degraded_reason = "llm_json_fallback"
+
+        # Step 4: Stage-2 independent critical reviewer & risk audit (graceful fallback if unavailable)
+        self._emit_stage(job.item_id, "auditing", "阶段 2：AI 鉴真核查、批判审视与风控")
+        audit: QualityAuditOutput | None = None
+        try:
+            audit = await self.llm_service.audit_item_quality(
+                parsed,
+                summary,
+                raw_url=row["raw_url"],
+                user_note=row["user_note"],
+                item_id=job.item_id,
+            )
+        except Exception as audit_exc:
+            logger.warning("Stage-2 quality audit skipped for item %s: %s", job.item_id, type(audit_exc).__name__)
+
+        final_status = ItemStatus.DEGRADED if degraded_reason else ItemStatus.COMPLETED
+        now = utc_now_iso()
+        summary_json = summary.model_dump_json()
+        tags_json = json.dumps(summary.tags, ensure_ascii=False)
+
+        # Pre-tokenize FTS segments off-thread BEFORE acquiring SQLite WAL write lock
+        base_search_text = summary_to_search_text(summary)
+        fts_title = summary.title or parsed.title
+        fts_tags = " ".join([summary.category, *summary.tags])
+        note_hint = row["user_note"] or ""
+        pre_search = f"{base_search_text}\n{note_hint}".strip() if note_hint else base_search_text
+        title_seg, summary_seg, tags_seg = await self.db.prepare_fts_segments(
+            fts_title, pre_search, fts_tags
+        )
+
+        async with self.db.connect() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
+            # Re-read fresh user_note & manual quality_override in case user edited while LLM was running
+            fresh_cur = await conn.execute(
+                "SELECT rowid, user_note, quality_level, signal_score, quality_audit_json, quality_override FROM items WHERE id = ?",
+                (job.item_id,),
+            )
+            fresh_row = await fresh_cur.fetchone()
+            if not fresh_row:
+                logger.info("Item %s was deleted during LLM summarization; aborting", job.item_id)
+                for rel in newly_created_files:
+                    self._safe_unlink(job.item_id, rel)
+                return
+
+            manual_override = bool(fresh_row["quality_override"])
+            if manual_override:
+                eff_quality_level = fresh_row["quality_level"]
+                eff_signal_score = fresh_row["signal_score"]
+                eff_audit_json = audit.model_dump_json() if audit else fresh_row["quality_audit_json"]
+            elif audit is not None:
+                eff_quality_level = audit.quality_level
+                eff_signal_score = audit.signal_score
+                eff_audit_json = audit.model_dump_json()
+            else:
+                eff_quality_level = fresh_row["quality_level"]
+                eff_signal_score = fresh_row["signal_score"]
+                eff_audit_json = fresh_row["quality_audit_json"]
+
+            fresh_note = fresh_row["user_note"] or ""
+            if fresh_note != note_hint:
+                search_text = f"{base_search_text}\n{fresh_note}".strip() if fresh_note else base_search_text
+                title_seg, summary_seg, tags_seg = await self.db.prepare_fts_segments(
+                    fts_title, search_text, fts_tags
                 )
-            except Exception as audit_exc:
-                logger.warning("Stage-2 quality audit skipped for item %s: %s", job.item_id, audit_exc)
 
-            final_status = ItemStatus.DEGRADED if degraded_reason else ItemStatus.COMPLETED
-            now = utc_now_iso()
-            summary_json = summary.model_dump_json()
-            tags_json = json.dumps(summary.tags, ensure_ascii=False)
+            cur3 = await conn.execute(
+                """
+                UPDATE items
+                SET status = ?, degraded_reason = ?, error_message = NULL,
+                    parsed_title = ?, summary_tldr = ?, summary_blocks_json = ?,
+                    category = ?, tags_json = ?,
+                    quality_level = ?, signal_score = ?, quality_audit_json = ?,
+                    completed_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    final_status,
+                    degraded_reason,
+                    fts_title,
+                    summary.tldr,
+                    summary_json,
+                    summary.category or "未分类",
+                    tags_json,
+                    eff_quality_level,
+                    eff_signal_score,
+                    eff_audit_json,
+                    now,
+                    now,
+                    job.item_id,
+                ),
+            )
+            if cur3.rowcount == 0:
+                await conn.commit()
+                for rel in newly_created_files:
+                    self._safe_unlink(job.item_id, rel)
+                return
 
-            # Pre-tokenize FTS segments off-thread BEFORE acquiring SQLite WAL write lock
-            base_search_text = summary_to_search_text(summary)
-            fts_title = summary.title or parsed.title
-            fts_tags = " ".join([summary.category, *summary.tags])
-            note_hint = row["user_note"] or ""
-            pre_search = f"{base_search_text}\n{note_hint}".strip() if note_hint else base_search_text
-            title_seg, summary_seg, tags_seg = await self.db.prepare_fts_segments(
-                fts_title, pre_search, fts_tags
+            await self.db.write_item_fts(
+                conn,
+                item_id=job.item_id,
+                title_seg=title_seg,
+                summary_seg=summary_seg,
+                tags_seg=tags_seg,
+                item_rowid=int(fresh_row["rowid"]),
             )
 
-            async with self.db.connect() as conn:
-                # Re-read fresh user_note & manual quality_override in case user edited while LLM was running
-                fresh_cur = await conn.execute(
-                    "SELECT rowid, user_note, quality_level, signal_score, quality_audit_json, quality_override FROM items WHERE id = ?",
-                    (job.item_id,),
-                )
-                fresh_row = await fresh_cur.fetchone()
-                if not fresh_row:
-                    logger.info("Item %s was deleted during LLM summarization; aborting", job.item_id)
-                    for rel in newly_created_files:
-                        self._safe_unlink(rel)
-                    return
-
-                manual_override = bool(fresh_row["quality_override"])
-                if manual_override:
-                    eff_quality_level = fresh_row["quality_level"]
-                    eff_signal_score = fresh_row["signal_score"]
-                    eff_audit_json = audit.model_dump_json() if audit else fresh_row["quality_audit_json"]
-                elif audit is not None:
-                    eff_quality_level = audit.quality_level
-                    eff_signal_score = audit.signal_score
-                    eff_audit_json = audit.model_dump_json()
-                else:
-                    eff_quality_level = fresh_row["quality_level"]
-                    eff_signal_score = fresh_row["signal_score"]
-                    eff_audit_json = fresh_row["quality_audit_json"]
-
-                fresh_note = fresh_row["user_note"] or ""
-                if fresh_note != note_hint:
-                    search_text = f"{base_search_text}\n{fresh_note}".strip() if fresh_note else base_search_text
-                    title_seg, summary_seg, tags_seg = await self.db.prepare_fts_segments(
-                        fts_title, search_text, fts_tags
-                    )
-
-                cur3 = await conn.execute(
-                    """
-                    UPDATE items
-                    SET status = ?, degraded_reason = ?, error_message = NULL,
-                        parsed_title = ?, summary_tldr = ?, summary_blocks_json = ?,
-                        category = ?, tags_json = ?,
-                        quality_level = ?, signal_score = ?, quality_audit_json = ?,
-                        completed_at = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        final_status,
-                        degraded_reason,
-                        fts_title,
-                        summary.tldr,
-                        summary_json,
-                        summary.category or "未分类",
-                        tags_json,
-                        eff_quality_level,
-                        eff_signal_score,
-                        eff_audit_json,
-                        now,
-                        now,
-                        job.item_id,
-                    ),
-                )
-                if cur3.rowcount == 0:
-                    await conn.commit()
-                    for rel in newly_created_files:
-                        self._safe_unlink(rel)
-                    return
-
-                await self.db.write_item_fts(
-                    conn,
-                    item_id=job.item_id,
-                    title_seg=title_seg,
-                    summary_seg=summary_seg,
-                    tags_seg=tags_seg,
-                    item_rowid=int(fresh_row["rowid"]),
-                )
-
-                # This runs inside the same write transaction as the updated summary.
-                await reconcile_suggestions(
-                    conn, job.item_id, summary.extracted_todos, now,
-                    quarantined=eff_quality_level in ("low", "caution"),
-                    fallback=used_fallback,
-                )
-                await conn.commit()
-                self.db.bump_version()
-
-            # Step 5: Run V4.0 post-completion hooks (Entity Graph indexing + Smart Auto-Routing Rules)
-            for hook in self._post_hooks:
-                try:
-                    await hook(job.item_id)
-                except Exception as hook_exc:
-                    logger.warning("Post-completion hook failed for item %s: %s", job.item_id, hook_exc)
-
-            self._emit_stage(
-                job.item_id,
-                str(final_status),
-                summary.title or parsed.title or "解析完成",
+            # This runs inside the same write transaction as the updated summary.
+            await reconcile_suggestions(
+                conn, job.item_id, summary.extracted_todos, now,
+                quarantined=eff_quality_level in ("low", "caution"),
+                fallback=used_fallback,
             )
-            if self.event_bus is not None:
-                self.event_bus.publish(
-                    "item_completed",
-                    {
-                        "item_id": job.item_id,
-                        "status": str(final_status),
-                        "title": summary.title or parsed.title or "未命名情报",
-                        "source_type": parsed.source_type,
-                        "quality_level": eff_quality_level,
-                        "signal_score": eff_signal_score,
-                    },
-                )
+            await conn.commit()
+            self.db.bump_version()
 
-        except Exception as exc:
-            logger.error("Item %s failed: %s", job.item_id, exc)
-            now = utc_now_iso()
-            async with self.db.connect() as conn:
-                await conn.execute(
-                    """
-                    UPDATE items
-                    SET status = ?, error_message = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (ItemStatus.FAILED, str(exc)[:500], now, job.item_id),
-                )
-                await conn.commit()
-            self._emit_stage(job.item_id, "failed", str(exc)[:120])
+        # Step 5: Run V4.0 post-completion hooks (Entity Graph indexing + Smart Auto-Routing Rules)
+        for hook in self._post_hooks:
+            try:
+                await hook(job.item_id)
+            except Exception as hook_exc:
+                logger.warning("Post-completion hook failed for item %s: %s", job.item_id, hook_exc)
+
+        self._emit_stage(
+            job.item_id,
+            str(final_status),
+            summary.title or parsed.title or "解析完成",
+        )
+        if self.event_bus is not None:
+            self.event_bus.publish(
+                "item_completed",
+                {
+                    "item_id": job.item_id,
+                    "status": str(final_status),
+                    "title": summary.title or parsed.title or "未命名情报",
+                    "source_type": parsed.source_type,
+                    "quality_level": eff_quality_level,
+                    "signal_score": eff_signal_score,
+                },
+            )

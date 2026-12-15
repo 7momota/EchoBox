@@ -155,7 +155,7 @@ def _write_zip_to_target(
             iid = r["id"]
             asset_links: list[tuple[str, str]] = []
 
-            def _bundle_file(rel: str | None, label: str) -> None:
+            def _bundle_file(rel: str | None, label: str, links=asset_links) -> None:
                 if not rel:
                     return
                 try:
@@ -166,7 +166,7 @@ def _write_zip_to_target(
                     if arc_rel not in written_assets:
                         zf.write(src, arcname=arc_rel)
                         written_assets.add(arc_rel)
-                    asset_links.append((label, arc_rel))
+                    links.append((label, arc_rel))
                 except (ValueError, OSError):
                     return
 

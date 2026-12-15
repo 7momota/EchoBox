@@ -576,7 +576,6 @@ class IntelligenceService:
             kept_keys = list(ent_items.keys())
         kept_keys.sort(key=lambda k: (-len(ent_items[k]), -ent_meta[k][2], k))
         kept_keys = kept_keys[:55]
-        kept_set = set(kept_keys)
 
         nodes: list[GraphNode] = []
         edges: list[GraphEdge] = []

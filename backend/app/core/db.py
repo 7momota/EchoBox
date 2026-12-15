@@ -18,6 +18,14 @@ logger = logging.getLogger(__name__)
 jieba.setLogLevel(20)
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS paired_devices (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    digest TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS items (
     id                  TEXT PRIMARY KEY,
     group_id            TEXT,
@@ -509,6 +517,8 @@ class Database:
             await conn.execute("PRAGMA journal_mode = WAL;")
             await conn.execute("PRAGMA wal_autocheckpoint = 1000;")
             await conn.executescript(SCHEMA_SQL)
+            # Serialize migrations and roll back all new columns/indexes together.
+            await conn.execute("BEGIN IMMEDIATE")
             # Safe additive migrations for pre-existing databases
             cur = await conn.execute("PRAGMA table_info(todos)")
             todo_cols = {r["name"] for r in await cur.fetchall()}
@@ -517,6 +527,10 @@ class Database:
 
             icur = await conn.execute("PRAGMA table_info(items)")
             item_cols = {r["name"] for r in await icur.fetchall()}
+            for name, spec in (("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+                               ("retry_at", "REAL"), ("retry_reparse", "INTEGER NOT NULL DEFAULT 1")):
+                if name not in item_cols:
+                    await conn.execute(f"ALTER TABLE items ADD COLUMN {name} {spec}")
             if "canonical_url" not in item_cols:
                 await conn.execute("ALTER TABLE items ADD COLUMN canonical_url TEXT")
             if "remind_at" not in item_cols:
@@ -559,7 +573,6 @@ class Database:
             )
 
             # The index and its migration marker must commit together, including on retry.
-            await conn.execute("BEGIN IMMEDIATE")
             marker = await conn.execute("SELECT tags_indexed FROM feed_state WHERE id = 1")
             if not (await marker.fetchone())[0]:
                 await conn.execute("""
@@ -606,6 +619,27 @@ class Database:
             if updates:
                 await conn.executemany("UPDATE items SET canonical_url = ? WHERE id = ?", updates)
 
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS ingest_receipts (
+                    external_msg_id TEXT PRIMARY KEY,
+                    item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE
+                ) WITHOUT ROWID
+            """)
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_receipts_item ON ingest_receipts(item_id)")
+            # Historical duplicates, forced copies and uploaded media are legitimate.
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_receipts_item ON ingest_receipts(item_id)")
+            # Designate only one existing row per URL, never delete or merge old data.
+            if "dedup_primary" not in item_cols:
+                await conn.execute("ALTER TABLE items ADD COLUMN dedup_primary INTEGER NOT NULL DEFAULT 0")
+                await conn.execute("""
+                    UPDATE items SET dedup_primary=1 WHERE rowid IN (
+                        SELECT MAX(rowid) FROM items WHERE canonical_url IS NOT NULL GROUP BY canonical_url
+                    )
+                """)
+            await conn.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_ingest_primary
+                ON items(canonical_url) WHERE canonical_url IS NOT NULL AND dedup_primary=1
+            """)
             # Align items_fts.rowid with items.rowid once so all future FTS updates/deletes are O(log N) seeks
             mcur = await conn.execute(
                 """
@@ -713,7 +747,7 @@ class Database:
         broken = False
         try:
             yield conn
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             broken = True
             try:
                 await conn.rollback()

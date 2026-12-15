@@ -258,7 +258,7 @@ pub async fn claim_pair_code(raw_url: &str, raw_code: &str) -> Result<(String, S
     let endpoint = format!("{normalized}/api/v1/settings/pair/claim");
     let resp = client
         .post(&endpoint)
-        .json(&serde_json::json!({ "code": code }))
+        .json(&serde_json::json!({ "code": code, "label": "EchoBox Desktop" }))
         .send()
         .await
         .map_err(|e| format!("无法连接服务器进行配对: {e}"))?;

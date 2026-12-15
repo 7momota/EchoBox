@@ -201,7 +201,7 @@ async def test_device_pair_code_single_use_and_lockout(edge):
     assert (await client.post("/api/v1/settings/pair/claim", json={"code": "XXXX-YYYY"})).status_code == 401
     ok_resp = await client.post("/api/v1/settings/pair/claim", json={"code": issued["code"].lower()})
     assert ok_resp.status_code == 200
-    assert ok_resp.json()["access_token"] == c.settings.access_token
+    assert ok_resp.json()["access_token"] != c.settings.access_token
     assert "no-store" in ok_resp.headers["cache-control"]
     assert (await client.post("/api/v1/settings/pair/claim", json={"code": issued["code"]})).status_code == 401
 
