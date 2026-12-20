@@ -1,5 +1,6 @@
 //! HTTP client helpers for testing EchoBox connectivity and quick-capturing items.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -22,14 +23,59 @@ pub struct QuickIngestResult {
     pub message: String,
 }
 
-fn build_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+fn shared_client(local_probe: bool) -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    static PROBE: OnceLock<reqwest::Client> = OnceLock::new();
+    let pool = if local_probe { &PROBE } else { &CLIENT };
+    if let Some(client) = pool.get() {
+        return Ok(client);
+    }
+    let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .user_agent("EchoBoxDesktop/4.4.1")
+        .user_agent(concat!("EchoBoxDesktop/", env!("CARGO_PKG_VERSION")));
+    let builder = if local_probe {
+        builder.no_proxy().timeout(Duration::from_millis(500))
+    } else {
+        builder
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+    };
+    let client = builder
         .build()
-        .map_err(|e| format!("初始化网络客户端失败: {e}"))
+        .map_err(|e| format!("初始化网络客户端失败: {e}"))?;
+    Ok(pool.get_or_init(|| client))
+}
+
+fn local_version(health: &serde_json::Value) -> Option<String> {
+    let version = health.get("version")?.as_str()?;
+    if health.get("status")? != "ok"
+        || health.get("ui_hash")?.as_str()?.is_empty()
+        || version.len() > 24
+        || version.split('.').count() != 3
+        || !version.split('.').all(|part| part.parse::<u32>().is_ok())
+    {
+        return None;
+    }
+    Some(version.to_owned())
+}
+
+pub async fn probe_local_server() -> Option<String> {
+    let response = shared_client(true)
+        .ok()?
+        .get("http://127.0.0.1:8000/health")
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success()
+        || response.content_length().is_some_and(|len| len > 8192)
+    {
+        return None;
+    }
+    let body = response.bytes().await.ok()?;
+    if body.len() > 8192 {
+        return None;
+    }
+    local_version(&serde_json::from_slice(&body).ok()?)
 }
 
 pub async fn test_connection(raw_url: &str, token: &str) -> ConnectionCheckResult {
@@ -45,7 +91,7 @@ pub async fn test_connection(raw_url: &str, token: &str) -> ConnectionCheckResul
         }
     };
 
-    let client = match build_client() {
+    let client = match shared_client(false) {
         Ok(c) => c,
         Err(msg) => {
             return ConnectionCheckResult {
@@ -174,7 +220,7 @@ pub async fn quick_ingest(
             }
         }
     };
-    let client = match build_client() {
+    let client = match shared_client(false) {
         Ok(c) => c,
         Err(msg) => {
             return QuickIngestResult {
@@ -250,11 +296,11 @@ pub async fn quick_ingest(
 
 pub async fn claim_pair_code(raw_url: &str, raw_code: &str) -> Result<(String, String), String> {
     let normalized = normalize_and_validate_url(raw_url)?;
-    let code = raw_code.trim();
-    if code.len() < 4 {
+    let code = raw_code.trim().replace('-', "").to_ascii_uppercase();
+    if code.len() != 8 || !code.bytes().all(|c| c.is_ascii_alphanumeric()) {
         return Err("请填写手机或网页端生成的 8 位配对码（例如 K7M9-P2QX）".to_string());
     }
-    let client = build_client()?;
+    let client = shared_client(false)?;
     let endpoint = format!("{normalized}/api/v1/settings/pair/claim");
     let resp = client
         .post(&endpoint)
@@ -267,7 +313,11 @@ pub async fn claim_pair_code(raw_url: &str, raw_code: &str) -> Result<(String, S
             .json::<serde_json::Value>()
             .await
             .ok()
-            .and_then(|v| v.get("detail").and_then(|d| d.as_str()).map(|s| s.to_string()))
+            .and_then(|v| {
+                v.get("detail")
+                    .and_then(|d| d.as_str())
+                    .map(|s| s.to_string())
+            })
             .unwrap_or_else(|| "配对码无效或已过期，请在手机/网页端重新生成".to_string());
         return Err(detail);
     }
@@ -282,4 +332,26 @@ pub async fn claim_pair_code(raw_url: &str, raw_code: &str) -> Result<(String, S
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "配对成功但未返回有效访问密钥".to_string())?;
     Ok((normalized, tok))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_requires_echobox_health_fields() {
+        let mut health = serde_json::json!({"status":"ok", "version":"4.4.1"});
+        assert_eq!(local_version(&health), None);
+        health["ui_hash"] = serde_json::json!("demo");
+        assert_eq!(local_version(&health).as_deref(), Some("4.4.1"));
+        health["status"] = serde_json::json!("error");
+        assert_eq!(local_version(&health), None);
+    }
+
+    #[test]
+    fn clients_reuse_separate_pools() {
+        let normal = shared_client(false).unwrap();
+        assert!(std::ptr::eq(normal, shared_client(false).unwrap()));
+        assert!(!std::ptr::eq(normal, shared_client(true).unwrap()));
+    }
 }

@@ -38,16 +38,18 @@ const Inquiry = (() => {
     el('iqDot').hidden = !signals.length;
     el('btnInquiries').setAttribute('aria-label', signals.length ? `长期问题，${signals.length} 个问题有新线索或待回访` : '长期问题');
   }
-  function refreshHome() {
+  function refreshHome(immediate = false) {
     clearTimeout(refreshTimer);
     const request = ++homeTicket;
-    refreshTimer = setTimeout(async () => {
+    const refresh = async () => {
       if (!state.token || document.hidden || isOpen()) return;
       try {
-        const list = await call('');
+        const list = await tabRead(base, 'feed');
         if (request === homeTicket && state.token) setAlert(list);
       } catch {} // Never block the feed when upgrading or offline.
-    }, 1200);
+    };
+    if (immediate) refresh();
+    else refreshTimer = setTimeout(refresh, 1200);
   }
   function resume() {
     document.body.style.overflow = 'hidden';
@@ -345,7 +347,7 @@ const Inquiry = (() => {
       }
       if (!valid()) return;
       drafts.delete(key);
-      delete state.tabLastLoadedAt.todos;
+      invalidateTodos();
       showToast(d.action.trim()?'已记录，验证行动已加入待办':'已记录，回访时会提醒你');
       await load(key,'history');
     });
@@ -465,6 +467,5 @@ const Inquiry = (() => {
         });
     }
   });
-  document.addEventListener('visibilitychange',()=>{if (!document.hidden && state.token) refreshHome();});
   return {open,isOpen,back,reset,refreshHome,resume};
 })();

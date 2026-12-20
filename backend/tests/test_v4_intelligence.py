@@ -4,6 +4,8 @@ import asyncio
 import hashlib
 import io
 import json
+import sqlite3
+from contextlib import closing
 import zipfile
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -1013,3 +1015,103 @@ async def test_v43_external_writes_refresh_counts_facets_and_search(tmp_path: Pa
             assert (await c.item_service.list_items(q="facetprobe")).total == 0
             changed = await client.get(url, headers={"If-None-Match": etag})
             assert changed.status_code == 200 and changed.json()["tags"] == []
+
+
+@pytest.mark.asyncio
+async def test_hot_reads_follow_independent_wal_commits(tmp_path: Path) -> None:
+    app = create_app(_make_settings(tmp_path))
+    async with app.router.lifespan_context(app):
+        c = app.state.container
+        iid = await _seed_completed_item(app, title="原始收藏", tags=["读书"])
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
+                                     headers=AUTH) as client:
+            paths = ["items", "items/review", f"items/{iid}", "items/facets", "todos", "todos/replacements",
+                     "collections", "digests", "settings/usage", "study/today", "inquiries",
+                     "intelligence/graph", "intelligence/analytics"]
+            tags = {}
+            for path in paths:
+                url = "/api/v1/" + path
+                first = await client.get(url)
+                assert first.status_code == 200, path
+                tags[path] = first.headers["etag"]
+                again = await client.get(url, headers={"If-None-Match": tags[path]})
+                assert again.status_code == 304 and not again.content, path
+
+            service = c.item_service
+            original = await service.list_items()
+            original.items.clear()
+            assert (await service.list_items()).items[0].id == iid
+            assert not (await service.list_items(collection_id="c")).items
+            version = c.db.data_version
+            now = utc_now_iso()
+            with closing(sqlite3.connect(c.db.db_path)) as external:
+                external.execute("INSERT INTO todos(id,item_id,title,created_at,updated_at) VALUES(?,?,?,?,?)",
+                                 ("t", iid, "外部待办", now, now))
+                external.execute("INSERT INTO item_chats VALUES(?,?,?,?,?)", ("m", iid, "user", "问题", now))
+                external.execute("INSERT INTO collections(id,name,created_at,updated_at) VALUES(?,?,?,?)",
+                                 ("c", "专题", now, now))
+                external.execute("INSERT INTO collection_items VALUES(?,?,?)", ("c", iid, now))
+                external.execute("""INSERT INTO todo_replacements(id,item_id,title,priority,created_at,replaced_at)
+                                    VALUES(?,?,?,?,?,?)""", ("r", iid, "旧建议", "normal", now, now))
+                external.commit()
+                detail = await service.get_detail(iid)
+                assert detail.todos[0].title == "外部待办" and detail.chat_messages[0].content == "问题"
+                assert detail.collection_ids == ["c"]
+                assert (await service.list_items(collection_id="c")).total == 1
+                for path in ("todos", "todos/replacements", "collections", f"items/{iid}"):
+                    result = await client.get("/api/v1/" + path, headers={"If-None-Match": tags[path]})
+                    assert result.status_code == 200 and result.headers["etag"] != tags[path]
+                external.execute("UPDATE todos SET title='修改' WHERE id='t'")
+                external.execute("UPDATE item_chats SET content='追问' WHERE id='m'")
+                external.commit()
+                detail = await service.get_detail(iid)
+                assert detail.todos[0].title == "修改" and detail.chat_messages[0].content == "追问"
+                external.execute("UPDATE items SET is_archived=1 WHERE id=?", (iid,))
+                external.commit()
+                assert not (await service.list_items()).items
+                for path in ("items", "items/review", "items/facets", "study/today",
+                             "intelligence/graph", "intelligence/analytics"):
+                    result = await client.get("/api/v1/" + path, headers={"If-None-Match": tags[path]})
+                    assert result.status_code == 200 and result.headers["etag"] != tags[path], path
+            assert version == c.db.data_version
+            assert c.db.read_cache
+
+
+def test_precompressed_document_and_csp(tmp_path: Path) -> None:
+    import base64
+
+    with TestClient(create_app(_make_settings(tmp_path))) as client:
+        zipped = client.get("/", headers={"Accept-Encoding": "br, gzip"})
+        plain = client.get("/", headers={"Accept-Encoding": "gzip;q=0, identity"})
+        assert zipped.headers["content-encoding"] == "gzip" and "content-encoding" not in plain.headers
+        assert zipped.headers["vary"] == plain.headers["vary"] == "Accept-Encoding"
+        assert zipped.content == plain.content
+        assert plain.content.count(b"<script>") == plain.content.count(b"</script>") == 1
+        script = plain.content.split(b"<script>")[1].split(b"</script>")[0]
+        signature = base64.b64encode(hashlib.sha256(script).digest()).decode()
+        assert f"script-src 'sha256-{signature}'" in plain.headers["content-security-policy"]
+        assert b"gatePairInput" in plain.content and b"/settings/pair/claim" in script
+
+
+@pytest.mark.asyncio
+async def test_no_model_first_note_is_searchable_and_ready_for_study(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path).model_copy(update={"default_llm_api_key": ""})
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        c = app.state.container
+        assert not (await c.item_service.get_review_data()).daily_picks
+        assert not (await c.study_service.today()).cards
+        note = "先合上书复述一段，再对照原文。" * 100 + " retrievalmarker"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
+                                     headers=AUTH) as client:
+            response = await client.post("/api/v1/ingest", json={"raw_text": note})
+            assert response.status_code == 202
+            iid = response.json()["item_id"]
+        await asyncio.wait_for(c.queue_worker._queue.join(), timeout=10)
+        item = await c.item_service.get_detail(iid)
+        assert item.status == "completed" and not item.error_message
+        assert item.quality_level is None and item.parsed_content == note
+        assert item.summary_blocks["blocks"][0]["title"] == "原文摘录"
+        assert (await c.item_service.list_items(q="retrievalmarker")).items[0].id == iid
+        assert (await c.study_service.today()).cards[0].source.id == iid
+        assert (await c.item_service.get_review_data()).daily_picks[0].id == iid

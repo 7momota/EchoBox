@@ -5,6 +5,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 
+from app.api.conditional import ConditionalRoute
 from app.api.deps import AppContainer, get_container
 from app.core.security import require_access_token
 from app.models.schemas import DigestDetail, DigestListItem, GenerateDigestRequest
@@ -12,6 +13,7 @@ from app.models.schemas import DigestDetail, DigestListItem, GenerateDigestReque
 logger = logging.getLogger(__name__)
 
 router = APIRouter(
+    route_class=ConditionalRoute,
     prefix="/digests",
     tags=["3. 日报与周报（聚合复盘）"],
     dependencies=[Depends(require_access_token)],

@@ -132,9 +132,15 @@ class NativeSettingsActivity : AppCompatActivity() {
         etPairCode.isSaveEnabled = false
         etPairCode.importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO
         val btnClaimPair = findViewById<Button>(R.id.btnClaimPairCode)
+        etPairCode.setOnEditorActionListener { _, action, _ ->
+            if (action == android.view.inputmethod.EditorInfo.IME_ACTION_DONE) {
+                if (btnClaimPair.isEnabled) btnClaimPair.performClick()
+                true
+            } else false
+        }
         btnClaimPair.setOnClickListener {
             val url = etUrl.text.toString().trim()
-            val code = etPairCode.text.toString().trim()
+            val code = etPairCode.text.toString().trim().replace("-", "").uppercase()
             if (url.isBlank()) {
                 Toast.makeText(this, "请先在上方填写你的 HTTPS 服务器地址", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
@@ -144,12 +150,16 @@ class NativeSettingsActivity : AppCompatActivity() {
                 Toast.makeText(this, "请填写你自己的受信任 HTTPS 服务器地址", Toast.LENGTH_LONG).show()
                 return@setOnClickListener
             }
-            if (code.length < 4) {
-                Toast.makeText(this, "请填写电脑/网页生成的 8 位配对码", Toast.LENGTH_SHORT).show()
+            if (!store.storageAvailable) {
+                Toast.makeText(this, "无法加密保存密钥，请检查系统安全存储", Toast.LENGTH_LONG).show()
+                return@setOnClickListener
+            }
+            if (!code.matches(Regex("[A-Z0-9]{8}"))) {
+                Toast.makeText(this, "请输入 8 位配对码", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             btnClaimPair.isEnabled = false
-            Toast.makeText(this, "正在用配对码获取访问密钥...", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "正在配对…", Toast.LENGTH_SHORT).show()
             lifecycleScope.launch(Dispatchers.IO) {
                 val (ok, result) = api.claimPairCode(normalized, code)
                 withContext(Dispatchers.Main) {
@@ -164,7 +174,8 @@ class NativeSettingsActivity : AppCompatActivity() {
                         setResult(RESULT_OK)
                         finish()
                     } else {
-                        Toast.makeText(this@NativeSettingsActivity, "❌ $result", Toast.LENGTH_LONG).show()
+                        val message = if (ok) "无法加密保存密钥，请检查系统安全存储" else result
+                        Toast.makeText(this@NativeSettingsActivity, message, Toast.LENGTH_LONG).show()
                     }
                 }
             }

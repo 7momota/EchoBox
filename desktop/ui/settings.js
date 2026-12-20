@@ -22,6 +22,44 @@
   const envDropZone = $('envDropZone');
   const envFileInput = $('envFileInput');
 
+  const localUrl = 'http://127.0.0.1:8000';
+  function serverName() {
+    if (inName.value.trim()) return inName.value.trim();
+    return inUrl.value.trim().replace(/\/$/, '') === localUrl ? '本机 EchoBox' : '';
+  }
+
+  async function probeLocal() {
+    try {
+      const version = await invoke('probe_local_server');
+      $('localHint').hidden = !version;
+      if (version) $('localStatus').textContent = '检测到本机 EchoBox v' + version + ' 正在运行';
+    } catch {
+      $('localHint').hidden = true;
+    }
+  }
+
+  $('importLocal').addEventListener('click', () => {
+    switchMode('env');
+    btnFillLocal.click();
+    envFileInput.click();
+  });
+  inPairCode.addEventListener('input', () => {
+    const code = inPairCode.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+    inPairCode.value = code.length > 4 ? code.slice(0, 4) + '-' + code.slice(4) : code;
+  });
+  for (const field of [inName, inUrl, inToken, inPairCode]) {
+    field.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' || event.isComposing || event.repeat) return;
+      event.preventDefault();
+      const mode = document.querySelector('.mode-tab.active').dataset.mode;
+      if (mode === 'pair' && !inPairCode.value) return inPairCode.focus();
+      ({pair:btnPairConnect, env:envFileInput, token:btnSaveConnect})[mode].click();
+    });
+  }
+  inUrl.addEventListener('input', () => {
+    if (!inName.closest('details').open) inName.value = '';
+  });
+
   function setStatus(ok, msg) {
     statusBox.className = 'status ' + (ok ? 'ok' : 'err');
     statusBox.textContent = (ok ? '✅ ' : '❌ ') + msg;
@@ -39,6 +77,8 @@
     document.querySelectorAll('.mode-pane').forEach((pane) => {
       pane.classList.toggle('active', pane.id === 'pane-' + mode);
     });
+    document.querySelector('label[for=inUrl]').textContent = mode === 'env'
+      ? '服务器地址（留空从 .env 识别本机端口）' : '服务器地址（远程需 HTTPS）';
     clearStatus();
   }
 
@@ -131,16 +171,20 @@
 
   btnFillLocal.addEventListener('click', () => {
     inName.value = '本机 EchoBox';
-    inUrl.value = 'http://127.0.0.1:8000';
+    inUrl.value = localUrl;
     clearStatus();
   });
 
   btnPairConnect.addEventListener('click', async () => {
+    if (!/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(inPairCode.value)) {
+      setStatus(false, '请输入 8 位配对码');
+      return;
+    }
     btnPairConnect.disabled = true;
     setStatus(true, '正在用配对码换取本机加密凭据...');
     try {
       const res = await invoke('pair_and_connect_server', {
-        name: inName.value,
+        name: serverName(),
         url: inUrl.value,
         code: inPairCode.value,
       });
@@ -169,7 +213,7 @@
       const res = await invoke('import_env_and_connect', {
         envText: text,
         customUrl: inUrl.value,
-        name: inName.value,
+        name: serverName(),
       });
       if (res.normalized_url) inUrl.value = res.normalized_url;
       setStatus(res.ok, res.message);
@@ -216,7 +260,7 @@
     setStatus(true, '正在验证并加密保存配置...');
     try {
       const res = await invoke('save_and_connect_server', {
-        name: inName.value,
+        name: serverName(),
         url: inUrl.value,
         token: inToken.value,
       });
@@ -262,7 +306,9 @@
 
   listen('echobox:refresh-state', () => {
     refreshState();
+    probeLocal();
   });
 
   refreshState();
+  probeLocal();
 })();

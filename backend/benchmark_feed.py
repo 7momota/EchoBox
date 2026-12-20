@@ -56,15 +56,45 @@ async def benchmark(size=50000, repeats=15):
                 durations = []
                 for iteration in range(repeats + 2):
                     if label.endswith("uncached"):
-                        cache = getattr(c.item_service, "_search_pages", None)
-                        if cache is not None:
-                            cache.clear()
+                        db.read_cache.clear()
                     start = time.perf_counter()
                     data = await c.item_service.list_items(page_size=40, **kwargs)
                     elapsed = (time.perf_counter() - start) * 1000
                     if iteration >= 2:
                         durations.append(elapsed)
                 print(label, data.total, "median_ms", round(statistics.median(durations), 3),
+                      "p95_ms", round(sorted(durations)[int(len(durations)*.95)], 3), flush=True)
+            # Give every seeded item a concept so that timed reads never trigger a
+            # background entity migration. This step is outside the seed measurement.
+            async with db.connect() as conn:
+                await conn.execute("""
+                    INSERT INTO item_entities(item_id, entity_key, entity_name, created_at)
+                    SELECT id, '工程', '工程', created_at FROM items
+                """)
+                await conn.commit()
+            for label, read in [
+                ("version", db.read_stamp),
+                ("detail", lambda: c.item_service.get_detail("item-00000000")),
+                ("facets", c.item_service.get_facets),
+                ("review", c.item_service.get_review_data),
+                ("study", c.study_service.today),
+                ("inquiries", c.inquiries.overview),
+                ("todos", c.todo_service.list_todos),
+                ("replacements", c.todo_service.replacements),
+                ("collections", c.collection_service.list_collections),
+                ("digests", c.digest_service.list_digests),
+                ("usage", c.usage_service.get_summary),
+                ("analytics", c.intelligence_service.get_telemetry_analytics),
+                ("graph", c.intelligence_service.get_knowledge_graph),
+            ]:
+                durations = []
+                for iteration in range(repeats + 2):
+                    start = time.perf_counter()
+                    await read()
+                    elapsed = (time.perf_counter() - start) * 1000
+                    if iteration >= 2:
+                        durations.append(elapsed)
+                print(label, "median_ms", round(statistics.median(durations), 3),
                       "p95_ms", round(sorted(durations)[int(len(durations)*.95)], 3), flush=True)
         finally:
             await db.close()

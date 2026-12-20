@@ -118,15 +118,15 @@ const Study = (() => {
     const controller = new AbortController(), token = state.token;
     const task = (async () => {
       try {
-        const next = await apiFetch('/api/v1/study/today', {signal:controller.signal});
+        const next = await tabRead('/api/v1/study/today', 'feed', false, controller.signal);
         if (controller.signal.aborted || state.token !== token) return null;
         plan = next;
         planAt = Date.now();
         planError = false;
         renderHero();
         return plan;
-      } catch {
-        if (!controller.signal.aborted && state.token === token) {
+      } catch (err) {
+        if (err.name !== 'AbortError' && !controller.signal.aborted && state.token === token) {
           planError = true;
           renderHero();
         }
@@ -413,7 +413,7 @@ const Study = (() => {
       drafts.delete(current.draftKey);
       done.push(row);
       if (row.todo_id) {
-        state.tabLastLoadedAt.todos = 0;
+        invalidateTodos();
         invalidateDetailCache(row.item_id);
         if (state.tab === 'todos') loadTodos();
       }
@@ -636,9 +636,6 @@ const Study = (() => {
     }
   });
 
-  document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && state.token && state.tab === 'feed' && !isOpen()) loadPlan();
-  });
   document.querySelectorAll('[data-icon]').forEach(n => n.innerHTML = ebIcon(n.dataset.icon));
   el('studyArt').innerHTML = echoArt();
   renderHero();

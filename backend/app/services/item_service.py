@@ -7,7 +7,6 @@ import json
 import logging
 import random
 import re
-from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -15,6 +14,7 @@ from typing import Any
 import aiosqlite
 
 from app.core.config import Settings
+from app.core.read_cache import cached_read
 from app.core.db import (
     Database,
     build_fts_match_query,
@@ -135,7 +135,8 @@ _LIST_ITEM_COLS = """
     i.raw_url, i.canonical_url, i.user_note, i.thumb_path, i.parsed_title,
     i.summary_tldr, i.category, i.tags_json, i.is_read, i.is_starred, i.is_archived,
     i.remind_at, i.last_reviewed_at, i.review_count, i.has_snapshot,
-    i.quality_level, i.signal_score, i.quality_audit_json, i.quality_override,
+    i.quality_level, i.signal_score, CASE WHEN i.quality_level IN ('low','caution')
+        THEN i.quality_audit_json END AS quality_audit_json, i.quality_override,
     i.created_at, i.updated_at
 """.strip()
 
@@ -220,9 +221,7 @@ class ItemService:
         self.queue_worker = queue_worker
         self.llm_service = llm_service or queue_worker.llm_service
         self.event_bus = event_bus or getattr(queue_worker, "event_bus", None)
-        self._facets_cache: tuple[int, ItemFacetsResponse] | None = None
         self._inbox_total: tuple[int, int] | None = None
-        self._search_pages: OrderedDict[tuple, bytes] = OrderedDict()
         self._entity_sync_hook: Any = None
 
     def set_entity_sync_hook(self, hook: Any) -> None:
@@ -421,6 +420,7 @@ class ItemService:
             )
         return IngestResponse(item_id=item_id, status=ItemStatus.PENDING, source_type=source_type)
 
+    @cached_read(48)
     async def list_items(
         self,
         page: int = 1,
@@ -487,25 +487,7 @@ class ItemService:
 
         async with self.db.connect() as conn:
             if query:
-                # Only cache text searches. Membership changes have an independent
-                # lifecycle, so collection-scoped queries always go to SQLite.
-                cache_key = None
-                if not collection_id and len(query) <= 256 and all(len(str(x)) <= 256 for x in params):
-                    cur = await conn.execute("SELECT revision FROM feed_state WHERE id = 1")
-                    revision = (await cur.fetchone())[0]
-                    cache_key = (revision, query, tuple(where), tuple(params), page, page_size)
-                    cached = self._search_pages.get(cache_key)
-                    if cached is not None:
-                        self._search_pages.move_to_end(cache_key)
-                        return ItemListResponse.model_validate_json(cached)
-                result = await self._search_page(conn, from_join, where, params, query, page, page_size)
-                if cache_key is not None:
-                    encoded = result.model_dump_json().encode()
-                    if len(encoded) <= 192 * 1024:
-                        self._search_pages[cache_key] = encoded
-                        if len(self._search_pages) > 32:
-                            self._search_pages.popitem(last=False)
-                return result
+                return await self._search_page(conn, from_join, where, params, query, page, page_size)
 
             where_sql = ("WHERE " + " AND ".join(where)) if where else ""
             # Further pages of the same inbox do not need to recount the whole index.
@@ -910,6 +892,7 @@ class ItemService:
             cards = {row["id"]: _row_to_list_item(row) for row in await cursor.fetchall()}
         return [cards[iid] for iid in ids if iid in cards]
 
+    @cached_read(24)
     async def get_detail(self, item_id: str) -> ItemDetail | None:
         async with self.db.connect() as conn:
             cur = await conn.execute("SELECT * FROM items WHERE id = ?", (item_id,))
@@ -1499,15 +1482,10 @@ class ItemService:
 
         return await self.get_detail(item_id)
 
+    @cached_read(1)
     async def get_facets(self) -> ItemFacetsResponse:
         """Aggregate active categories, tags, and quarantine/audit counts in SQL with version cache."""
         async with self.db.connect() as conn:
-            # Key by the revision observed before reading, even if a worker commits
-            # another update while these aggregates are calculated.
-            revision_cur = await conn.execute("SELECT revision FROM feed_state WHERE id = 1")
-            revision = (await revision_cur.fetchone())[0]
-            if self._facets_cache is not None and self._facets_cache[0] == revision:
-                return self._facets_cache[1]
             q_cur = await conn.execute(
                 """
                 SELECT
@@ -1557,9 +1535,10 @@ class ItemService:
             low_count=low_count,
             unaudited_count=unaudited_count,
         )
-        self._facets_cache = (revision, res)
         return res
 
+    @cached_read(6, clock=lambda s: datetime.now(timezone.utc).strftime("%Y%m%d%H%M"),
+                 bypass=lambda limit=3, refresh=False: refresh)
     async def get_review_data(self, limit: int = 3, refresh: bool = False) -> ReviewResponse:
         """Anti-dust daily review + due/upcoming 'remind me later' items."""
         limit = max(1, min(6, limit))
@@ -1594,9 +1573,9 @@ class ItemService:
             # Historical pool for anti-dust resurfacing (exclude already-due reminders & quarantined items)
             due_ids = {r["id"] for r in due_rows}
             pool_cur = await conn.execute(
-                f"""
-                SELECT {_LIST_ITEM_COLS} FROM items i
-                WHERE i.is_archived = 0
+                """
+                SELECT id, created_at, last_reviewed_at, signal_score, review_count, is_starred, is_read
+                FROM items i WHERE i.is_archived = 0
                   AND i.status IN ('completed', 'degraded')
                   AND (i.quality_level IS NULL OR i.quality_level NOT IN ('low', 'caution'))
                 ORDER BY i.created_at ASC
@@ -1640,7 +1619,7 @@ class ItemService:
                 )
                 scored.append((weight, r))
             scored.sort(key=lambda x: x[0], reverse=True)
-            picks = [_row_to_list_item(r) for _, r in scored[:limit]]
+            picks = await self.get_cards([r["id"] for _, r in scored[:limit]])
 
         return ReviewResponse(
             date_key=date_key,

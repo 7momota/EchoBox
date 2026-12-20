@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 
+from app.api.conditional import ConditionalRoute
 from app.api.deps import AppContainer, get_container
 from app.core.security import require_access_token
 from app.models.schemas import ReplacedTodo, TodoCreateRequest, TodoResponse, TodoUpdateRequest
 
 router = APIRouter(
+    route_class=ConditionalRoute,
     prefix="/todos",
     tags=["4. 待办清单（AI 提取与溯源）"],
     dependencies=[Depends(require_access_token)],

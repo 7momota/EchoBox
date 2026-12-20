@@ -4,6 +4,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from app.core.read_cache import cached_read
 from app.core.db import Database
 from app.core.tz import get_local_tz as _get_tz
 from app.models.domain import new_id, utc_now_iso
@@ -121,6 +122,7 @@ class TokenUsageService:
             d["est_rmb"] = round(d["est_rmb"], 4)
         return total, by_op, by_model
 
+    @cached_read(1, clock=lambda s: datetime.now(_get_tz(s.tz_name)).date())
     async def get_summary(self) -> dict[str, Any]:
         tz = _get_tz(self.tz_name)
         now_local = datetime.now(tz)

@@ -9,6 +9,7 @@ from typing import Any
 
 import aiosqlite
 
+from app.core.read_cache import cached_read
 from app.core.db import Database
 from app.core.tz import get_local_tz
 from app.models.domain import new_id
@@ -256,6 +257,7 @@ class StudyService:
             await conn.execute("BEGIN")
             return await self._card(conn, item_id, "自选对读" if peer_id else "自主研读", peer_id)
 
+    @cached_read(6, clock=lambda s: s._now().replace(second=0, microsecond=0))
     async def today(self, limit: int = 3) -> StudyPlan:
         now = self._now()
         midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)

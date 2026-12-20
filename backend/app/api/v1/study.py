@@ -4,6 +4,7 @@ from contextlib import contextmanager
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
+from app.api.conditional import ConditionalRoute
 from app.api.deps import AppContainer, get_container
 from app.core.security import require_access_token
 from app.models.study import CoachRequest, CoachResponse, ReviewRequest, StudyCard, StudyEntry, StudyPlan
@@ -14,7 +15,7 @@ def _no_store(response: Response) -> None:
     response.headers["Cache-Control"] = "private, no-store"
 
 
-router = APIRouter(prefix="/study", tags=["研读与复习"],
+router = APIRouter(route_class=ConditionalRoute, prefix="/study", tags=["研读与复习"],
                    dependencies=[Depends(require_access_token), Depends(_no_store)])
 
 

@@ -442,6 +442,66 @@ def verify(browser, url, screens, db_path, width=390, height=844):
         page.close()
 
 
+def verify_pair_login(page, url):
+    """Claim a real one-time device token, with a simulated first empty inbox."""
+    owner = {"Authorization": "Bearer " + TOKEN}
+    settings = url + "api/v1/settings"
+    issued = page.request.post(settings + "/pair", headers=owner, data={"action": "issue"})
+    assert issued.status == 200
+    code = issued.json()["code"]
+    page.route("**/api/v1/items?*", lambda route: route.fulfill(json={"items": [], "total": 0}), times=1)
+    page.locator("#gateMethod").click()
+    pair = page.locator("#gatePairInput")
+    pair.fill(code.lower().replace("-", ""))
+    assert pair.input_value() == code
+    with page.expect_response("**/settings/pair/claim") as claim:
+        pair.press("Enter")
+    assert claim.value.status == 200
+    device = claim.value.json()["device_id"]
+    try:
+        page.locator("#onboardingGuide").wait_for(state="visible")
+        assert page.evaluate("""!!sessionStorage.getItem('echobox_access_token')
+            && !localStorage.getItem('echobox_access_token') && !pairInput.value
+            && document.querySelector('#feedList').childElementCount === 0""")
+        page.locator("#guideNote").click()
+        assert page.evaluate("document.activeElement.id === 'ingestText'")
+        page.locator("#guideModel").click()
+        page.locator("#deviceStatus", has_text="配对设备").wait_for()
+        assert page.locator("#btnDevices").is_hidden()
+        assert page.locator("#tab-settings > details.settings-fold:not([open])").count() == 6
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        page.evaluate("switchTab('feed')")
+        page.locator("#feedList .feed-card").first.wait_for(state="visible")
+        assert page.locator("#onboardingGuide").is_hidden()
+        assert page.evaluate("""async () => {
+            const path = '/api/v1/items/facets';
+            const data = await apiFetch(path);
+            return etags.has(path) && data === await apiFetch(path);
+        }""")
+        requests = []
+        page.on("request", lambda r: requests.append(r.url) if r.url.endswith("/intelligence/analytics") else None)
+        page.evaluate("""() => {
+            const pill = document.querySelector('#intelSubPills [data-sub="analytics"]');
+            pill.dispatchEvent(new PointerEvent('pointerenter'));
+            pill.dispatchEvent(new PointerEvent('pointerdown'));
+            state.intelSub = 'analytics';
+            switchTab('intel');
+        }""")
+        page.locator("#analyticsContainer .kpi-val").first.wait_for(state="visible")
+        assert len(requests) == 1
+        assert page.evaluate("""async () => {
+            const old = document.querySelector('#analyticsContainer .kpi-val');
+            await loadAnalytics();
+            return old === document.querySelector('#analyticsContainer .kpi-val');
+        }""")
+        page.evaluate("logoutToken()")
+        assert page.evaluate("""[etags, intents, pendingReads, todoBuckets, signatures,
+            timeCache, markdownCache, tabSnapshots].every(cache => !cache.size)
+            && !pairInput.value && !sessionStorage.getItem('echobox_access_token')""")
+    finally:
+        assert page.request.delete(settings + "/devices/" + device, headers=owner).status == 200
+
+
 def verify_browser(browser, url, screens, width, height):
     page = browser.new_page(viewport={"width": width, "height": height}, is_mobile=width<=820,
                             device_scale_factor=1, has_touch=width<=820, locale="zh-CN")
@@ -474,6 +534,7 @@ def verify_browser(browser, url, screens, width, height):
         page.locator("#feedList .feed-card").first.wait_for(state="visible")
         assert page.evaluate("!localStorage.getItem('echobox_access_token') && !!sessionStorage.getItem('echobox_access_token')")
         page.evaluate("logoutToken()")
+        verify_pair_login(page, url)
         assert not problems, problems
         print(f"PASS browser {width}x{height}, gate, session, CSP, private cache, same-origin, migration, logout",flush=True)
     finally:

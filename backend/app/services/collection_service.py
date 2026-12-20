@@ -12,6 +12,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+from app.core.read_cache import cached_read
 from app.core.db import Database
 from app.models.domain import new_id, utc_now_iso
 from app.models.schemas import (
@@ -228,6 +229,7 @@ class CollectionService:
         self.db = db
         self.item_service = item_service
 
+    @cached_read(1)
     async def list_collections(self) -> list[CollectionResponse]:
         async with self.db.connect() as conn:
             cur = await conn.execute(

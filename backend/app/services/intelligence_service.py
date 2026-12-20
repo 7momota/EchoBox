@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.core.config import Settings
+from app.core.read_cache import cached_read
 from app.core.db import Database
 from app.core.events import EventBus
 from app.core.tz import get_local_tz
@@ -429,8 +430,6 @@ class IntelligenceService:
         self.event_bus = event_bus
         self.wecom_connector = wecom_connector
         self._backfilled_once = False
-        self._graph_cache: dict[tuple[Any, ...], tuple[int, KnowledgeGraphResponse]] = {}
-        self._analytics_cache: tuple[int, str, TelemetryAnalyticsResponse] | None = None
         self._enabled_rules_cache: list[AutoRuleResponse] | None = None
 
     def _invalidate_rules_cache(self) -> None:
@@ -501,6 +500,7 @@ class IntelligenceService:
         await self.sync_item_entities(item_id)
         await self.evaluate_item_rules(item_id)
 
+    @cached_read(24)
     async def get_knowledge_graph(
         self,
         *,
@@ -513,11 +513,6 @@ class IntelligenceService:
         await self.backfill_entities_if_needed()
         max_items = max(5, min(150, max_items))
         min_entity_degree = max(1, min(10, min_entity_degree))
-        cache_key = (max_items, min_entity_degree, source_type or "", collection_id or "", bool(include_quarantined))
-        cached = self._graph_cache.get(cache_key)
-        if cached is not None and cached[0] == self.db.data_version:
-            return cached[1]
-
         where = ["i.is_archived = 0", "i.status IN ('completed', 'degraded')"]
         params: list[Any] = []
         if source_type and source_type != "all":
@@ -657,9 +652,6 @@ class IntelligenceService:
                 density=density,
             ),
         )
-        if len(self._graph_cache) >= 24:
-            self._graph_cache.pop(next(iter(self._graph_cache)), None)
-        self._graph_cache[cache_key] = (self.db.data_version, res)
         return res
 
     async def get_entity_neighbors(self, query: str, limit: int = 12) -> dict[str, Any]:
@@ -747,20 +739,15 @@ class IntelligenceService:
     # 2. Executive Telemetry Analytics
     # ==========================================================================
 
+    @cached_read(1, clock=lambda s: datetime.now(get_local_tz(s.settings.tz)).date())
     async def get_telemetry_analytics(self) -> TelemetryAnalyticsResponse:
         await self.backfill_entities_if_needed()
         tz = get_local_tz(self.settings.tz)
         today_local = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
-        today_key = today_local.strftime("%Y-%m-%d")
-        if (
-            self._analytics_cache is not None
-            and self._analytics_cache[0] == self.db.data_version
-            and self._analytics_cache[1] == today_key
-        ):
-            return self._analytics_cache[2]
-
         start_30d = today_local - timedelta(days=29)
-        start_30d_utc = start_30d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        # Local midnight boundaries preserve 23/25-hour days and use the UTC range index.
+        days = [start_30d + timedelta(days=i) for i in range(31)]
+        bounds = [d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") for d in days]
 
         async with self.db.connect() as conn:
             # 1. Single scalar counts query across all tables
@@ -828,10 +815,14 @@ class IntelligenceService:
 
             # 5. Indexed 30-day capture activity scan (uses idx_items_created_at)
             act_cur = await conn.execute(
-                "SELECT created_at, quality_level FROM items WHERE created_at >= ?",
-                (start_30d_utc,),
+                """WITH days AS (SELECT key AS day, value AS start FROM json_each(?))
+                   SELECT d.day, COUNT(i.created_at) AS n, COUNT(*) FILTER (WHERE i.quality_level='high') AS hi
+                   FROM days d JOIN days e ON e.day=d.day+1
+                   LEFT JOIN items i ON i.created_at >= d.start AND i.created_at < e.start
+                   GROUP BY d.day ORDER BY d.day""",
+                (json.dumps(bounds),),
             )
-            act_rows = list(await act_cur.fetchall())
+            act_rows = await act_cur.fetchall()
 
         total_active = 0
         total_score = 0
@@ -870,24 +861,9 @@ class IntelligenceService:
                 )
             )
 
-        day_counts: dict[str, list[int]] = {
-            (start_30d + timedelta(days=i)).strftime("%Y-%m-%d"): [0, 0] for i in range(30)
-        }
-        for ar in act_rows:
-            raw_ts = ar["created_at"] or ""
-            try:
-                dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00")).astimezone(tz)
-                dk = dt.strftime("%Y-%m-%d")
-                if dk in day_counts:
-                    day_counts[dk][0] += 1
-                    if ar["quality_level"] == "high":
-                        day_counts[dk][1] += 1
-            except Exception:
-                continue
-
         activity_30d = [
-            DailyActivityPoint(date=dk, count=vals[0], high_count=vals[1])
-            for dk, vals in day_counts.items()
+            DailyActivityPoint(date=days[r["day"]].date().isoformat(), count=r["n"], high_count=r["hi"])
+            for r in act_rows
         ]
         snr = round(((audited_cnt - quarantine_cnt) / audited_cnt) * 100.0, 1) if audited_cnt else 100.0
         avg_signal = round(total_score / scored_cnt, 2) if scored_cnt else 0.0
@@ -909,7 +885,6 @@ class IntelligenceService:
             top_categories=top_categories,
             top_entities=top_entities,
         )
-        self._analytics_cache = (self.db.data_version, today_key, res)
         return res
 
     # ==========================================================================

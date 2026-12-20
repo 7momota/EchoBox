@@ -4,6 +4,7 @@ from typing import Any
 
 import aiosqlite
 
+from app.core.read_cache import cached_read
 from app.core.db import Database
 from app.models.domain import new_id, utc_now_iso
 from app.models.schemas import ExtractedTodo, ReplacedTodo, TodoCreateRequest, TodoResponse, TodoUpdateRequest
@@ -104,6 +105,7 @@ class TodoService:
     def __init__(self, db: Database) -> None:
         self.db = db
 
+    @cached_read(3)
     async def list_todos(self, completed: str = "all") -> list[TodoResponse]:
         where = ""
         params: list[Any] = []
@@ -120,7 +122,7 @@ class TodoService:
                 LEFT JOIN items i ON i.id = t.item_id
                 {where}
                 ORDER BY t.is_completed ASC,
-                         CASE WHEN t.due_date IS NULL THEN 1 ELSE 0 END ASC,
+                         (t.due_date IS NULL) ASC,
                          t.due_date ASC,
                          t.created_at DESC
                 """,
@@ -229,6 +231,7 @@ class TodoService:
             row = await cur.fetchone()
         return _row_to_todo(row) if row else None
 
+    @cached_read(1)
     async def replacements(self) -> list[ReplacedTodo]:
         async with self.db.connect() as conn:
             rows = await (await conn.execute("""

@@ -18,46 +18,45 @@
       </div>
       <div>
         <h1>EchoBox 桌面客户端</h1>
-        <p>电脑与 Android 手机连接同一自托管服务器，收藏、研读、长期问题与待办实时双向同步。</p>
+        <p>连接与手机相同的服务器，同步收藏、研读和待办。</p>
         <div class="badge-row">
-          <span class="badge" id="badgeVersion">v4.4.0</span>
+          <span class="badge" id="badgeVersion">桌面版</span>
           <span class="badge" id="badgeHotkey">全局速记：Ctrl+Shift+E</span>
           <span class="badge">DPAPI 本机加密存储</span>
         </div>
       </div>
     </section>
 
+    <aside class="local-hint" id="localHint" hidden>
+      <span id="localStatus"></span>
+      <button type="button" class="btn btn-primary" id="importLocal">一键导入 .env 连接</button>
+    </aside>
+
     <section class="card">
       <div class="card-title">
-        <span>🌐 连接服务器（三种傻瓜方式任选）</span>
-        <button type="button" class="btn btn-ghost" id="btnFillLocal" style="padding:5px 11px;font-size:12px;">填入本机 127.0.0.1:8000</button>
+        <span>连接服务器</span>
+        <button type="button" class="btn btn-ghost" id="btnFillLocal" style="padding:5px 11px;font-size:12px;">填入本机地址</button>
       </div>
 
       <div class="mode-tabs" role="tablist">
-        <button type="button" class="mode-tab active" data-mode="pair">📱 8位配对码（最省心）</button>
+        <button type="button" class="mode-tab active" data-mode="pair">8 位配对码</button>
         <button type="button" class="mode-tab" data-mode="env">📂 导入本机 .env</button>
         <button type="button" class="mode-tab" data-mode="token">🔑 手动填密钥</button>
       </div>
 
-      <!-- 公共：服务器名称与地址 -->
       <div class="field">
-        <label for="inName">服务器名称（可选，方便区分多台设备）</label>
-        <input class="input" id="inName" type="text" placeholder="例如：我的云服务器（与手机同步）/ 家里 NAS" />
-      </div>
-
-      <div class="field">
-        <label for="inUrl">服务器地址（远程需 https://；导入本机 .env 时可留空自动识别端口）</label>
-        <input class="input" id="inUrl" type="url" placeholder="https://echobox.yourdomain.com" />
+        <label for="inUrl">服务器地址（远程需 HTTPS）</label>
+        <input class="input" id="inUrl" type="url" placeholder="https://echobox.example.com" />
       </div>
 
       <!-- 模式 1：8 位一次性配对码 -->
       <div class="mode-pane active" id="pane-pair">
         <div class="sync-tip">
-          <strong>免翻 .env 长密钥：</strong>在已登录的 <strong>Android 手机 App 或网页</strong> 进入「<strong>设置 → 绑定电脑 → 生成配对码</strong>」，把屏幕上出现的 8 位短码填在下方（3 分钟有效、用完即废）。
+          在已登录的主设备打开「设置 → 生成配对码」，3 分钟内输入。
         </div>
         <div class="field">
           <label for="inPairCode">8 位一次性配对码</label>
-          <input class="input pair-input" id="inPairCode" type="text" maxlength="12" placeholder="例如 K7M9-P2QX" autocomplete="off" />
+          <input class="input pair-input" id="inPairCode" type="text" maxlength="9" placeholder="例如 K7M9-P2QX" autocomplete="off" />
         </div>
         <div class="btn-row">
           <button type="button" class="btn btn-primary" id="btnPairConnect">🔗 一键配对并进入 EchoBox</button>
@@ -94,6 +93,10 @@
         </div>
       </div>
 
+      <details class="optional-name">
+        <summary>服务器名称（可选）</summary>
+        <input class="input" id="inName" type="text" aria-label="服务器名称" placeholder="留空时使用服务器地址" />
+      </details>
       <div class="status" id="statusBox" role="status"></div>
     </section>
 

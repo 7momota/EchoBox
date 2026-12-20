@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
+import re
 import secrets
 import logging
 from functools import lru_cache
@@ -61,6 +63,29 @@ _GZIP_BYPASS_PREFIXES = (
 )
 
 
+def _accepts_gzip(header: str) -> bool:
+    for entry in header.lower().split(","):
+        coding, _, params = entry.partition(";")
+        if coding.strip() == "gzip":
+            if not params:
+                return True
+            try:
+                return float(params.strip().removeprefix("q=")) > 0
+            except ValueError:
+                return False
+    return False
+
+
+def _compact_css(document: bytes) -> bytes:
+    before, css = document.split(b"<style>", 1)
+    css, after = css.split(b"</style>", 1)
+    # Only remove standalone comments and indentation, never touch CSS strings,
+    # calc() operators, descendant combinators or the signed script.
+    css = re.sub(rb"(?m)^[ \t]*/\*(?:[^*]|\*(?!/))*\*/[ \t]*$", b"", css)
+    css = re.sub(rb"\n[ \t\n]+", b"\n", css)
+    return before + b"<style>" + css + b"</style>" + after
+
+
 class SmartGZipMiddleware:
     """Pure-ASGI GZip wrapper that bypasses SSE streams and already-compressed binaries (WebP/ZIP/APK/DB)."""
 
@@ -72,7 +97,8 @@ class SmartGZipMiddleware:
         if scope["type"] == "http":
             path = scope.get("path", "")
             if (
-                path.endswith("/events/stream")
+                path == "/"
+                or path.endswith("/events/stream")
                 or path.endswith("/export")
                 or path.startswith(_GZIP_BYPASS_PREFIXES)
             ):
@@ -283,7 +309,8 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             allow_origins=settings.cors_origins_list,
             allow_credentials=False,
             allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-            allow_headers=["Authorization", "Content-Type", "Mcp-Session-Id", "MCP-Protocol-Version"],
+            expose_headers=["ETag"],
+            allow_headers=["Authorization", "If-None-Match", "Content-Type", "Mcp-Session-Id", "MCP-Protocol-Version"],
         )
 
     app.include_router(webhooks_router)
@@ -298,13 +325,14 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     ))
 
     @lru_cache(maxsize=1)
-    def _bundle(_stamp: tuple[int, ...]) -> tuple[bytes, str, str]:
+    def _bundle(_stamp: tuple[int, ...]) -> tuple[bytes, bytes, str, str]:
         html, style, script, inquiry_css, inquiry_js, privacy_js = (
             file.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n") for file in ui_files
         )
         document = html.replace(b"/* ECHOBOX_STUDY_STYLE */", style + b"\n" + inquiry_css, 1).replace(
             b"/* ECHOBOX_STUDY_SCRIPT */", b"\n".join((script, inquiry_js, privacy_js)), 1
         )
+        document = _compact_css(document)
         if settings.echobox_edge:
             document = document.replace(b'data-ota-local="1"', b'data-ota-local="1" hidden', 1)
         # Only the exact bundled script may run. No handlers, eval, remote scripts, frames or plugins.
@@ -318,27 +346,30 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             f"script-src 'sha256-{signature}'; script-src-attr 'none'; style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: blob: https:; media-src 'self' blob: data:; font-src 'self' data:"
         )
-        return document, hashlib.sha256(document).hexdigest()[:12], policy
+        return document, gzip.compress(document, compresslevel=6, mtime=0), hashlib.sha256(document).hexdigest()[:12], policy
 
-    def _ui() -> tuple[bytes, str, str]:
+    def _ui() -> tuple[bytes, bytes, str, str]:
         return _bundle(tuple(file.stat().st_mtime_ns for file in ui_files))
 
     def _get_ui_hash() -> str:
         try:
-            return _ui()[1]
+            return _ui()[2]
         except FileNotFoundError:
             return ""
 
     @app.get("/", include_in_schema=False)
     async def web_console(request: Request):
         try:
-            body, digest, policy = _ui()
+            body, compressed, digest, policy = _ui()
         except FileNotFoundError:
             return HTMLResponse("<h1>EchoBox 正在运行，请访问 /docs</h1>", status_code=503)
         etag = f'"{digest}"'
-        headers = {"Cache-Control": "no-cache, must-revalidate", "ETag": etag, "Content-Security-Policy": policy}
+        headers = {"Vary": "Accept-Encoding", "Cache-Control": "no-cache, must-revalidate", "ETag": etag, "Content-Security-Policy": policy}
         if request.headers.get("if-none-match") == etag:
             return Response(status_code=304, headers=headers)
+        if _accepts_gzip(request.headers.get("accept-encoding", "")):
+            headers["Content-Encoding"] = "gzip"
+            body = compressed
         return Response(body, media_type="text/html", headers=headers)
 
     @app.get("/manifest.json", include_in_schema=False)

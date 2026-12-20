@@ -8,6 +8,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 
+from app.api.conditional import ConditionalRoute
 from app.api.deps import AppContainer, get_container
 from app.core.devices import device_active
 from app.core.security import require_access_token, require_media_token
@@ -24,7 +25,7 @@ from app.models.schemas import (
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(tags=["7. 情报星图、决策研报与自动化规则"])
+router = APIRouter(route_class=ConditionalRoute, tags=["7. 情报星图、决策研报与自动化规则"])
 
 
 @router.get(
@@ -34,20 +35,13 @@ router = APIRouter(tags=["7. 情报星图、决策研报与自动化规则"])
     summary="获取情报知识图谱与实体关联星图",
 )
 async def get_knowledge_graph(
-    request: Request,
-    response: Response,
     max_items: int = Query(default=80, ge=5, le=150),
     min_entity_degree: int = Query(default=1, ge=1, le=10),
     source_type: str | None = Query(default=None),
     collection_id: str | None = Query(default=None),
     include_quarantined: bool = Query(default=False),
     container: AppContainer = Depends(get_container),
-) -> KnowledgeGraphResponse | Response:
-    etag = f'W/"graph-{container.db.data_version}-{max_items}-{min_entity_degree}-{source_type or ""}-{collection_id or ""}-{int(include_quarantined)}"'
-    if request.headers.get("if-none-match") == etag:
-        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"ETag": etag, "Cache-Control": "private, no-cache"})
-    response.headers["ETag"] = etag
-    response.headers["Cache-Control"] = "private, no-cache"
+) -> KnowledgeGraphResponse:
     return await container.intelligence_service.get_knowledge_graph(
         max_items=max_items,
         min_entity_degree=min_entity_degree,
@@ -77,15 +71,8 @@ async def get_graph_neighbors(
     summary="获取情报遥测仪表盘（平台信噪比排行 / 30 天热力图 / 实体热榜）",
 )
 async def get_telemetry_analytics(
-    request: Request,
-    response: Response,
     container: AppContainer = Depends(get_container),
-) -> TelemetryAnalyticsResponse | Response:
-    etag = f'W/"analytics-{container.db.data_version}"'
-    if request.headers.get("if-none-match") == etag:
-        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"ETag": etag, "Cache-Control": "private, no-cache"})
-    response.headers["ETag"] = etag
-    response.headers["Cache-Control"] = "private, no-cache"
+) -> TelemetryAnalyticsResponse:
     return await container.intelligence_service.get_telemetry_analytics()
 
 

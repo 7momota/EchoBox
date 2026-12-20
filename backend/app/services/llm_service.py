@@ -437,6 +437,10 @@ def summary_to_search_text(summary: SummaryOutput) -> str:
     return "\n".join(p for p in parts if p)
 
 
+class MissingModelKey(RuntimeError):
+    """The requested model slot has no credentials configured."""
+
+
 class LLMService:
     """OpenAI-compatible LLM orchestrator with pooled clients, retry/backoff, usage tracking, and strict JSON fallback."""
 
@@ -511,7 +515,7 @@ class LLMService:
         llm_cfg = (await self.settings_service.get_llm_config())[slot]
         api_key = llm_cfg.get("api_key", "").strip()
         if not api_key:
-            raise RuntimeError(
+            raise MissingModelKey(
                 f"尚未配置 {slot} 大模型 API Key，请先在 App「设置」页填入 OpenAI 兼容 Key。"
             )
 

@@ -10,7 +10,7 @@
   <meta name="apple-mobile-web-app-title" content="EchoBox" />
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
-  <title>EchoBox · Personal Intelligence OS</title>
+  <title>EchoBox · 个人收藏库</title>
   <style>
     /* Authentic Google Gemini App + Material Design 3 (M3) Tonal System */
     :root {
@@ -89,7 +89,7 @@
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     html, body { margin: 0; padding: 0; background-color: var(--bg); color: var(--text); overscroll-behavior-x: none; }
     body {
-      font-family: "Google Sans", "Google Sans Text", "Product Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
       line-height: 1.62;
       letter-spacing: -0.005em;
       -webkit-font-smoothing: antialiased;
@@ -110,8 +110,6 @@
       position: fixed;
       inset: 0;
       background: rgba(0, 0, 0, 0.46);
-      backdrop-filter: blur(2px);
-      -webkit-backdrop-filter: blur(2px);
       z-index: 65;
     }
     .sidebar-backdrop.open { display: block; }
@@ -128,7 +126,7 @@
       flex-direction: column;
       z-index: 45;
       overflow: hidden;
-      transition: width 0.24s cubic-bezier(0.2, 0, 0, 1), transform 0.24s cubic-bezier(0.2, 0, 0, 1);
+      transition: transform 0.24s cubic-bezier(0.2, 0, 0, 1);
     }
     :root[data-theme="dark"] .app-sidebar { background: #1e1f20; }
     .app-shell.sidebar-collapsed .app-sidebar { width: 70px; }
@@ -263,8 +261,6 @@
       min-height: calc(var(--nav-h) + env(safe-area-inset-top));
       padding-top: env(safe-area-inset-top);
       background: var(--topbar-bg);
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
       border-bottom: none;
     }
     .topbar-inner {
@@ -417,8 +413,6 @@
       bottom: 0;
       z-index: 35;
       background: var(--bottom-nav-bg);
-      backdrop-filter: blur(18px);
-      -webkit-backdrop-filter: blur(18px);
       border-top: none;
       box-shadow: 0 -1px 0 var(--border);
       padding: 6px 6px calc(6px + env(safe-area-inset-bottom));
@@ -462,7 +456,7 @@
       max-width: 860px;
       margin: 14px auto 76px;
       padding: 0 24px;
-      transition: max-width 0.18s ease;
+
     }
     .container.wide-mode { max-width: 1160px; }
     .feed-layout { display: block; }
@@ -1039,7 +1033,7 @@
       height: 100%;
       border-radius: 99px;
       background: var(--gemini-grad);
-      transition: width 0.28s var(--ease-gemini);
+
     }
     .sig-meter {
       display: inline-flex;
@@ -1548,8 +1542,6 @@
       position: fixed;
       inset: 0;
       background: rgba(0, 0, 0, 0.48);
-      backdrop-filter: blur(4px);
-      -webkit-backdrop-filter: blur(4px);
       z-index: 60;
       display: flex;
       align-items: center;
@@ -1560,6 +1552,7 @@
       pointer-events: none;
       transition: opacity 0.2s var(--ease-gemini-std), visibility 0.2s var(--ease-gemini-std);
     }
+    .modal-backdrop:not(.open) { content-visibility: hidden; }
     .modal-backdrop.open {
       opacity: 1;
       visibility: visible;
@@ -1628,19 +1621,19 @@
 
     /* ==================== Gemini Fluid Motion, Shared Axis & Touch Physics ==================== */
     @keyframes geminiSlideFromRight {
-      0% { opacity: 0.65; transform: translate3d(20%, 0, 0); }
+      0% { opacity: 0.65; transform: translate3d(8px, 0, 0); }
       100% { opacity: 1; transform: translate3d(0, 0, 0); }
     }
     @keyframes geminiSlideFromLeft {
-      0% { opacity: 0.65; transform: translate3d(-20%, 0, 0); }
+      0% { opacity: 0.65; transform: translate3d(-8px, 0, 0); }
       100% { opacity: 1; transform: translate3d(0, 0, 0); }
     }
     @keyframes geminiSoftFade {
       0% { opacity: 0.55; transform: translate3d(0, 6px, 0); }
       100% { opacity: 1; transform: translate3d(0, 0, 0); }
     }
-    .gemini-enter-right { animation: geminiSlideFromRight 0.19s var(--ease-gemini-std) both; will-change: transform; }
-    .gemini-enter-left { animation: geminiSlideFromLeft 0.19s var(--ease-gemini-std) both; will-change: transform; }
+    .gemini-enter-right { animation: geminiSlideFromRight 0.14s var(--ease-gemini-std) both; will-change: transform; }
+    .gemini-enter-left { animation: geminiSlideFromLeft 0.14s var(--ease-gemini-std) both; will-change: transform; }
     .gemini-enter-fade { animation: geminiSoftFade 0.16s var(--ease-gemini-std) both; will-change: transform; }
     .swipe-dragging { transition: none !important; will-change: transform; user-select: none; -webkit-user-select: none; }
     .swipe-settling { transition: transform 0.2s var(--ease-gemini-std) !important; will-change: transform; }
@@ -1825,7 +1818,6 @@
       border-radius: 8px;
       background: var(--topbar-bg);
       border: 1px solid var(--border);
-      backdrop-filter: blur(8px);
       color: var(--text-soft);
     }
     .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
@@ -1943,8 +1935,8 @@
       .mobile-menu-btn { display: inline-flex; }
       .mobile-brand-ico { display: inline-flex; width: 24px; height: 24px; border-radius: 7px; }
       /* Eliminate expensive mobile WebView full-width blur recomposition during 60fps tab swipes */
-      .topbar { background: var(--bg); backdrop-filter: none; -webkit-backdrop-filter: none; }
-      .bottom-nav { background: var(--surface); backdrop-filter: none; -webkit-backdrop-filter: none; }
+      .topbar { background: var(--bg); }
+      .bottom-nav { background: var(--surface); }
       :root[data-theme="dark"] .bottom-nav { background: #1e1f20; }
       .topbar-inner { padding: 0 10px; gap: 6px; }
       .workspace-title { font-size: 16px; font-weight: 500; gap: 6px; }
@@ -2025,6 +2017,21 @@
       .batch-dock .btn-xs { padding: 5px 9px; font-size: 11.5px; }
     }
     /* ECHOBOX_STUDY_STYLE */
+    .topbar { background: var(--bg); }
+    .graph-stat-chip { background: var(--surface); }
+    #feedList .feed-card, .feed-collapsed, .todo-record, #todoList > .card, .radar-card,
+    .rule-card, .chat-msg, .iq-card, .study-entry, #digestList .feed-card, #dossierList .feed-card,
+    #tab-settings > .card, #tab-settings > details.card {
+      content-visibility: auto;
+      contain: layout style paint;
+      contain-intrinsic-height: auto 148px;
+    }
+    .feed-collapsed, .chat-msg, #todoList > .card { contain-intrinsic-height: auto 90px; }
+    /* Keep the first timeline entries readable as soon as a modal opens. */
+    #studyEntries > .study-entry:nth-child(-n+2) { content-visibility: visible; }
+    #tab-settings > details.card:not([open]) { contain-intrinsic-height: auto 28px; }
+    #tab-settings > details.card[open] { contain-intrinsic-height: auto 340px; }
+    #digestList .active-card, #dossierList .active-card { border-color: var(--primary); }
   </style>
 </head>
 <body>
@@ -2089,18 +2096,18 @@
           </button>
         </nav>
 
-        <div class="sb-section sb-hide-collapsed">
-          <div class="sb-section-title">Gems · 情报引擎</div>
+        <details class="sb-section sb-hide-collapsed">
+          <summary class="sb-section-title">情报台工具</summary>
           <button class="sb-sub-item" data-action="sidebar-intel-sub" data-sub="graph"><span class="sb-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2.5"/><circle cx="5" cy="6" r="1.8"/><circle cx="19" cy="7" r="1.8"/><circle cx="6" cy="19" r="1.8"/><circle cx="19" cy="18" r="1.8"/><line x1="10.2" y1="10.4" x2="6.4" y2="7.2"/><line x1="14" y1="10.5" x2="17.5" y2="8"/><line x1="10.3" y1="13.8" x2="7.2" y2="17.6"/><line x1="14" y1="13.7" x2="17.6" y2="16.8"/></svg></span><span class="sb-label">情报知识星图</span></button>
-          <button class="sb-sub-item" data-action="sidebar-intel-sub" data-sub="dossiers"><span class="sb-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg></span><span class="sb-label">跨源决策研报</span></button>
-          <button class="sb-sub-item" data-action="sidebar-intel-sub" data-sub="radar"><span class="sb-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/></svg></span><span class="sb-label">主动情报雷达</span></button>
-          <button class="sb-sub-item" data-action="sidebar-intel-sub" data-sub="analytics"><span class="sb-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg></span><span class="sb-label">信号遥测仪表盘</span></button>
-          <button class="sb-sub-item" data-action="sidebar-intel-sub" data-sub="rules"><span class="sb-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span><span class="sb-label">自动路由规则</span></button>
-        </div>
+          <button class="sb-sub-item" data-action="sidebar-intel-sub" data-sub="dossiers"><span class="sb-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg></span><span class="sb-label">综合研报</span></button>
+          <button class="sb-sub-item" data-action="sidebar-intel-sub" data-sub="radar"><span class="sb-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/></svg></span><span class="sb-label">订阅雷达</span></button>
+          <button class="sb-sub-item" data-action="sidebar-intel-sub" data-sub="analytics"><span class="sb-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg></span><span class="sb-label">收藏统计</span></button>
+          <button class="sb-sub-item" data-action="sidebar-intel-sub" data-sub="rules"><span class="sb-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span><span class="sb-label">自动整理规则</span></button>
+        </details>
 
         <div class="sb-section sb-hide-collapsed">
           <div class="sb-section-title">视图筛选</div>
-          <button class="side-nav-item active" id="sideActive" data-action="sidebar-view" data-filter="active"><span>活跃情报</span></button>
+          <button class="side-nav-item active" id="sideActive" data-action="sidebar-view" data-filter="active"><span>收件箱</span></button>
           <button class="side-nav-item" id="sideUnread" data-action="sidebar-view" data-filter="unread"><span>未读清单</span></button>
           <button class="side-nav-item" id="sideStarred" data-action="sidebar-view" data-filter="starred"><span>标星收藏</span></button>
           <button class="side-nav-item" id="sideQuarantine" data-action="sidebar-view" data-filter="quarantine">
@@ -2132,7 +2139,7 @@
           <span class="sb-label">设置与模型</span>
         </button>
         <div class="sb-foot-meta sb-hide-collapsed">
-          <span class="live-pill" id="livePill" title="实时事件流状态"><span class="dot" id="healthDot" title="云端运行正常"></span><span id="livePillText">SYNC</span></span>
+          <span class="live-pill" id="livePill" title="实时事件流状态"><span class="dot" id="healthDot" title="云端运行正常"></span><span id="livePillText">同步</span></span>
           <a class="sub" href="/docs" target="_blank" rel="noopener noreferrer" style="font-size:11.5px;">API ↗</a>
         </div>
       </div>
@@ -2184,9 +2191,19 @@
         <div class="gate-origin"><span id="gateTransport"></span><span id="gateHost" dir="ltr"></span></div>
         <label for="gateTokenInput">访问密钥</label>
         <input id="gateTokenInput" class="input" type="password" autocomplete="current-password" enterkeyhint="go" spellcheck="false" autocorrect="off" autocapitalize="none" placeholder="粘贴 ACCESS_TOKEN" data-ui-keydown="submit" />
+        <div id="gatePairFields" class="hidden">
+          <label for="gatePairInput">8 位配对码</label>
+          <input id="gatePairInput" class="input" type="text" autocomplete="one-time-code" enterkeyhint="go" spellcheck="false" autocapitalize="characters" placeholder="K7M9-P2QX" maxlength="9" data-ui-keydown="submit" />
+        </div>
         <p id="gatePrivacy">仅在当前浏览器标签页保留登录状态。</p>
         <button class="btn btn-primary" id="gateConnect" data-ui-click="saveGateToken">进入情报箱 <span data-icon="arrow"></span></button>
         <button class="btn hidden" id="gateSwitch" data-ui-click="openNativeSettings">切换服务器</button>
+        <button type="button" id="gateMethod" class="btn" aria-pressed="false">用 8 位配对码登录</button>
+        <details class="gate-help">
+          <summary>🔑 密钥 / 配对码在哪里？</summary>
+          <p>首次运行 <code>./scripts/setup.sh</code> 时查看终端，或在 <code>.env</code> 中找到 <code>ACCESS_TOKEN</code>。</p>
+          <p>在已登录的主设备打开「设置 → 生成配对码」。</p>
+        </details>
       </div>
     </section>
 
@@ -2306,6 +2323,18 @@
             <div id="activeCollectionBanner" class="hidden"></div>
 
             <!-- 列表容器 -->
+            <section id="onboardingGuide" class="card hidden" aria-labelledby="guideTitle">
+              <div class="card-title"><span id="guideTitle">3 步快速上手</span>
+                <button class="btn btn-xs" id="guideDismiss">不再提示</button>
+              </div>
+              <strong>无需配置 AI Key 即可本地开始使用</strong>
+              <p class="sub">收藏、全文搜索、主动回忆与长期问题都能在本地使用。接入 AI 后可自动摘要与问答。</p>
+              <div class="row">
+                <button class="btn btn-primary" id="guideNote">✨ 试试投入第一条笔记</button>
+                <button class="btn" id="guideModel" data-jump="modelSettings">🤖 30 秒配置 AI 摘要</button>
+                <button class="btn" data-jump="deviceSettings">📱 绑定手机 / 电脑</button>
+              </div>
+            </section>
             <div id="feedList"></div>
           </div>
         </div>
@@ -2314,16 +2343,12 @@
       <!-- ==================== TAB 1.5: V4.0 情报台（星图 / 决策研报 / 雷达 / 遥测 / 自动规则） ==================== -->
       <section id="tab-intel" class="hidden">
         <div class="intel-hero">
-          <div>
-            <div class="mono" style="font-size:11px;color:var(--primary);letter-spacing:0.06em;font-weight:500;">ECHOBOX INTELLIGENCE // GEMS STUDIO</div>
-            <div style="font-size:16.5px;font-weight:500;letter-spacing:-0.015em;margin-top:2px;">情报星图 · 跨源决策研报 · 主动情报雷达 · 自动规则引擎</div>
-          </div>
           <div class="pills-scroll" id="intelSubPills">
-            <button class="pill active" data-action="switch-intel-sub" data-sub="graph">🕸️ 知识星图</button>
-            <button class="pill" data-action="switch-intel-sub" data-sub="dossiers">📑 决策研报</button>
-            <button class="pill" data-action="switch-intel-sub" data-sub="radar">📡 情报雷达</button>
-            <button class="pill" data-action="switch-intel-sub" data-sub="analytics">📊 信号仪表盘</button>
-            <button class="pill" data-action="switch-intel-sub" data-sub="rules">⚡ 自动规则</button>
+            <button class="pill active" data-action="switch-intel-sub" data-sub="graph">知识星图</button>
+            <button class="pill" data-action="switch-intel-sub" data-sub="dossiers">决策研报</button>
+            <button class="pill" data-action="switch-intel-sub" data-sub="radar">情报雷达</button>
+            <button class="pill" data-action="switch-intel-sub" data-sub="analytics">收藏统计</button>
+            <button class="pill" data-action="switch-intel-sub" data-sub="rules">自动规则</button>
           </div>
         </div>
 
@@ -2334,15 +2359,15 @@
               <div class="row" style="gap:8px;">
                 <select id="graphSourceFilter" class="select" style="width:auto;padding:6px 10px;font-size:13px;" data-action-change="reload-graph">
                   <option value="">全部平台</option>
-                  <option value="bilibili">📺 B站</option>
-                  <option value="heybox">🎮 小黑盒</option>
-                  <option value="douyin">🎵 抖音</option>
-                  <option value="xiaohongshu">📕 小红书</option>
-                  <option value="zhihu">📘 知乎</option>
-                  <option value="github">🐙 GitHub</option>
+                  <option value="bilibili">B站</option>
+                  <option value="heybox">小黑盒</option>
+                  <option value="douyin">抖音</option>
+                  <option value="xiaohongshu">小红书</option>
+                  <option value="zhihu">知乎</option>
+                  <option value="github">GitHub</option>
                   <option value="youtube">▶️ YouTube</option>
                   <option value="x">𝕏 X</option>
-                  <option value="web">🌐 网页</option>
+                  <option value="web">网页</option>
                 </select>
                 <select id="graphCollectionFilter" class="select" style="width:auto;padding:6px 10px;font-size:13px;" data-action-change="reload-graph"></select>
                 <label class="row sub" style="gap:4px;cursor:pointer;">
@@ -2350,8 +2375,8 @@
                 </label>
               </div>
               <div class="row" style="gap:6px;">
-                <button class="btn btn-xs" data-action="reset-graph-view">🎯 居中重置</button>
-                <button class="btn btn-xs btn-primary" data-action="reload-graph">🔄 刷新星图</button>
+                <button class="btn btn-xs" data-action="reset-graph-view">居中重置</button>
+                <button class="btn btn-xs btn-primary" data-action="reload-graph">刷新星图</button>
               </div>
             </div>
             <div id="graphHubsStrip" class="facets-strip-row" style="margin-top:8px;"></div>
@@ -2361,50 +2386,50 @@
               <canvas id="intelGraphCanvas"></canvas>
               <div class="graph-hud">
                 <div class="row" style="gap:6px;" id="graphTelemetryHud">
-                  <span class="graph-stat-chip">NODES: -</span>
-                  <span class="graph-stat-chip">EDGES: -</span>
+                  <span class="graph-stat-chip">节点 -</span>
+                  <span class="graph-stat-chip">连线 -</span>
                 </div>
                 <span class="graph-stat-chip">滚轮缩放 · 拖拽节点 · 点击查看关联</span>
               </div>
             </div>
             <div class="card" id="graphInspectorPane" style="margin-bottom:0;max-height:520px;overflow-y:auto;">
-              <div class="card-title" style="margin-bottom:8px;"><span>🔭 节点透视镜</span></div>
-              <div class="sub">点击左侧星图中的任意<b>实体菱形</b>或<b>情报圆点</b>，即可透视 1-hop 跨平台关联脉络，并一键合成决策研报。</div>
+              <div class="card-title" style="margin-bottom:8px;"><span>关联内容</span></div>
+              <div class="sub">点选菱形概念或圆形收藏，查看相关内容并生成研报。</div>
             </div>
           </div>
         </div>
 
-        <!-- 2. 跨源决策研报 & 观点冲突雷达 -->
+        <!-- 2. 综合研报 & 观点冲突雷达 -->
         <div id="intel-sub-dossiers" class="hidden">
           <div class="card">
             <div class="card-title">
-              <span>📑 跨源决策研报工坊 & ⚔️ 观点冲突雷达</span>
-              <span class="sub">自动交叉比对多平台收藏 · 检出共识、冲突打假与可执行方案</span>
+              <span>生成研报</span>
+              <span class="sub">对比收藏中的共识、分歧和建议</span>
             </div>
             <div class="row" style="gap:8px;margin-bottom:8px;">
               <input id="dossierTopicInput" class="input" style="flex:2;min-width:200px;" placeholder="输入研报主题（例如：DeepSeek 部署省钱方案 / 黑神话配装 / 5070 显卡选购）" />
               <select id="dossierColSelect" class="select" style="flex:1;min-width:140px;padding:9px 10px;"></select>
-              <button class="btn btn-ai" id="btnGenDossier" data-action="generate-dossier">⚡ 生成决策研报</button>
+              <button class="btn btn-ai" id="btnGenDossier" data-action="generate-dossier">生成决策研报</button>
             </div>
             <div class="row" style="gap:10px;">
               <label class="row sub" style="gap:5px;cursor:pointer;">
-                <input type="checkbox" id="dossierIncludeQ" /> 纳入风险/低质库参与打假对比
+                <input type="checkbox" id="dossierIncludeQ" /> 包含风险库内容
               </label>
               <span class="sub">· 支持导出独立出版级 HTML / Markdown 简报</span>
             </div>
           </div>
           <div class="digest-layout">
             <div id="dossierList"></div>
-            <div id="dossierDetailPane"><div class="card empty">选择一份历史研报，或在上方输入主题立即生成跨源决策研报</div></div>
+            <div id="dossierDetailPane"><div class="card empty">选择一份历史研报，或在上方输入主题立即生成综合研报</div></div>
           </div>
         </div>
 
-        <!-- 3. 主动情报雷达 (RSS / Atom / GitHub Releases) -->
+        <!-- 3. 订阅雷达 (RSS / Atom / GitHub Releases) -->
         <div id="intel-sub-radar" class="hidden">
           <div class="card">
             <div class="card-title">
-              <span>📡 主动情报雷达（RSS / Atom / GitHub Releases 自动巡检）</span>
-              <button class="btn btn-primary btn-sm" id="btnRadarPollAll" data-action="radar-poll-all">⚡ 立即巡检全部</button>
+              <span>订阅更新</span>
+              <button class="btn btn-primary btn-sm" id="btnRadarPollAll" data-action="radar-poll-all">立即巡检全部</button>
             </div>
             <div class="grid-2" style="gap:10px;margin-bottom:10px;">
               <div>
@@ -2437,24 +2462,24 @@
               <button class="btn btn-primary btn-sm" data-action="radar-create">+ 添加雷达订阅</button>
             </div>
             <div style="border-top:1px dashed var(--border);padding-top:9px;">
-              <div class="sub" style="margin-bottom:6px;">✨ 一键填入精选高信噪比预设：</div>
+              <div class="sub" style="margin-bottom:6px;">一键填入精选高信噪比预设：</div>
               <div id="radarPresetsStrip" class="facets-strip-row"></div>
             </div>
           </div>
           <div id="radarFeedList"></div>
         </div>
 
-        <!-- 4. 信号遥测仪表盘 -->
+        <!-- 4. 收藏统计 -->
         <div id="intel-sub-analytics" class="hidden">
-          <div id="analyticsContainer"><div class="card empty">正在计算情报库信号遥测指标...</div></div>
+          <div id="analyticsContainer"><div class="card empty">正在统计收藏…</div></div>
         </div>
 
-        <!-- 5. 智能自动路由规则引擎 -->
+        <!-- 5. 智能自动整理规则引擎 -->
         <div id="intel-sub-rules" class="hidden">
           <div class="card">
             <div class="card-title">
-              <span>⚡ 智能自动路由规则引擎（零代码自动化流水线）</span>
-              <span class="sub">每条情报完成 AI 总结与鉴真后自动触发</span>
+              <span>自动整理规则</span>
+              <span class="sub">完成 AI 摘要与质量评估后执行</span>
             </div>
             <div class="grid-2" style="gap:10px;margin-bottom:10px;">
               <div>
@@ -2484,10 +2509,10 @@
                 <label class="sub">限定鉴真评级（可留空不限）</label>
                 <select id="ruleQualitySelect" class="select" style="margin-top:4px;">
                   <option value="">不限评级</option>
-                  <option value="high">💎 高干货 (high)</option>
+                  <option value="high">高干货 (high)</option>
                   <option value="normal">常规参考 (normal)</option>
-                  <option value="low">🟡 低质软广 (low)</option>
-                  <option value="caution">🔴 存疑高风险 (caution)</option>
+                  <option value="low">低质软广 (low)</option>
+                  <option value="caution">存疑高风险 (caution)</option>
                 </select>
               </div>
               <div>
@@ -2502,8 +2527,8 @@
             <div class="row" style="justify-content:space-between;">
               <div class="row" style="gap:12px;">
                 <label class="row sub" style="gap:5px;cursor:pointer;"><input type="checkbox" id="ruleActStar" /> ⭐ 自动标星</label>
-                <label class="row sub" style="gap:5px;cursor:pointer;"><input type="checkbox" id="ruleActArchive" /> 📦 自动归档（过滤水帖神器）</label>
-                <label class="row sub" style="gap:5px;cursor:pointer;"><input type="checkbox" id="ruleActWecom" /> 📨 推送即时微信提醒</label>
+                <label class="row sub" style="gap:5px;cursor:pointer;"><input type="checkbox" id="ruleActArchive" /> 自动归档</label>
+                <label class="row sub" style="gap:5px;cursor:pointer;"><input type="checkbox" id="ruleActWecom" /> 推送即时微信提醒</label>
               </div>
               <button class="btn btn-primary btn-sm" data-action="rule-create">+ 创建规则</button>
             </div>
@@ -2516,7 +2541,7 @@
       <section id="tab-kb" class="hidden">
         <div class="card" style="max-width:900px;margin:0 auto;">
           <div class="card-title">
-            <span>🧠 问我的全部知识库（跨多条收藏联合回答）</span>
+            <span>向知识库提问</span>
             <button class="btn btn-sm" data-ui-click="clearKbChat">清空对话</button>
           </div>
           <div class="row" style="margin-bottom:12px;">
@@ -2544,12 +2569,12 @@
           </div>
           <div class="chat-list kb-chat-list" id="kbChatList"></div>
           <div class="chat-chips">
-            <button class="chat-chip" data-ui-click="sendKbQuestion">✨ 综合我的 AI 工具攻略出配置清单</button>
-            <button class="chat-chip" data-ui-click="sendKbQuestion2">✨ 总结最近最值得上手的 3 件事</button>
-            <button class="chat-chip" data-ui-click="sendKbQuestion3">✨ 横向对比我收藏的同类工具</button>
+            <button class="chat-chip" data-ui-click="sendKbQuestion">综合我的 AI 工具攻略出配置清单</button>
+            <button class="chat-chip" data-ui-click="sendKbQuestion2">总结最近最值得上手的 3 件事</button>
+            <button class="chat-chip" data-ui-click="sendKbQuestion3">横向对比我收藏的同类工具</button>
           </div>
           <div class="row" style="align-items:stretch;">
-            <input id="kbInput" class="input" style="flex:1;background:var(--card);" placeholder="问任何跨多条收藏的问题（回车发送）..." data-ui-keydown="submit3" />
+            <input id="kbInput" class="input" style="flex:1;background:var(--card);" placeholder="输入问题，回车发送" data-ui-keydown="submit3" />
             <button class="btn btn-ai" id="btnSendKb" data-ui-click="sendKbQuestion4">提问知识库</button>
           </div>
         </div>
@@ -2560,12 +2585,12 @@
         <div class="card">
           <div class="row" style="justify-content:space-between;">
             <div class="pills-scroll" id="digestTypePills">
-              <button class="pill active" data-dtype="daily">📅 每日日报</button>
-              <button class="pill" data-dtype="weekly">🗓️ 跨平台周报</button>
+              <button class="pill active" data-dtype="daily">日报</button>
+              <button class="pill" data-dtype="weekly">周报</button>
             </div>
             <div class="row">
-              <button class="btn btn-primary btn-sm" id="btnGenDaily" data-ui-click="generateDigest">✨ 生成今日日报</button>
-              <button class="btn btn-sm" id="btnGenWeekly" data-ui-click="generateDigest2">✨ 生成本周周报</button>
+              <button class="btn btn-primary btn-sm" id="btnGenDaily" data-ui-click="generateDigest">生成今日日报</button>
+              <button class="btn btn-sm" id="btnGenWeekly" data-ui-click="generateDigest2">生成本周周报</button>
             </div>
           </div>
         </div>
@@ -2579,7 +2604,7 @@
       <section id="tab-todos" class="hidden">
         <div class="card" style="max-width:860px;margin:0 auto 14px;">
           <div class="row">
-            <input id="newTodoTitle" class="input" style="flex:2;min-width:200px;" placeholder="手动新增待办（AI 也会自动从文字、截图和追问里提取）" data-ui-keydown="submit4" />
+            <input id="newTodoTitle" class="input" style="flex:2;min-width:200px;" placeholder="添加待办事项" data-ui-keydown="submit4" />
             <input id="newTodoDue" class="input" style="flex:1;min-width:130px;" placeholder="时间提示（选填）" />
             <button class="btn btn-primary" id="btnAddTodo" data-ui-click="createManualTodo">+ 添加</button>
           </div>
@@ -2595,45 +2620,93 @@
 
       <!-- ==================== TAB 5: 模型与设置 ==================== -->
       <section id="tab-settings" class="hidden">
-        <!-- 1. Token 用量小账本 -->
-        <div class="card">
-          <div class="card-title">
-            <span>📊 Token 用量与花费小账本</span>
-            <button class="btn btn-xs" data-ui-click="loadUsage">刷新统计</button>
+        <div id="settingsOverview" class="row" aria-live="polite">
+          <span id="modelStatus">正在读取模型状态</span>
+          <span id="deviceStatus"></span>
+          <div class="row">
+            <button class="btn btn-xs" data-jump="deviceSettings">设备配对</button>
+            <button class="btn btn-xs" data-jump="themeOptions">主题</button>
+            <button class="btn btn-xs" data-ui-click="logoutToken">退出登录</button>
           </div>
-          <div class="grid-3" id="usageGrid">
-            <div class="stat-tile"><div class="sub">今日消耗</div><div class="stat-val" id="uTodayTok">-</div><div class="sub" id="uTodayCost">加载中...</div></div>
-            <div class="stat-tile"><div class="sub">本月消耗</div><div class="stat-val" id="uMonthTok">-</div><div class="sub" id="uMonthCost">加载中...</div></div>
-            <div class="stat-tile"><div class="sub">累计消耗</div><div class="stat-val" id="uAllTok">-</div><div class="sub" id="uAllCost">加载中...</div></div>
+        </div>
+        <div class="card" id="deviceSettings">
+          <div class="card-title">多端绑定与外观</div>
+          <div class="row pair-actions">
+            <span id="pairHelp" class="sub">在新设备输入 8 位配对码，3 分钟内有效，仅可用一次。</span>
+              <div class="row" style="gap:6px;">
+                <button type="button" class="btn btn-xs" id="btnDevices" aria-controls="pairedDevices">管理设备</button>
+                <button class="btn btn-xs btn-primary" id="btnIssuePairCode" data-ui-click="issueDevicePairCode">生成配对码</button>
+                <button class="btn btn-xs hidden" id="btnCancelPairCode" data-ui-click="cancelDevicePairCode">作废</button>
+              </div>
+            <div id="pairedDevices" class="sub" aria-live="polite"></div>
+            <div id="pairCodeBox" class="hidden" style="margin-top:9px;padding:10px 12px;border-radius:10px;background:var(--surface-2,var(--bg));display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+              <code id="pairCodeText" style="font-size:20px;font-weight:800;letter-spacing:2px;color:var(--primary,#1a73e8);"></code>
+              <span class="sub" id="pairCodeHint">3 分钟内有效 · 仅可使用一次</span>
+            </div>
           </div>
-          <div class="row" id="usageOpBreakdown" style="margin-top:10px;gap:6px;"></div>
+          <div id="themeOptions" class="row" style="justify-content:space-between;margin-bottom:10px;">
+            <div class="row">
+              <span class="sub">主题模式：</span>
+              <button class="btn btn-xs" id="btnThemeAuto" data-ui-click="setThemeMode">跟随系统</button>
+              <button class="btn btn-xs" id="btnThemeLight" data-ui-click="setThemeMode2">浅色</button>
+              <button class="btn btn-xs" id="btnThemeDark" data-ui-click="setThemeMode3">深色</button>
+            </div>
+            <div class="row">
+              <button class="btn btn-xs hidden" id="btnCheckNativeOta" data-ui-click="triggerNativeOtaCheck">检查 App 更新</button>
+              <button class="btn btn-xs hidden" id="btnOpenNativeCfgCard" data-ui-click="openNativeSettings">多服务器 / 指纹锁</button>
+              <button class="btn btn-xs hidden" id="btnDownloadLatestApk" data-ui-click="downloadLatestApk">⬇️ 下载最新 APK</button>
+            </div>
+          </div>
+            <span class="sub" id="otaStatusHint">检测中...</span>
+          <details data-ota-local="1" style="border:1px dashed var(--border);border-radius:10px;padding:9px 12px;background:var(--surface);">
+            <summary style="cursor:pointer;font-size:13px;font-weight:700;">发布 Android 更新</summary>
+            <div class="grid-2" style="margin-top:8px;">
+              <div>
+                <label class="sub">Version Code（递增整数，如 2）</label>
+                <input id="otaVerCode" class="input" type="number" min="1" value="1" style="margin-top:4px;" />
+              </div>
+              <div>
+                <label class="sub">版本名（如 3.0.0）</label>
+                <input id="otaVerName" class="input" placeholder="3.0.0" style="margin-top:4px;" />
+              </div>
+            </div>
+            <div style="margin-top:8px;">
+              <label class="sub">更新日志</label>
+              <input id="otaChangelog" class="input" placeholder="简述本次更新内容..." style="margin-top:4px;" />
+            </div>
+            <div class="row" style="margin-top:10px;justify-content:space-between;">
+              <input id="otaApkFile" type="file" accept=".apk,application/vnd.android.package-archive" style="max-width:100%;" />
+              <button class="btn btn-primary btn-sm" id="btnPublishOta" data-ui-click="publishOtaApk">上传发布 APK</button>
+            </div>
+          </details>
         </div>
 
-        <!-- 2. 大模型 API 设置 -->
-        <div class="card">
-          <div class="card-title">
-            <span>🤖 大模型 API 与识图设置</span>
-            <span class="sub" id="llmStatusHint"></span>
+        <div id="modelSettings" class="card">
+          <div class="card-title">30 秒配置 AI 摘要</div>
+          <p class="sub" id="llmStatusHint"></p>
+          <div id="modelPresets" class="row" aria-label="选择服务商">
+            <button class="btn btn-xs" data-preset="deepseek">DeepSeek</button>
+            <button class="btn btn-xs" data-preset="qwen">通义千问</button>
+            <button class="btn btn-xs" data-preset="gemini">Gemini</button>
+            <button class="btn btn-xs" data-preset="openai">OpenAI</button>
           </div>
-          <div class="row" style="margin-bottom:12px;">
-            <span class="sub">一键预设：</span>
-            <button class="btn btn-xs" data-ui-click="applyPreset">DeepSeek Flash</button>
-            <button class="btn btn-xs" data-ui-click="applyPreset2">通义千问</button>
-            <button class="btn btn-xs" data-ui-click="applyPreset3">Gemini</button>
-            <button class="btn btn-xs" data-ui-click="applyPreset4">OpenAI</button>
+          <label for="cfgTextKey" class="sub">API Key（留空保留原密钥）</label>
+          <div class="row key-row">
+            <input id="cfgTextKey" class="input" type="password" autocomplete="off" placeholder="粘贴所选服务商的 API Key" />
+            <button class="btn btn-primary" data-ui-click="saveLlmSettings">保存</button>
           </div>
+          <details class="model-options">
+            <summary>高级模型与语音配置</summary>
           <div class="grid-2">
             <div>
-              <div style="font-weight:700;font-size:13.5px;margin-bottom:6px;">📝 文本 / 链接 / 追问 / 日报模型</div>
-              <label class="sub">接口地址 (Base URL)</label>
+              <div style="font-weight:700;font-size:13.5px;margin-bottom:6px;">文本 / 链接 / 追问 / 日报模型</div>
+              <label class="sub" for="cfgTextBase">接口地址 (Base URL)</label>
               <input id="cfgTextBase" class="input" style="margin:4px 0 8px;" />
               <label class="sub">模型名称 (Model)</label>
               <input id="cfgTextModel" class="input" style="margin:4px 0 8px;" />
-              <label class="sub">API Key（留空保持不变）</label>
-              <input id="cfgTextKey" class="input" type="password" placeholder="粘贴 sk-... 密钥" style="margin:4px 0 8px;" />
             </div>
             <div>
-              <div style="font-weight:700;font-size:13.5px;margin-bottom:6px;">🖼️ 截图 / 帖子配图 / B站关键帧模型</div>
+              <div style="font-weight:700;font-size:13.5px;margin-bottom:6px;">截图 / 帖子配图 / B站关键帧模型</div>
               <label class="sub">接口地址 (Vision Base URL)</label>
               <input id="cfgVisionBase" class="input" style="margin:4px 0 8px;" />
               <label class="sub">视觉模型名称</label>
@@ -2642,9 +2715,7 @@
               <input id="cfgVisionKey" class="input" type="password" placeholder="留空保持不变" style="margin:4px 0 8px;" />
             </div>
           </div>
-
-          <details style="margin-top:10px;border:1px dashed var(--border);border-radius:10px;padding:10px 12px;background:var(--surface);">
-            <summary style="cursor:pointer;font-size:13px;font-weight:700;">🎙️ 语音速记 & B站无字幕口播 · 语音转文字（ASR）配置 <span class="sub" id="asrStatusHint"></span></summary>
+            <h4>语音转文字 <span class="sub" id="asrStatusHint"></span></h4>
             <p class="sub" style="margin:6px 0 8px;">用于「语音速记」自动转文字，以及 B站无字幕且无官方大纲时的兜底转写。</p>
             <div class="row" style="margin-bottom:8px;">
               <button class="btn btn-xs" data-ui-click="applyAsrPreset">硅基流动（免费 SenseVoice）</button>
@@ -2662,29 +2733,24 @@
             </div>
             <label class="sub">ASR API Key（留空保持不变）</label>
             <input id="cfgAsrKey" class="input" type="password" placeholder="可选" style="margin-top:4px;" />
-          </details>
-
           <div class="row" style="margin-top:12px;justify-content:space-between;">
             <label class="row sub" style="gap:6px;">
-              🖼️ 配图 / B站关键帧最多识图：
+              配图 / B站关键帧最多识图：
               <input id="cfgMaxArticleImages" type="number" min="0" max="12" value="6" class="input" style="width:70px;padding:6px 8px;" />
               张（0=关闭）
             </label>
             <div class="row">
-              <button class="btn btn-sm" data-ui-click="testConn">🔌 测文本</button>
-              <button class="btn btn-sm" data-ui-click="testConn2">🔌 测识图</button>
-              <button class="btn btn-sm" data-ui-click="testConn3">🔌 测 ASR</button>
-              <button class="btn btn-primary btn-sm" data-ui-click="saveLlmSettings">保存设置</button>
+              <button class="btn btn-sm" data-ui-click="testConn">测文本</button>
+              <button class="btn btn-sm" data-ui-click="testConn2">测识图</button>
+              <button class="btn btn-sm" data-ui-click="testConn3">测 ASR</button>
             </div>
           </div>
+          </details>
         </div>
-
-        <!-- 3. Cookie 热更新 -->
-        <div class="card">
-          <div class="card-title">
-            <span>🍪 平台登录凭证（随时在线热更新 / Android 一键同步）</span>
+        <section class="card" id="kfPrivacy" hidden aria-label="微信客服收件保护"></section>
+        <details class="card settings-fold">
+          <summary>平台登录凭证（Cookie）<span class="badge" id="cookieBadge"></span></summary>
             <span class="sub" id="cookieStatusHint"></span>
-          </div>
           <div class="grid-2">
             <div>
               <label class="sub">B站 SESSDATA 或完整 Cookie（用于拉取字幕与官方大纲）</label>
@@ -2708,86 +2774,21 @@
             </div>
           </div>
           <div id="nativeCookieHelperRow" class="row hidden" style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border);">
-            <span class="sub">📱 Android 一键登录同步：</span>
-            <button class="btn btn-xs" data-ui-click="openNativeCookieHelper">📺 登录 B站</button>
-            <button class="btn btn-xs" data-ui-click="openNativeCookieHelper2">🎮 登录小黑盒</button>
-            <button class="btn btn-xs" data-ui-click="openNativeCookieHelper3">🎵 登录抖音</button>
-            <button class="btn btn-xs" data-ui-click="openNativeCookieHelper4">📕 登录小红书</button>
-            <button class="btn btn-xs" data-ui-click="openNativeCookieHelper5">📘 登录知乎</button>
+            <span class="sub">Android 一键登录同步：</span>
+            <button class="btn btn-xs" data-ui-click="openNativeCookieHelper">登录 B站</button>
+            <button class="btn btn-xs" data-ui-click="openNativeCookieHelper2">登录小黑盒</button>
+            <button class="btn btn-xs" data-ui-click="openNativeCookieHelper3">登录抖音</button>
+            <button class="btn btn-xs" data-ui-click="openNativeCookieHelper4">登录小红书</button>
+            <button class="btn btn-xs" data-ui-click="openNativeCookieHelper5">登录知乎</button>
           </div>
           <div class="row" style="margin-top:10px;justify-content:flex-end;">
-            <button class="btn btn-sm" data-ui-click="testConn4">🔍 检测 B站状态</button>
-            <button class="btn btn-sm" data-ui-click="testConn5">🔍 检测小黑盒状态</button>
+            <button class="btn btn-sm" data-ui-click="testConn4">检测 B站状态</button>
+            <button class="btn btn-sm" data-ui-click="testConn5">检测小黑盒状态</button>
             <button class="btn btn-primary btn-sm" data-ui-click="saveCookieSettings">更新 Cookie</button>
           </div>
-        </div>
-
-        <section class="card" id="kfPrivacy" hidden aria-label="微信客服收件保护"></section>
-
-        <!-- 3.5 外观主题 + Android 客户端自托管 OTA 更新 -->
-        <div class="card">
-          <div class="card-title">
-            <span>🎨 外观主题 & 📱 Android 客户端（自托管 OTA）</span>
-            <span class="sub" id="otaStatusHint">检测中...</span>
-          </div>
-          <div class="row" style="justify-content:space-between;margin-bottom:10px;">
-            <div class="row">
-              <span class="sub">主题模式：</span>
-              <button class="btn btn-xs" id="btnThemeAuto" data-ui-click="setThemeMode">🌓 跟随系统</button>
-              <button class="btn btn-xs" id="btnThemeLight" data-ui-click="setThemeMode2">☀️ 浅色</button>
-              <button class="btn btn-xs" id="btnThemeDark" data-ui-click="setThemeMode3">🌙 深色</button>
-            </div>
-            <div class="row">
-              <button class="btn btn-xs hidden" id="btnCheckNativeOta" data-ui-click="triggerNativeOtaCheck">🔄 检查 App 更新</button>
-              <button class="btn btn-xs hidden" id="btnOpenNativeCfgCard" data-ui-click="openNativeSettings">🔐 多服务器 / 指纹锁</button>
-              <button class="btn btn-xs hidden" id="btnDownloadLatestApk" data-ui-click="downloadLatestApk">⬇️ 下载最新 APK</button>
-            </div>
-          </div>
-          <div style="border:1px solid var(--border);border-radius:12px;padding:11px 13px;background:var(--surface);margin-bottom:10px;">
-            <div class="row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-              <div>
-                <div style="font-size:13.5px;font-weight:700;">💻 绑定电脑 / 新设备（免翻 .env 长密钥）</div>
-                <div class="sub">生成一次性 8 位短码（3 分钟有效，用完即废），在 PC 端输入即可完成同步绑定</div>
-              </div>
-              <div class="row" style="gap:6px;">
-                <button type="button" class="btn btn-xs" id="btnDevices" aria-controls="pairedDevices">管理设备</button>
-                <button class="btn btn-xs btn-primary" id="btnIssuePairCode" data-ui-click="issueDevicePairCode">🔗 生成配对码</button>
-                <button class="btn btn-xs hidden" id="btnCancelPairCode" data-ui-click="cancelDevicePairCode">作废</button>
-              </div>
-            </div>
-            <div id="pairedDevices" class="sub" aria-live="polite"></div>
-            <div id="pairCodeBox" class="hidden" style="margin-top:9px;padding:10px 12px;border-radius:10px;background:var(--surface-2,var(--bg));display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-              <code id="pairCodeText" style="font-size:20px;font-weight:800;letter-spacing:2px;color:var(--primary,#1a73e8);"></code>
-              <span class="sub" id="pairCodeHint">3 分钟内有效 · 仅可使用一次</span>
-            </div>
-          </div>
-          <details data-ota-local="1" style="border:1px dashed var(--border);border-radius:10px;padding:9px 12px;background:var(--surface);">
-            <summary style="cursor:pointer;font-size:13px;font-weight:700;">🚀 发布新版 Android APK 到本机自托管 OTA</summary>
-            <div class="grid-2" style="margin-top:8px;">
-              <div>
-                <label class="sub">Version Code（递增整数，如 2）</label>
-                <input id="otaVerCode" class="input" type="number" min="1" value="1" style="margin-top:4px;" />
-              </div>
-              <div>
-                <label class="sub">版本名（如 3.0.0）</label>
-                <input id="otaVerName" class="input" placeholder="3.0.0" style="margin-top:4px;" />
-              </div>
-            </div>
-            <div style="margin-top:8px;">
-              <label class="sub">更新日志</label>
-              <input id="otaChangelog" class="input" placeholder="简述本次更新内容..." style="margin-top:4px;" />
-            </div>
-            <div class="row" style="margin-top:10px;justify-content:space-between;">
-              <input id="otaApkFile" type="file" accept=".apk,application/vnd.android.package-archive" style="max-width:100%;" />
-              <button class="btn btn-primary btn-sm" id="btnPublishOta" data-ui-click="publishOtaApk">上传发布 APK</button>
-            </div>
-          </details>
-        </div>
-
-        <!-- 4. 日报定时与微信推送 + 5. 备份导出与系统状态 -->
-        <div class="grid-2">
-          <div class="card">
-            <div class="card-title"><span>📬 日报定时 & 微信卡片推送</span></div>
+        </details>
+        <details class="card settings-fold">
+          <summary>日报定时与微信推送<span class="badge" id="scheduleBadge"></span></summary>
             <label class="row" style="margin-bottom:8px;font-size:13.5px;">
               <input type="checkbox" id="cfgDailyOn" /> 每晚自动出日报：
               <input id="cfgDailyHour" type="number" min="0" max="23" class="input" style="width:68px;padding:5px 8px;" /> 点
@@ -2804,58 +2805,56 @@
               <input id="cfgWecomPushUrl" class="input" style="margin:4px 0 10px;" placeholder="例如 https://你的域名或IP:8000/" />
               <div class="row">
                 <button class="btn btn-primary btn-sm" data-ui-click="saveScheduleSettings">保存计划与推送</button>
-                <button class="btn btn-sm" data-ui-click="testWecomPush">📨 发测试卡片到微信</button>
+                <button class="btn btn-sm" data-ui-click="testWecomPush">发测试卡片到微信</button>
               </div>
             </div>
-          </div>
-
-          <div class="card">
-            <div class="card-title"><span>💾 数据备份、导出与微信内快捷打开</span></div>
+        </details>
+        <details class="card settings-fold">
+          <summary>数据备份与数据库体检<span class="badge" id="backupBadge"></span></summary>
             <p class="sub" id="sysStatusText" style="margin:0 0 10px;">正在检测系统状态...</p>
             <div class="row" style="margin-bottom:10px;">
-              <button class="btn btn-sm" id="btnBackupNow" data-ui-click="createBackupNow">💾 立即热备份数据库</button>
-              <button class="btn btn-sm" id="btnOptimizeDb" data-action="optimize-db">⚡ 数据库优化体检</button>
-              <button class="btn btn-sm" data-ui-click="exportAllZip">📤 导出全库 Markdown</button>
-              <button class="btn btn-sm" id="btnBackfillAuditSettings" data-ui-click="triggerAuditBackfill">🛡️ 补全历史鉴真</button>
+              <button class="btn btn-sm" id="btnBackupNow" data-ui-click="createBackupNow">立即热备份数据库</button>
+              <button class="btn btn-sm" id="btnOptimizeDb" data-action="optimize-db">数据库优化体检</button>
+              <button class="btn btn-sm" data-ui-click="exportAllZip">导出全库 Markdown</button>
+              <button class="btn btn-sm" id="btnBackfillAuditSettings" data-ui-click="triggerAuditBackfill">补全历史鉴真</button>
             </div>
             <div id="dbDiagBox" class="sub" style="margin-bottom:8px;"></div>
             <div id="backupListBox" class="sub" style="margin-bottom:10px;"></div>
             <div style="padding-top:10px;border-top:1px solid var(--border);">
-              <div class="sub" style="margin-bottom:6px;">📱 想把 EchoBox 挂到企微应用主页/底部菜单、在微信里一键打开？</div>
+              <div class="sub" style="margin-bottom:6px;">想把 EchoBox 挂到企微应用主页/底部菜单、在微信里一键打开？</div>
               <div class="row">
-                <button class="btn btn-sm" data-ui-click="copyWechatHomeUrl">🔗 复制主页地址（不含密钥）</button>
-                <button class="btn btn-danger btn-sm" data-ui-click="logoutToken">切换密钥</button>
+                <button class="btn btn-sm" data-ui-click="copyWechatHomeUrl">复制主页地址（不含密钥）</button>
               </div>
             </div>
-          </div>
-        </div>
-
-        <!-- 5.5 AI Agent 原生接入 (Streamable HTTP MCP) -->
-        <div class="card">
-          <div class="card-title">
-            <span>🤖 AI Agent 原生大脑接口（Model Context Protocol · Streamable HTTP）</span>
-            <span class="badge b-github mono">POST /mcp</span>
-          </div>
-          <p class="sub" style="margin:0 0 8px;">
-            将你的 EchoBox 情报库直接挂载为 <b>Cursor / Claude Desktop / Claude Code / Windsurf / Antigravity</b> 的长期记忆大脑，原生开放 7 个只读/写入工具（<code>echobox_search</code> / <code>echobox_ask_kb</code> / <code>echobox_graph_neighbors</code> / <code>echobox_ingest</code> / 待办管理）与 3 类实时资源。
-          </p>
+        </details>
+        <details class="card settings-fold">
+          <summary>AI 助手接入（MCP）<span class="badge" id="mcpBadge"></span></summary>
+          <p class="sub">在支持 MCP 的客户端连接收藏库。复制的配置含当前密钥，请妥善保管。</p>
           <div class="mcp-code" id="mcpConfigPreview"></div>
           <div class="row" style="justify-content:flex-end;gap:8px;">
-            <button class="btn btn-sm" data-action="test-mcp">🔌 测试 MCP 端点</button>
-            <button class="btn btn-primary btn-sm" data-action="copy-mcp-config">📋 复制 MCP 配置 JSON</button>
+            <button class="btn btn-sm" data-action="test-mcp">测试 MCP 端点</button>
+            <button class="btn btn-primary btn-sm" data-action="copy-mcp-config">复制 MCP 配置 JSON</button>
           </div>
-        </div>
-
-        <!-- 6. Prompt 工坊 -->
-        <div class="card">
-          <div class="card-title"><span>✍️ AI 总结风格提示词（Prompt 工坊）</span></div>
+        </details>
+        <details class="card settings-fold">
+          <summary>提示词工坊<span class="badge" id="promptBadge"></span></summary>
           <div class="row" style="margin-bottom:8px;">
             <select id="promptSelect" class="select" style="max-width:260px;" data-ui-change="renderSelectedPrompt"></select>
             <button class="btn btn-primary btn-sm" data-ui-click="saveCurrentPrompt">保存当前提示词</button>
             <button class="btn btn-sm" data-ui-click="resetCurrentPrompt">恢复默认</button>
           </div>
           <textarea id="promptEditor" class="textarea" style="min-height:170px;font-size:13px;"></textarea>
-        </div>
+        </details>
+        <details class="card settings-fold">
+          <summary>Token 用量明细<span class="badge" id="usageBadge"></span></summary>
+            <button class="btn btn-xs" data-ui-click="loadUsage">刷新统计</button>
+          <div class="grid-3" id="usageGrid">
+            <div class="stat-tile"><div class="sub">今日消耗</div><div class="stat-val" id="uTodayTok">-</div><div class="sub" id="uTodayCost">加载中...</div></div>
+            <div class="stat-tile"><div class="sub">本月消耗</div><div class="stat-val" id="uMonthTok">-</div><div class="sub" id="uMonthCost">加载中...</div></div>
+            <div class="stat-tile"><div class="sub">累计消耗</div><div class="stat-val" id="uAllTok">-</div><div class="sub" id="uAllCost">加载中...</div></div>
+          </div>
+          <div class="row" id="usageOpBreakdown" style="margin-top:10px;gap:6px;"></div>
+        </details>
       </section>
     </div>
       </main>
@@ -2949,7 +2948,7 @@
     <span class="sub mono" id="batchSelCount" style="font-weight:700;padding:0 6px;color:var(--text);">已选 0 条</span>
     <button id="btnBatchCompare" class="btn btn-xs btn-primary hidden" data-study="pair" title="先选的为主篇，另一篇用于对读"><span data-icon="book"></span>两篇对读</button>
     <button class="btn btn-xs" data-action="batch-select-all">全选</button>
-    <button class="btn btn-xs btn-ai" data-action="batch-dossier" title="直接用选中的多条情报合成跨源决策研报">📑 合研报</button>
+    <button class="btn btn-xs btn-ai" data-action="batch-dossier" title="直接用选中的多条情报合成综合研报">📑 合研报</button>
     <button class="btn btn-xs" data-action="batch-add-collection">🏷️ 专题</button>
     <button class="btn btn-xs" data-action="batch-act" data-op="read">标为已读</button>
     <button class="btn btn-xs" data-action="batch-act" data-op="unread">标为未读</button>
@@ -3107,8 +3106,8 @@
       image: '🖼️ 截图识别总结规则',
       text: '📝 随手文字整理规则',
       web: '🌐 网页 / 公众号文章规则',
-      daily_digest: '📅 每日日报主编规则',
-      weekly_digest: '🗓️ 跨平台周报主编规则',
+      daily_digest: '📅 日报主编规则',
+      weekly_digest: '🗓️ 周报主编规则',
       quality_audit: '🛡️ 阶段2：AI 鉴真与批判审稿规则',
     };
     const OP_LABELS = {
@@ -3243,9 +3242,6 @@
       sidebarCollapsed: localStorage.getItem('echobox_sidebar_collapsed') === '1',
       // Gemini Fluid Motion, SWR Scroll Memory & Zero-Latency Reader Caches
       tabScrollY: {},
-      tabLastLoadedAt: {},
-      intelSubLoadedAt: {},
-      tabLoadTimer: null,
       detailCache: new Map(),
       detailPrefetching: new Set(),
       detailPagingBusy: false,
@@ -3334,11 +3330,15 @@
       document.getElementById('offlineBanner')?.classList.toggle('hidden', !state.offline);
     }
     function retryReconnect() {
+      if (!state.token) return;
+      if (!mediaReady) return renderAuthGate();
       setOfflineMode(false);
       loadFeed(false);
       loadReview(false);
     }
-    window.addEventListener('online', () => { setOfflineMode(false); if (state.token && state.tab === 'feed') loadFeed(false); });
+    window.addEventListener('online', () => {
+      if (state.tab === 'feed') retryReconnect();
+    });
     window.addEventListener('offline', () => setOfflineMode(true));
 
     // ==================== Native Bridge Helpers ====================
@@ -3527,7 +3527,14 @@
       return /^#[0-9a-fA-F]{3,8}$/.test(c) ? c : '#2563eb';
     }
 
+    const markdownCache = new Map(), timeCache = new Map();
     function renderSimpleMarkdown(md) {
+      const hit = markdownCache.get(md);
+      if (hit) {
+        markdownCache.delete(md);
+        markdownCache.set(md, hit);
+        return hit.data;
+      }
       let s = esc(md || '').replace(/\r\n/g, '\n');
       const sentinel = 'EBMD' + Math.random().toString(36).slice(2, 9);
       const codeBlocks = [];
@@ -3558,15 +3565,19 @@
       // 5. Restore inline code & fenced code blocks
       s = s.replace(new RegExp(`\u0000${sentinel}IC(\\d+)\u0000`, 'g'), (_, idx) => inlineCodes[Number(idx)] || '');
       s = s.replace(new RegExp(`\u0000${sentinel}CB(\\d+)\u0000`, 'g'), (_, idx) => codeBlocks[Number(idx)] || '');
+      if (s.length <= 64000) _lruSet(markdownCache, md, s, 64);
       return s;
     }
 
     function formatLocalTime(iso) {
       if (!iso) return '';
+      if (timeCache.has(iso)) return timeCache.get(iso).data;
       const d = new Date(iso);
       if (Number.isNaN(d.getTime())) return String(iso).slice(5, 16).replace('T', ' ');
       const pad = n => String(n).padStart(2, '0');
-      return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      const value = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      _lruSet(timeCache, iso, value, 1024);
+      return value;
     }
 
     function formatNum(n) {
@@ -3621,7 +3632,7 @@
        'sysStatusText','dbDiagBox','mcpConfigPreview','smartClusterBody','flashReviewBody','lightboxCaption',
        'cmdPaletteList','nativeScreenshotsStrip','clipboardBanner','selectedDocBadge',
        'uTodayTok','uTodayCost','uMonthTok','uMonthCost','uAllTok','uAllCost',
-       'feedList', 'modalBody', 'modalHeaderBadges', 'backupListBox', 'kbChatList',
+       'feedList','facetsStrip','activeFilterBanner','quarantineBanner', 'modalBody', 'modalHeaderBadges', 'backupListBox', 'kbChatList',
        'digestList', 'digestDetailPane', 'todoList', 'desktopCollectionList',
        'mobileColStrip', 'activeCollectionBanner', 'usageOpBreakdown'].forEach(id => {
         const el = document.getElementById(id);
@@ -3630,11 +3641,102 @@
       document.getElementById('activeCollectionBanner')?.classList.add('hidden');
     }
 
-    let sessionEpoch = 0;
+    const etags = new Map(), signatures = new Map(), todoBuckets = new Map();
+    let responseTags = new WeakMap();
+    const pendingReads = new Map(), intents = new Map();
+    let sessionEpoch = 0, mediaReady = false, idleWarmup = null;
+
+    function unchanged(key, value) {
+      const signature = responseTags.get(value) || JSON.stringify(value);
+      if (signatures.get(key) === signature) return true;
+      signatures.set(key, signature);
+      return false;
+    }
+
+    function cancelReads(except) {
+      for (const [path, job] of pendingReads) {
+        if (job.scope !== except) {
+          job.controller.abort();
+          pendingReads.delete(path);
+        }
+      }
+    }
+
+    // An intent and the subsequent navigation share one request. A completed
+    // intent is consumed once. Explicit refreshes after writes always revalidate.
+    function tabRead(path, scope, prefetch = false, signal) {
+      const active = pendingReads.get(path);
+      if (signal?.aborted) return Promise.reject(new DOMException('已取消', 'AbortError'));
+      if (active && !active.controller.signal.aborted) {
+        if (!prefetch) {
+          active.scope = scope;
+          active.prefetch = false;
+        }
+        return active.promise;
+      }
+      const hit = intents.get(path);
+      if (hit && Date.now() - hit.ts < 5000) {
+        if (!prefetch) intents.delete(path);
+        return Promise.resolve(hit.data);
+      }
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      signal?.addEventListener('abort', cancel, {once:true});
+      const job = {scope, prefetch, controller, promise:null};
+      job.promise = apiFetch(path, {signal: controller.signal}).then(data => {
+        if (controller.signal.aborted) throw new DOMException('已取消', 'AbortError');
+        if (job.prefetch) _lruSet(intents, path, data, 16);
+        return data;
+      }).finally(() => {
+        signal?.removeEventListener('abort', cancel);
+        if (pendingReads.get(path) === job) pendingReads.delete(path);
+      });
+      pendingReads.set(path, job);
+      return job.promise;
+    }
+
+    function resetReadState() {
+      cancelReads();
+      responseTags = new WeakMap();
+      for (const cache of [etags, signatures, todoBuckets, intents, markdownCache, timeCache]) cache.clear();
+      if (idleWarmup !== null) (window.cancelIdleCallback || clearTimeout)(idleWarmup);
+      idleWarmup = null;
+      mediaReady = false;
+      healthRequest = null;
+      cancelAnimationFrame(scrollFrame);
+      modelDirty = standaloneVision = false;
+      guideDismissed = false;
+      try { sessionStorage.removeItem('echobox_guide_dismissed'); } catch {}
+      feedReady = false;
+      setPairMode(false);
+      document.getElementById('onboardingGuide').classList.add('hidden');
+      document.getElementById('guideModel').textContent = '🤖 30 秒配置 AI 摘要';
+      document.querySelectorAll('#tab-settings details').forEach(el => { el.open = false; });
+      document.querySelectorAll('#settingsOverview span, .settings-fold summary .badge').forEach(el => { el.textContent = ''; });
+      document.querySelectorAll('#modelPresets button').forEach(el => el.removeAttribute('aria-pressed'));
+      document.getElementById('promptSelect').replaceChildren();
+      for (const id of ['kbCollectionSelect','graphCollectionFilter','dossierColSelect','radarColSelect','ruleColSelect']) {
+        document.getElementById(id)?.replaceChildren();
+      }
+      state.radarPresets = [];
+      state.facets = null;
+      state.tagFilter = state.categoryFilter = null;
+      state.viewFilter = 'active';
+      state.sourceFilter = 'all';
+      document.querySelectorAll('#sourcePills [data-source]').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.source === 'all');
+      });
+      state.trustedOnly = false;
+      document.getElementById('btnTrustedOnly')?.classList.remove('active');
+      setPairedControls(false);
+      document.getElementById('todoList').removeAttribute('data-filter');
+    }
+
     function clearAuthSession(clearServerCookie = false) {
       devicesPanel.replaceChildren();
       clearPairCode();
       sessionEpoch++;
+      resetReadState();
       if (state.voiceRecording) cancelVoiceRecord();
       state.voiceChunks = [];
       state.clipboardPromptUrl = null;
@@ -3695,12 +3797,11 @@
       state.page = 1;
       state.total = 0;
       state.tabScrollY = {};
-      state.tabLastLoadedAt = {};
-      state.intelSubLoadedAt = {};
-      clearTimeout(state.tabLoadTimer);
-      state.tabLoadTimer = null;
       if (typeof pauseGraphSimulation === 'function') pauseGraphSimulation();
       _graphSim.nodes = []; _graphSim.edges = []; _graphSim.adj.clear();
+      _graphSim.nodeById.clear();
+      _graphSim.physics = null;
+      _graphSim.rect = null;
       _graphSim.draggingNode = null; _graphSim.hoverId = null;
       const canvas = document.getElementById('intelGraphCanvas');
       if (canvas) canvas.width = canvas.width;
@@ -3742,10 +3843,19 @@
       const headers = Object.assign({}, options.headers || {});
       if (state.token) headers['Authorization'] = 'Bearer ' + state.token;
       const active = state.token, epoch = sessionEpoch;
+      const get = !options.method || options.method === 'GET';
+      const cached = get && etags.get(path)?.data;
+      if (cached) headers['If-None-Match'] = cached.tag;
       const resp = await fetch(trustedApi(path), { ...options, credentials: 'same-origin', redirect: 'error', headers });
       if (state.token !== active || epoch !== sessionEpoch) throw new Error('已切换登录状态');
+      if (resp.status === 304 && cached) return cached.value;
       if (resp.ok && path === '/api/v1/settings/session') planMediaRenewal();
-      if (resp.status === 401) {
+      else if (!get && resp.ok) {
+        intents.clear();
+        if (path.startsWith('/api/v1/todos')) invalidateTodos();
+        for (const job of pendingReads.values()) if (job.prefetch) job.controller.abort();
+      }
+      if (resp.status === 401 && path !== '/api/v1/settings/pair/claim') {
         clearAuthSession(true);
         throw new Error('访问密码无效，请重新输入 ACCESS_TOKEN');
       }
@@ -3761,6 +3871,11 @@
       const ct = resp.headers.get('content-type') || '';
       const result = await (ct.includes('application/json') ? resp.json() : resp.text());
       if (state.token !== active || epoch !== sessionEpoch) throw new Error('已切换登录状态');
+      const tag = get && resp.headers.get('etag');
+      if (tag && !options.signal?.aborted) {
+        _lruSet(etags, path, {tag, value:result}, 64);
+        if (result && typeof result === 'object') responseTags.set(result, tag);
+      }
       return result;
     }
 
@@ -3833,13 +3948,13 @@
     };
     const _INTEL_SUB_LABELS = {
       graph: '知识星图',
-      dossiers: '跨源决策研报',
-      radar: '主动情报雷达',
-      analytics: '信号仪表盘',
-      rules: '自动路由规则',
+      dossiers: '综合研报',
+      radar: '订阅雷达',
+      analytics: '收藏统计',
+      rules: '自动整理规则',
     };
     const _VIEW_LABELS = {
-      active: '活跃情报',
+      active: '收件箱',
       unread: '未读清单',
       starred: '标星收藏',
       quarantine: '风险与低质库',
@@ -3876,6 +3991,12 @@
       setTimeout(() => { if (typeof redrawGraphIfActive === 'function') redrawGraphIfActive(); }, 240);
     }
 
+    const navButtons = document.querySelectorAll('#appSidebar .tab-btn, #bottomNav .bnav-btn');
+    const subButtons = document.querySelectorAll('#appSidebar .sb-sub-item[data-sub], #intelSubPills .pill');
+    const tabSections = document.querySelectorAll('#mainApp > section[id^="tab-"]');
+    const subSections = document.querySelectorAll('#tab-intel [id^="intel-sub-"]');
+    const mainContainer = document.getElementById('mainContainer');
+    const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
     function updateWorkspaceHeader() {
       const chip = document.getElementById('workspaceModeChip');
       if (!chip) return;
@@ -3888,25 +4009,74 @@
       } else {
         chip.textContent = _TAB_LABELS[state.tab] || '情报收件箱';
       }
-      document.querySelectorAll('#appSidebar .sb-sub-item[data-sub]').forEach(btn => {
+      subButtons.forEach(btn => {
         btn.classList.toggle('active', state.tab === 'intel' && btn.dataset.sub === state.intelSub);
       });
     }
 
     function applyTabUi(tab) {
       if (tab !== 'settings') Privacy.hideCode();
+      if (tab === 'feed' && state.tab !== 'feed') {
+        cancelReads('feed');
+        pauseGraphSimulation();
+      }
       state.tab = tab;
-      document.querySelectorAll('#appSidebar .tab-btn, #bottomNav .bnav-btn').forEach(b => {
+      navButtons.forEach(b => {
         b.classList.toggle('active', b.dataset.tab === tab);
       });
-      ['feed', 'intel', 'kb', 'digest', 'todos', 'settings'].forEach(t => {
-        document.getElementById('tab-' + t)?.classList.toggle('hidden', t !== tab);
-      });
-      document.getElementById('mainContainer')?.classList.toggle('wide-mode', tab === 'intel' || tab === 'digest');
+      tabSections.forEach(el => el.classList.toggle('hidden', el.id !== 'tab-' + tab));
+      mainContainer.classList.toggle('feed-mode', tab === 'feed');
+      mainContainer.classList.toggle('wide-mode', tab === 'intel' || tab === 'digest');
       updateWorkspaceHeader();
     }
 
-    async function renderAuthGate(sessionReady = false) {
+    const gateMethod = document.getElementById('gateMethod');
+    const pairInput = document.getElementById('gatePairInput');
+    const keyInput = document.getElementById('gateTokenInput');
+    const canConnect = location.protocol === 'https:' || ['localhost','127.0.0.1','[::1]'].includes(location.hostname);
+    let pairMode = false;
+    function setPairMode(enabled) {
+      pairMode = enabled && canConnect;
+      pairInput.value = keyInput.value = '';
+      keyInput.classList.toggle('hidden', pairMode);
+      keyInput.labels[0].classList.toggle('hidden', pairMode);
+      document.getElementById('gatePairFields').classList.toggle('hidden', !pairMode);
+      gateMethod.textContent = pairMode ? '用访问密钥登录' : '用 8 位配对码登录';
+      gateMethod.setAttribute('aria-pressed', String(pairMode));
+    }
+    gateMethod.addEventListener('click', () => {
+      setPairMode(!pairMode);
+      (pairMode ? pairInput : keyInput).focus();
+    });
+    pairInput.addEventListener('input', () => {
+      const code = pairInput.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+      pairInput.value = code.length > 4 ? code.slice(0, 4) + '-' + code.slice(4) : code;
+    });
+
+    let guideDismissed = false, feedReady = false;
+    function syncGuide() {
+      const visible = feedReady && !guideDismissed && state.total === 0 && defaultFeed() && !state.batchMode;
+      document.getElementById('onboardingGuide').classList.toggle('hidden', !visible);
+      return visible;
+    }
+    document.getElementById('guideDismiss').addEventListener('click', () => {
+      guideDismissed = true;
+      try { sessionStorage.setItem('echobox_guide_dismissed', '1'); } catch {}
+      syncGuide();
+    });
+    document.getElementById('guideNote').addEventListener('click', () => {
+      document.getElementById('composerDetails').open = true;
+      const input = document.getElementById('ingestText');
+      input.focus({preventScroll:true});
+      input.scrollIntoView({block:'center'});
+    });
+    document.querySelectorAll('[data-jump]').forEach(btn => btn.addEventListener('click', () => {
+      if (state.tab !== 'settings') switchTab('settings');
+      cancelAnimationFrame(scrollFrame);
+      requestAnimationFrame(() => document.getElementById(btn.dataset.jump).scrollIntoView({block:'start'}));
+    }));
+
+    async function renderAuthGate(interactive = false) {
       const loggedIn = Boolean(state.token);
       if (!loggedIn) {
         const secure = location.protocol === 'https:';
@@ -3917,7 +4087,7 @@
         document.getElementById('gatePrivacy').textContent = !secure && !local ? '请先切换到 HTTPS 地址，再输入密钥。' :
           window.EchoBoxNative ? '请核对服务器地址。密钥由安卓客户端保管。' : '请核对服务器地址。登录状态仅在当前标签页保留。';
         document.getElementById('gateConnect').disabled = !secure && !local;
-        document.getElementById('gateTokenInput').disabled = !secure && !local;
+        keyInput.disabled = pairInput.disabled = gateMethod.disabled = !canConnect;
       }
       document.getElementById('loginGate').classList.toggle('hidden', loggedIn);
       document.getElementById('mainApp').classList.toggle('hidden', !loggedIn);
@@ -3927,13 +4097,23 @@
       initNativeBridgeUi();
       if (loggedIn) {
         applyTabUi('feed');
+        const epoch = sessionEpoch;
+        try { guideDismissed = sessionStorage.getItem('echobox_guide_dismissed') === '1'; } catch {}
+        const session = apiFetch('/api/v1/settings/session', {method:'POST'});
+        const initialFeed = loadFeed(false);
+        loadCollections();
+        loadFacets();
+        loadReview(false);
+        Inquiry.refreshHome(true);
         try {
-          // Establish HttpOnly media session cookie before loading images in feed
-          if (!sessionReady) await apiFetch('/api/v1/settings/session', { method: 'POST' });
-          setOfflineMode(false);
+          await session;
         } catch (err) {
-          if (!state.token) return;
-          // Offline fallback: render cached feed instead of blank page
+          if (interactive) {
+            if (sessionEpoch === epoch) clearAuthSession();
+            throw err;
+          }
+          if (!state.token || epoch !== sessionEpoch) return;
+          cancelReads();
           setOfflineMode(true);
           const cached = readOfflineCache('feed');
           if (cached && Array.isArray(cached.items)) {
@@ -3943,34 +4123,54 @@
           }
           return;
         }
-        if (!state.token) return;
+        if (!state.token || epoch !== sessionEpoch) return;
+        mediaReady = true;
+        setOfflineMode(false);
+        document.querySelectorAll('img[data-media]').forEach(img => {
+          img.src = img.dataset.media;
+          delete img.dataset.media;
+        });
         connectEventStream();
-        loadFeed(false);
-        loadCollections();
-        loadFacets();
-        loadReview(false);
-        Inquiry.refreshHome();
+        initialFeed.then(() => {
+          if (!state.token || epoch !== sessionEpoch) return;
+          const warm = () => {
+            if (epoch !== sessionEpoch || state.tab !== 'feed') return;
+            prefetchTab('todos');
+            prefetchTab('digest');
+          };
+          idleWarmup = window.requestIdleCallback ? requestIdleCallback(warm, {timeout:1800}) : setTimeout(warm, 500);
+        });
       }
     }
 
     async function saveGateToken() {
       const connect = document.getElementById('gateConnect');
-      if (connect.disabled) return;
-      const val = document.getElementById('gateTokenInput').value.trim();
-      if (!val) return showToast('请先粘贴 ACCESS_TOKEN');
-      state.token = val;
-      connect.disabled = true;
+      if (!canConnect || connect.disabled) return;
+      const code = pairInput.value.replace('-', '');
+      if (pairMode && !/^[A-Z0-9]{8}$/.test(code)) return showToast('请输入 8 位配对码');
+      let val = keyInput.value.trim();
+      if (!pairMode && !val) return showToast('请先粘贴 ACCESS_TOKEN');
+      connect.disabled = gateMethod.disabled = true;
       try {
-        await apiFetch('/api/v1/settings/session', { method: 'POST' });
+        if (pairMode) {
+          const device = await apiFetch('/api/v1/settings/pair/claim', {
+            method:'POST', headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({code, label:'浏览器'})
+          });
+          val = device.access_token;
+          if (!val) throw new Error('未取得设备密钥');
+        }
+        keyInput.value = pairInput.value = '';
+        state.token = val;
+        await renderAuthGate(true);
+        if (state.token !== val) return;
         browserSession(val);
-        document.getElementById('gateTokenInput').value = '';
+        setPairMode(false);
         try { window.EchoBoxNative?.syncTokenFromWeb(val); } catch {}
-        showToast('✅ 验证成功，欢迎回来');
-        renderAuthGate(true);
+        showToast('已登录');
       } catch (e) {
-        state.token = '';
-        showToast('❌ ' + e.message);
-      } finally { connect.disabled = false; }
+        showToast(e.message);
+      } finally { connect.disabled = gateMethod.disabled = !canConnect; }
     }
 
     function logoutToken() {
@@ -4003,6 +4203,7 @@
       el.style.transform = '';
       el.style.opacity = '';
       clearTimeout(el._gAnimTimer);
+      if (reduceMotion.matches) return;
       const cls = dir > 0 ? 'gemini-enter-right' : (dir < 0 ? 'gemini-enter-left' : 'gemini-enter-fade');
       el.classList.add(cls);
       const cleanup = () => {
@@ -4010,106 +4211,92 @@
         el.style.transform = '';
         el.style.opacity = '';
       };
-      el.addEventListener('animationend', cleanup, { once: true });
-      el._gAnimTimer = setTimeout(cleanup, 230);
+      el._gAnimTimer = setTimeout(cleanup, 165);
     }
 
     function subtleHaptic() {
       try { if (navigator.vibrate) navigator.vibrate(8); } catch {}
     }
 
-    function switchTab(tab, { dir = null, forceReload = false, scrollTop = false } = {}) {
-      if (!state.token) return;
-      if (!MAIN_TABS.includes(tab)) return;
-      closeMobileSidebar();
-
-      // Re-tapping active tab smoothly returns to top and silently refreshes
-      if (tab === state.tab && !forceReload) {
-        window.scrollTo({ top: 0, behavior: 'smooth' });
-        state.tabScrollY[tab] = 0;
-        if (tab === 'feed') loadFeed(false, { isPoll: true });
-        return;
-      }
-
-      const prevTab = state.tab;
-      state.tabScrollY[prevTab] = window.scrollY || document.documentElement.scrollTop || 0;
-      const prevIdx = MAIN_TABS.indexOf(prevTab);
-      const nextIdx = MAIN_TABS.indexOf(tab);
-      const slideDir = dir !== null ? dir : (nextIdx > prevIdx ? 1 : (nextIdx < prevIdx ? -1 : 0));
-
-      // Immediately pause any background graph animation or pending deferred tab load
-      if (typeof pauseGraphSimulation === 'function') pauseGraphSimulation();
-      clearTimeout(state.tabLoadTimer);
-      state.tabLoadTimer = null;
-
-      if (tab !== 'feed') {
-        clearTimeout(state.pollTimer);
-        if (state.batchMode && typeof toggleBatchMode === 'function') toggleBatchMode(false);
-      }
-
-      // Frame 0: Instant DOM switch + pure GPU slide-in (ZERO network/canvas blocking during slide!)
-      applyTabUi(tab);
-      const sectionEl = document.getElementById('tab-' + tab);
-      playGeminiSlideIn(sectionEl, slideDir);
-
-      // Restore previous scroll position immediately without jump
-      const restoreY = scrollTop ? 0 : (state.tabScrollY[tab] || 0);
-      if ((window.scrollY || 0) !== restoreY) {
-        window.scrollTo(0, restoreY);
-      }
-
-      // Fast-path: if Intel graph is already cached, paint 1 static frame immediately after layout
-      if (tab === 'intel' && (state.intelSub || 'graph') === 'graph' && typeof _graphSim !== 'undefined' && _graphSim.nodes.length) {
-        requestAnimationFrame(() => {
-          if (state.tab === 'intel' && state.intelSub === 'graph') drawForceGraph(false);
-        });
-      }
-
-      // Defer SWR network refreshes until AFTER the 190ms slide transition settles
-      // (rapidly swiping past Intel/KB/Digest cancels intermediate fetches completely!)
-      const now = Date.now();
-      const last = state.tabLastLoadedAt[tab] || 0;
-      const ttl = tab === 'settings' ? 45000 : 30000;
-      const isStale = forceReload || !last || (now - last > ttl);
-
-      state.tabLoadTimer = setTimeout(() => {
-        if (state.tab !== tab || !state.token) return;
-        state.tabLastLoadedAt[tab] = Date.now();
-
-        if (tab === 'feed') {
-          if (!state.loadedItems.length || isStale) {
-            loadCollections();
-            loadFacets();
-            loadReview(false);
-            loadFeed(false, { isPoll: state.loadedItems.length > 0 });
-          }
-        } else if (tab === 'intel') {
-          if (!state.collections.length) loadCollections();
-          switchIntelSub(state.intelSub || 'graph', forceReload);
-        } else if (tab === 'kb') {
-          if (!state.collections.length) loadCollections();
-          if (isStale) loadKbChat();
-        } else if (tab === 'digest') {
-          if (!state.digestListData.length || isStale) loadDigests(!state.activeDigestId);
-        } else if (tab === 'todos') {
-          if (isStale) loadTodos();
-        } else if (tab === 'settings') {
-          renderMcpConfig();
-          if (!isStale) Privacy.refresh();
-          if (isStale) {
-            loadSettings();
-            loadUsage();
-            loadBackups();
-            loadOtaStatus();
-            loadFacets();
-          }
-        }
-      }, 200);
+    let lastSwitch = -Infinity, scrollFrame = 0;
+    const todoPath = filter => filter === 'replacements' ? '/api/v1/todos/replacements' :
+      '/api/v1/todos?completed=' + encodeURIComponent(filter);
+    const digestPath = () => '/api/v1/digests?type=' + encodeURIComponent(state.digestType);
+    function prefetchTab(tab, sub = state.intelSub) {
+      if (!state.token || document.hidden || navigator.connection?.saveData) return;
+      const paths = {
+        todos: todoPath(state.todoFilter), kb:'/api/v1/kb/chat', digest:digestPath(),
+        settings:'/api/v1/settings', dossiers:'/api/v1/intelligence/dossiers',
+        radar:'/api/v1/radar/feeds', analytics:'/api/v1/intelligence/analytics',
+        rules:'/api/v1/intelligence/rules', feed:'/api/v1/items/facets'
+      };
+      const key = tab === 'intel' ? sub || 'graph' : tab;
+      const path = key === 'graph' ? graphPath() : paths[key];
+      if (path) tabRead(path, key, true).catch(() => {});
     }
 
-    document.querySelectorAll('#appSidebar .tab-btn, #bottomNav .bnav-btn').forEach(btn => {
-      btn.addEventListener('click', () => switchTab(btn.dataset.tab));
-    });
+    function switchTab(tab, { dir = null, forceReload = false, scrollTop = false } = {}) {
+      if (!state.token || !MAIN_TABS.includes(tab)) return;
+      const prevTab = state.tab, y = window.scrollY, now = performance.now();
+      closeMobileSidebar();
+      if (tab === prevTab && !forceReload) {
+        window.scrollTo({top:0, behavior:reduceMotion.matches ? 'instant' : 'smooth'});
+        state.tabScrollY[tab] = 0;
+        if (tab === 'feed') loadFeed(false, {isPoll:true});
+        return;
+      }
+      state.tabScrollY[prevTab] = y;
+      pauseGraphSimulation();
+      if (forceReload) intents.clear();
+      if (tab !== 'intel' && tab !== 'feed') cancelReads(tab);
+      if (tab !== 'feed') {
+        clearTimeout(state.pollTimer);
+        if (state.batchMode) toggleBatchMode(false);
+      }
+      applyTabUi(tab);
+      if (now - lastSwitch > 150) {
+        playGeminiSlideIn(document.getElementById('tab-' + tab),
+          dir ?? (MAIN_TABS.indexOf(tab) - MAIN_TABS.indexOf(prevTab)));
+      }
+      lastSwitch = now;
+      const restoreY = scrollTop ? 0 : state.tabScrollY[tab] || 0;
+      cancelAnimationFrame(scrollFrame);
+      if (y !== restoreY) {
+        scrollFrame = requestAnimationFrame(() => {
+          scrollFrame = requestAnimationFrame(() => {
+            if (state.tab === tab) window.scrollTo(0, restoreY);
+          });
+        });
+      }
+      if (tab === 'feed') {
+        Inquiry.refreshHome();
+        loadCollections();
+        loadFacets();
+        loadReview(false);
+        loadFeed(false, {isPoll:state.loadedItems.length > 0});
+      } else if (tab === 'intel') {
+        switchIntelSub(state.intelSub || 'graph', forceReload);
+      } else if (tab === 'kb') {
+        if (!state.collections.length) loadCollections();
+        loadKbChat();
+      } else if (tab === 'digest') loadDigests(!state.activeDigestId);
+      else if (tab === 'todos') loadTodos();
+      else if (tab === 'settings') {
+        renderMcpConfig();
+        loadSettings();
+        loadUsage();
+        loadBackups();
+        loadOtaStatus();
+        loadFacets();
+      }
+    }
+
+    navButtons.forEach(btn => btn.addEventListener('click', () => switchTab(btn.dataset.tab)));
+    for (const btn of [...navButtons, ...subButtons]) {
+      const warm = () => prefetchTab(btn.dataset.tab || 'intel', btn.dataset.sub);
+      btn.addEventListener('pointerenter', warm, {passive:true});
+      btn.addEventListener('pointerdown', warm, {passive:true});
+    }
 
     // Source pills (bind only pills carrying data-source so quality toggle pill stays independent)
     document.querySelectorAll('#sourcePills .pill[data-source]').forEach(p => {
@@ -4141,7 +4328,9 @@
     // ==================== Collections (专题合集) ====================
     async function loadCollections() {
       try {
-        state.collections = await apiFetch('/api/v1/collections');
+        const collections = await tabRead('/api/v1/collections', state.tab === 'intel' ? state.intelSub : state.tab);
+        if (unchanged('collections', collections)) return;
+        state.collections = collections;
         if (state.collectionId && !state.collections.some(c => c.id === state.collectionId)) {
           state.collectionId = null;
         }
@@ -4162,6 +4351,7 @@
     }
 
     function renderCollectionsNav() {
+      if (unchanged('nav', [state.collections, state.collectionId, state.viewFilter, state.facets?.quarantine_count])) return;
       const desktopEl = document.getElementById('desktopCollectionList');
       const mobileEl = document.getElementById('mobileColStrip');
       const cols = state.collections || [];
@@ -4673,8 +4863,9 @@
       Study.loadPlan();
       const token = state.token;
       try {
-        const data = await apiFetch('/api/v1/items/review?limit=3&refresh=' + (refresh ? 'true' : 'false'));
+        const data = await tabRead('/api/v1/items/review?limit=3&refresh=' + (refresh ? 'true' : 'false'), 'feed');
         if (token !== state.token) return;
+        if (unchanged('review', data)) return;
         state.reviewData = data;
         renderReviewCard();
       } catch {
@@ -4764,7 +4955,9 @@
 
     async function loadFacets() {
       try {
-        state.facets = await apiFetch('/api/v1/items/facets');
+        const facets = await tabRead('/api/v1/items/facets', state.tab);
+        if (unchanged('facets', facets)) return;
+        state.facets = facets;
         renderFacets();
         renderCollectionsNav();
         renderQuarantineBanner();
@@ -4777,6 +4970,7 @@
     }
 
     function renderFacets() {
+      if (unchanged('facetPills', [state.facets, state.tagFilter, state.categoryFilter])) return;
       const strip = document.getElementById('facetsStrip');
       const banner = document.getElementById('activeFilterBanner');
       if (strip) {
@@ -4893,7 +5087,7 @@
         }
         tags = `<div class="row feed-tags">${tags}</div>`;
       }
-      const thumb = it.thumb_path ? `<img class="feed-thumb" src="${mediaUrl(it.thumb_path)}" alt="缩略图" loading="lazy" decoding="async" />` : '';
+      const thumb = it.thumb_path ? `<img class="feed-thumb" ${mediaReady ? 'src' : 'data-media'}="${mediaUrl(it.thumb_path)}" alt="缩略图" loading="lazy" decoding="async" />` : '';
       const remBadge = it.remind_at ? `<span class="sub" title="稍后提醒：${esc(formatLocalTime(it.remind_at))}">⏰</span>` : '';
       const collapseBackBtn = (isQ && !inQView && isExpanded)
         ? `<button class="btn btn-xs" data-action="toggle-collapse-card" data-id="${esc(it.id)}">收起</button>` : '';
@@ -4954,6 +5148,10 @@
       const box = document.getElementById('feedList');
       const items = state.loadedItems;
       const semantic = state.semanticResult;
+      if (!items.length) {
+        if (box.firstChild) box.replaceChildren();
+        return;
+      }
       if (semantic) {
         box.innerHTML = semantic.banner + items.map(it => renderFeedCard(it, semantic.hits.get(it.id))).join('');
         return;
@@ -4986,7 +5184,7 @@
         const prev = old && cardVersions.get(old);
         const flags = cardFlags(item);
         if (prev && prev.flags === flags &&
-            (prev.item === item || JSON.stringify(prev.item) === JSON.stringify(item))) {
+            sameFeedItem(prev.item, item)) {
           prev.item = item;
           if (old !== anchor) box.insertBefore(old, anchor);
           anchor = old.nextElementSibling;
@@ -5004,16 +5202,22 @@
 
     // Feed metadata is flat apart from small scalar arrays. Reuse the focused DOM
     // when only the visible text changed. Unknown nested fields trigger a full patch.
-    function patchCardText(node, before, after) {
+    function sameFeedItem(before, after, ignoreText = false) {
       if (before === after) return true;
       for (const key in before) {
-        if (key === 'parsed_title' || key === 'summary_tldr' || key === 'error_message') continue;
+        if (ignoreText && (key === 'parsed_title' || key === 'summary_tldr' || key === 'error_message')) continue;
         const a = before[key], b = after[key];
         if (a === b) continue;
         if (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => x === b[i])) continue;
         return false;
       }
       for (const key in after) if (!Object.prototype.hasOwnProperty.call(before, key)) return false;
+      return true;
+    }
+
+    function patchCardText(node, before, after) {
+      if (before === after) return true;
+      if (!sameFeedItem(before, after, true)) return false;
       if (before.parsed_title === after.parsed_title && before.summary_tldr === after.summary_tldr &&
           before.error_message === after.error_message) return true;
       if (!node.classList.contains('feed-card')) return false;
@@ -5132,6 +5336,8 @@
       const request = new AbortController();
       state.feedRequest = request;
       state.semanticResult = null;
+      if (!isPoll) feedReady = false;
+      syncGuide();
       Study.syncHome();
       // Marking an unread card can shorten a page. Refill it before advancing.
       const targetPage = append ? state.page + 1 : 1;
@@ -5154,7 +5360,7 @@
           const group = await Promise.all(Array.from({ length: count }, (_, offset) => {
             const pageParams = new URLSearchParams(params);
             pageParams.set('page', String(targetPage + i + offset));
-            return apiFetch('/api/v1/items?' + pageParams.toString(), { signal: request.signal });
+            return tabRead('/api/v1/items?' + pageParams.toString(), 'feed', false, request.signal);
           }));
           if (seq !== state.feedSeq) return;
           pages.push(...group);
@@ -5176,10 +5382,18 @@
         } else {
           state.loadedItems = Array.from(new Map(items.map(it => [it.id, it])).values());
           state.page = Math.max(1, Math.ceil(items.length / state.pageSize));
-          state.tabLastLoadedAt.feed = Date.now();
           rememberFeed();
         }
 
+        feedReady = true;
+        if (state.total > 0) guideDismissed = true;
+        if (syncGuide()) {
+          box.replaceChildren();
+          tabRead('/api/v1/settings', 'feed').then(cfg => {
+            if (cfg.llm?.text?.is_configured) document.getElementById('guideModel').textContent = '✓ AI 模型已就绪';
+          }).catch(() => {});
+          return;
+        }
         if (!state.loadedItems.length) {
           if (q) {
             box.innerHTML = `<div class="card empty">
@@ -5206,7 +5420,7 @@
           state.pollTimer = setTimeout(() => loadFeed(false, { isPoll: true }), 4500);
         }
       } catch (e) {
-        if (seq !== state.feedSeq) return;
+        if (seq !== state.feedSeq || e.name === 'AbortError') return;
         if (!append && defaultFeed() && /Failed to fetch|NetworkError/i.test(String(e.message || ''))) {
           setOfflineMode(true);
           const cached = readOfflineCache('feed');
@@ -5474,12 +5688,7 @@
       } catch {}
     }
 
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden) {
-        saveReadingPosition();
-        stopNarration();
-      }
-    });
+
 
     async function changeReadState(advance) {
       const d = state.currentDetailObj;
@@ -5544,7 +5753,7 @@
 
     function renderDetailView(d) {
       const firstRender = state.currentDetailObj?.id !== d.id;
-      state.currentDetailObj = d;
+      state.currentDetailObj = {...d};
       updateReadingBar();
       const sm = SOURCE_MAP[d.source_type] || SOURCE_MAP.web;
       document.getElementById('modalHeaderBadges').innerHTML = `
@@ -6296,14 +6505,17 @@
     async function loadKbChat() {
       const box = document.getElementById('kbChatList');
       try {
-        const msgs = await apiFetch('/api/v1/kb/chat');
+        const msgs = await tabRead('/api/v1/kb/chat', 'kb');
+        if (unchanged('KbChat', msgs)) return;
         if (!msgs.length) {
           box.innerHTML = '<div class="empty">你好！我可以同时翻阅你收藏的全部 B站视频、小黑盒攻略、GitHub 项目、PDF 文档与截图，直接向我提问吧。</div>';
           return;
         }
         box.innerHTML = msgs.map(renderKbBubble).join('');
-        box.scrollTop = box.scrollHeight;
+        requestAnimationFrame(() => { if (state.tab === 'kb') box.scrollTop = box.scrollHeight; });
       } catch (e) {
+        if (e.name === 'AbortError' || !state.token || signatures.has('KbChat')) return;
+
         box.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`;
       }
     }
@@ -6318,6 +6530,7 @@
 
       const colId = document.getElementById('kbCollectionSelect').value || null;
       const srcType = document.getElementById('kbSourceSelect').value || null;
+      signatures.delete('KbChat');
       state.kbChatSending = true;
       const typedBefore = presetText === null ? text : null;
       if (input && presetText === null) input.value = '';
@@ -6555,6 +6768,13 @@
     }
 
     // ==================== Digests ====================
+    function selectReportCard(listId, previous, next) {
+      const list = document.getElementById(listId);
+      for (const id of [previous, next]) {
+        if (id) list.querySelector(`[data-id="${CSS.escape(id)}"]`)?.classList.toggle('active-card', id === next);
+      }
+    }
+
     function renderDigestListCards() {
       const listEl = document.getElementById('digestList');
       if (!listEl) return;
@@ -6564,7 +6784,7 @@
         return;
       }
       listEl.innerHTML = list.map(d => `
-        <div class="feed-card" style="${state.activeDigestId === d.id ? 'border-color:var(--primary);' : ''}" data-action="open-digest" data-id="${esc(d.id)}">
+        <div class="feed-card ${state.activeDigestId === d.id ? 'active-card' : ''}" data-action="open-digest" data-id="${esc(d.id)}">
           <div class="row" style="justify-content:space-between;">
             <span class="tag">${esc(d.period_key)}</span>
             <span class="sub">共 ${Number(d.item_count || 0)} 条</span>
@@ -6579,8 +6799,12 @@
       const seq = ++state.digestSeq;
       const listEl = document.getElementById('digestList');
       try {
-        const list = await apiFetch('/api/v1/digests?type=' + encodeURIComponent(state.digestType));
+        const list = await tabRead(digestPath(), 'digest');
         if (seq !== state.digestSeq) return;
+        if (unchanged('Digests', [state.digestType, list])) {
+          if (autoOpen && !state.activeDigestId && list[0]) openDigest(list[0].id);
+          return;
+        }
         state.digestListData = list || [];
         if (!state.digestListData.length) {
           state.activeDigestId = null;
@@ -6591,6 +6815,8 @@
         renderDigestListCards();
         if (autoOpen) openDigest(state.digestListData[0].id);
       } catch (e) {
+        if (e.name === 'AbortError' || !state.token || signatures.has('Digests')) return;
+
         if (seq !== state.digestSeq) return;
         listEl.innerHTML = `<div class="card empty">加载失败：${esc(e.message)}</div>`;
       }
@@ -6603,7 +6829,7 @@
       [idx - 1, idx + 1].forEach(nIdx => {
         const item = list[nIdx];
         if (!item || !item.id || state.digestCache.has(item.id)) return;
-        apiFetch('/api/v1/digests/' + encodeURIComponent(item.id))
+        tabRead('/api/v1/digests/' + encodeURIComponent(item.id), 'digest')
           .then(d => { if (d && d.id) _lruSet(state.digestCache, d.id, d, 30); })
           .catch(() => {});
       });
@@ -6650,8 +6876,8 @@
 
     async function openDigest(id, { dir = 0 } = {}) {
       const seq = ++state.digestSeq;
+      selectReportCard('digestList', state.activeDigestId, id);
       state.activeDigestId = id;
-      renderDigestListCards();
       const cached = state.digestCache.get(id);
       if (cached && cached.data) {
         renderDigestDetail(cached.data, dir);
@@ -6659,12 +6885,18 @@
         return;
       }
       try {
-        const d = await apiFetch('/api/v1/digests/' + encodeURIComponent(id));
-        if (seq !== state.digestSeq) return;
+        const d = await tabRead('/api/v1/digests/' + encodeURIComponent(id), 'digest');
+        if (state.activeDigestId !== id || seq !== state.digestSeq) return;
         _lruSet(state.digestCache, id, d, 30);
         renderDigestDetail(d, dir);
         prefetchDigestNeighbors(id);
-      } catch (e) { showToast('❌ ' + e.message); }
+      } catch (e) {
+        if (e.name === 'AbortError' || !state.token) {
+          if (state.activeDigestId === id) state.activeDigestId = null;
+          return;
+        }
+        showToast('❌ ' + e.message);
+      }
     }
 
     function renderDigestDetail(d, dir = 0) {
@@ -6848,24 +7080,41 @@
       }).join('');
     }
 
+    function invalidateTodos() {
+      ++todoRequest;
+      todoBuckets.clear();
+      for (const [path, job] of pendingReads) {
+        if (path.startsWith('/api/v1/todos')) job.controller.abort();
+      }
+    }
+
+    function showTodoBucket(filter, list) {
+      if (unchanged('Todos', [filter, list])) return;
+      if (filter === 'replacements') renderReplacements(list);
+      else renderTodosList(list);
+    }
+
     async function loadTodos() {
       const box = document.getElementById('todoList');
       const filter = state.todoFilter, request = ++todoRequest, epoch = sessionEpoch;
       const obsolete = () => request !== todoRequest || epoch !== sessionEpoch || filter !== state.todoFilter || !state.token;
-      const history = filter === 'replacements';
+      const cachedList = todoBuckets.get(filter);
       if (box.dataset.filter !== filter) {
         box.dataset.filter = filter;
-        box.innerHTML = '<div class="card empty">正在读取…</div>';
+        if (cachedList) showTodoBucket(filter, cachedList);
+        else {
+          signatures.delete('Todos');
+          box.replaceChildren();
+        }
       }
       try {
-        const list = await apiFetch(history ? '/api/v1/todos/replacements' :
-          '/api/v1/todos?completed=' + encodeURIComponent(filter));
+        const list = await tabRead(todoPath(filter), 'todos');
         if (obsolete()) return;
-        if (history) return renderReplacements(list);
+        todoBuckets.set(filter, list);
         if (filter === 'false') saveOfflineCache('todos_open', list);
-        renderTodosList(list);
+        showTodoBucket(filter, list);
       } catch (e) {
-        if (obsolete()) return;
+        if (e.name === 'AbortError' || obsolete() || cachedList) return;
         if (filter === 'false' && !e.status) {
           const cached = readOfflineCache('todos_open');
           if (Array.isArray(cached)) {
@@ -6914,6 +7163,7 @@
         });
         try { window.EchoBoxNative?.refreshWidgets(); } catch {}
         if (inDetail && state.currentDetailId) {
+          invalidateDetailCache(state.currentDetailId);
           openDetail(state.currentDetailId, { silent: true });
           if (state.tab === 'todos') loadTodos();
         } else {
@@ -6935,20 +7185,39 @@
     }
 
     // ==================== Settings, Usage & Backups ====================
-    function applyPreset(vendor) {
-      const map = {
+    let standaloneVision = false, modelDirty = false;
+    document.getElementById('modelSettings').addEventListener('input', event => {
+      if (event.target.id.startsWith('cfgVision')) standaloneVision = true;
+      if (event.target.id === 'cfgTextBase') selectPreset(event.target.value.trim());
+      modelDirty = true;
+    });
+    const modelPresets = {
         deepseek: { base: 'https://api.deepseek.com/v1', text: 'deepseek-flash', visionBase: 'https://api.deepseek.com/v1', vision: 'deepseek-flash' },
         qwen: { base: 'https://dashscope.aliyuncs.com/compatible-mode/v1', text: 'qwen-plus', visionBase: 'https://dashscope.aliyuncs.com/compatible-mode/v1', vision: 'qwen-vl-plus' },
         gemini: { base: 'https://generativelanguage.googleapis.com/v1beta/openai/', text: 'gemini-2.5-flash', visionBase: 'https://generativelanguage.googleapis.com/v1beta/openai/', vision: 'gemini-2.5-flash' },
         openai: { base: 'https://api.openai.com/v1', text: 'gpt-4o-mini', visionBase: 'https://api.openai.com/v1', vision: 'gpt-4o-mini' },
       };
-      const p = map[vendor];
+    const presetButtons = document.querySelectorAll('#modelPresets button');
+    presetButtons.forEach(btn => btn.addEventListener('click', () => applyPreset(btn.dataset.preset)));
+
+    function selectPreset(base) {
+      presetButtons.forEach(btn => {
+        btn.setAttribute('aria-pressed', String(modelPresets[btn.dataset.preset].base === base));
+      });
+    }
+
+    function applyPreset(vendor) {
+      const p = modelPresets[vendor];
       if (!p) return;
+      modelDirty = true;
+      selectPreset(p.base);
       document.getElementById('cfgTextBase').value = p.base;
       document.getElementById('cfgTextModel').value = p.text;
-      document.getElementById('cfgVisionBase').value = p.visionBase;
-      document.getElementById('cfgVisionModel').value = p.vision;
-      showToast('已自动填入接口地址与推荐模型名');
+      if (!standaloneVision) {
+        document.getElementById('cfgVisionBase').value = p.visionBase;
+        document.getElementById('cfgVisionModel').value = p.vision;
+      }
+      document.getElementById('cfgTextKey').focus();
     }
 
     function applyAsrPreset(vendor) {
@@ -6958,6 +7227,7 @@
       };
       const p = map[vendor];
       if (!p) return;
+      modelDirty = true;
       document.getElementById('cfgAsrBase').value = p.base;
       document.getElementById('cfgAsrModel').value = p.model;
       showToast('已填入 ASR 地址与推荐模型名');
@@ -6965,11 +7235,13 @@
 
     async function loadUsage() {
       try {
-        const u = await apiFetch('/api/v1/settings/usage');
+        const u = await tabRead('/api/v1/settings/usage', 'settings');
+        if (unchanged('Usage', u)) return;
         const fmt = (b) => ({
           tok: `${formatNum(b.total_tokens)} tokens`,
           cost: `${b.calls} 次调用 · 约 ¥${Number(b.est_rmb || 0).toFixed(3)}`,
         });
+        document.getElementById('usageBadge').textContent = '今日 ' + fmt(u.today).tok;
         const t = fmt(u.today), m = fmt(u.month), a = fmt(u.all_time);
         document.getElementById('uTodayTok').textContent = t.tok;
         document.getElementById('uTodayCost').textContent = t.cost;
@@ -6987,7 +7259,9 @@
     async function loadBackups() {
       const box = document.getElementById('backupListBox');
       try {
-        const list = await apiFetch('/api/v1/settings/backups');
+        const list = await tabRead('/api/v1/settings/backups', 'settings');
+        if (unchanged('Backups', list)) return;
+        document.getElementById('backupBadge').textContent = list.length + ' 份备份';
         if (!list.length) {
           box.innerHTML = '每晚 03:30 自动热备份（保留最近 7 份），也可点上方按钮立即备份。';
           return;
@@ -7026,34 +7300,82 @@
       } catch (e) { showToast('❌ ' + e.message); }
     }
 
+    function renderHealth(health, cfg) {
+      if (unchanged('health', [health, cfg.timezone])) return;
+      document.getElementById('mcpBadge').textContent = health?.mcp_enabled ? '已启用' : '/mcp';
+      const dot = document.getElementById('healthDot');
+      if (health) {
+        const healthy = health.worker_running !== false && health.scheduler_running !== false;
+        if (dot) {
+          dot.style.background = healthy ? 'var(--green)' : 'var(--amber)';
+          dot.title = healthy ? '云端运行正常' : '后台队列或调度器异常';
+        }
+        document.getElementById('sysStatusText').textContent =
+          `${healthy ? '运行正常' : '部分服务异常'} · EchoBox v${health.version || '4.0'}（${cfg.timezone}）| 并发 Worker：${health.worker_concurrency || 3}（活跃 ${health.worker_active || 0} / 排队 ${health.queue_pending || 0}）| SSE 实时客户端：${health.sse_clients ?? 0} | MCP：${health.mcp_enabled ? '已就绪' : '未启用'} | 企微：${health.wecom_enabled ? '✓' : '未配'} / 客服：${health.wecom_kf_enabled ? '✓' : '未配'}`;
+      } else {
+        if (dot) {
+          dot.style.background = 'var(--amber)';
+          dot.title = '健康状态暂不可用';
+        }
+        document.getElementById('sysStatusText').textContent = `时区：${cfg.timezone}（/health 暂不可用）`;
+      }
+    }
+
+    function setPairedControls(paired) {
+      document.getElementById('pairHelp').classList.toggle('hidden', paired);
+      document.querySelector('[data-ota-local]').classList.toggle('hidden', paired);
+      document.querySelectorAll('#modelSettings input, #modelSettings button').forEach(el => { el.disabled = paired; });
+    }
+
     async function loadSettings() {
+      const epoch = sessionEpoch;
       try {
         const [cfg, health] = await Promise.all([
-          apiFetch('/api/v1/settings'),
-          apiFetch('/health').catch(() => null),
+          tabRead('/api/v1/settings', 'settings'),
+          readHealth().catch(() => null),
         ]);
+        if (epoch !== sessionEpoch || !state.token) return;
+        renderHealth(health, cfg);
+        if (unchanged('Settings', cfg)) {
+          if (cfg.kf_gate?.mode === 'paired') Privacy.refresh();
+          return;
+        }
+        setPairedControls(cfg.is_owner === false);
         Privacy.render(cfg.kf_gate);
         devicesButton.classList.toggle('hidden', cfg.is_owner !== true);
         document.getElementById('btnIssuePairCode').classList.toggle('hidden', cfg.is_owner === false);
         devicesPanel.textContent = cfg.is_owner === false ? '已使用独立设备密钥。配对、密钥管理和备份下载需要主密钥。' : '';
         const llm = cfg.llm || {};
-        document.getElementById('cfgTextBase').value = llm.text?.base_url || '';
-        document.getElementById('cfgTextModel').value = llm.text?.model || '';
-        document.getElementById('cfgVisionBase').value = llm.vision?.base_url || '';
-        document.getElementById('cfgVisionModel').value = llm.vision?.model || '';
-        document.getElementById('cfgAsrBase').value = llm.asr?.base_url || 'https://api.siliconflow.cn/v1';
-        document.getElementById('cfgAsrModel').value = llm.asr?.model || 'FunAudioLLM/SenseVoiceSmall';
-        document.getElementById('cfgMaxArticleImages').value = llm.max_article_images ?? 6;
-        document.getElementById('llmStatusHint').textContent =
-          `文本：${llm.text?.is_configured ? llm.text.api_key_masked : '未配置'} | 识图：${llm.vision?.is_configured ? llm.vision.api_key_masked : '未配置'}`;
+        const ready = model => model?.is_configured ? '已就绪' : '未配置';
+        document.getElementById('modelStatus').textContent = '文本 ' + ready(llm.text) + ' · 视觉 ' + ready(llm.vision);
+        document.getElementById('deviceStatus').textContent = cfg.is_owner ? '主设备' : '配对设备';
+        document.getElementById('guideModel').textContent = llm.text?.is_configured ? '✓ AI 模型已就绪' : '🤖 30 秒配置 AI 摘要';
+        document.getElementById('promptBadge').textContent = Object.keys(cfg.prompts || {}).length + ' 个模板';
+        if (!modelDirty) {
+          standaloneVision = Boolean(llm.vision?.is_configured && llm.vision.base_url !== llm.text?.base_url);
+          selectPreset(llm.text?.base_url);
+          document.getElementById('cfgTextBase').value = llm.text?.base_url || '';
+          document.getElementById('cfgTextModel').value = llm.text?.model || '';
+          document.getElementById('cfgVisionBase').value = llm.vision?.base_url || '';
+          document.getElementById('cfgVisionModel').value = llm.vision?.model || '';
+          document.getElementById('cfgAsrBase').value = llm.asr?.base_url || 'https://api.siliconflow.cn/v1';
+          document.getElementById('cfgAsrModel').value = llm.asr?.model || 'FunAudioLLM/SenseVoiceSmall';
+          document.getElementById('cfgMaxArticleImages').value = llm.max_article_images ?? 6;
+        }
+        document.getElementById('llmStatusHint').textContent = cfg.is_owner === false ? '请在主设备上配置模型。' :
+          llm.text?.is_configured ? `当前模型 ${llm.text.model} · ${llm.text.api_key_masked}` : '选服务商，粘贴 API Key 后保存。';
         document.getElementById('asrStatusHint').textContent =
           llm.asr?.is_configured ? `（已启用：${llm.asr.api_key_masked}）` : '（未启用，可选）';
 
         const ck = cfg.cookies || {};
+        const count = ['bilibili','heybox','douyin','xiaohongshu','zhihu'].filter(name => ck[name + '_configured']).length;
+        document.getElementById('cookieBadge').textContent = '已配 ' + count + '/5 平台';
         document.getElementById('cookieStatusHint').textContent =
           `B站:${ck.bilibili_configured ? '✓' : '未配'} | 小黑盒:${ck.heybox_configured ? '✓' : '未配'} | 抖音:${ck.douyin_configured ? '✓' : '未配'} | 小红书:${ck.xiaohongshu_configured ? '✓' : '未配'} | 知乎:${ck.zhihu_configured ? '✓' : '未配'}`;
 
         const sch = cfg.digest_schedule || {};
+        document.getElementById('scheduleBadge').textContent = sch.daily_enabled ?
+          '每天 ' + String(sch.daily_hour ?? 22).padStart(2, '0') + ':00' : sch.weekly_enabled ? '每周日' : '未启用';
         state.schedule = sch;
         document.getElementById('cfgDailyOn').checked = Boolean(sch.daily_enabled);
         document.getElementById('cfgDailyHour').value = sch.daily_hour ?? 22;
@@ -7061,23 +7383,6 @@
         document.getElementById('cfgWeeklyHour').value = sch.weekly_hour ?? 22;
         document.getElementById('cfgWecomPushOn').checked = Boolean(sch.wecom_push_enabled);
         document.getElementById('cfgWecomPushUrl').value = sch.wecom_push_url || (window.location.origin + '/');
-
-        const dot = document.getElementById('healthDot');
-        if (health) {
-          const healthy = health.worker_running !== false && health.scheduler_running !== false;
-          if (dot) {
-            dot.style.background = healthy ? 'var(--green)' : 'var(--amber)';
-            dot.title = healthy ? '云端运行正常' : '后台队列或调度器异常';
-          }
-          document.getElementById('sysStatusText').textContent =
-            `${healthy ? '运行正常' : '部分服务异常'} · EchoBox v${health.version || '4.0'}（${cfg.timezone}）| 并发 Worker：${health.worker_concurrency || 3}（活跃 ${health.worker_active || 0} / 排队 ${health.queue_pending || 0}）| SSE 实时客户端：${health.sse_clients ?? 0} | MCP：${health.mcp_enabled ? '已就绪' : '未启用'} | 企微：${health.wecom_enabled ? '✓' : '未配'} / 客服：${health.wecom_kf_enabled ? '✓' : '未配'}`;
-        } else {
-          if (dot) {
-            dot.style.background = 'var(--amber)';
-            dot.title = '健康状态暂不可用';
-          }
-          document.getElementById('sysStatusText').textContent = `时区：${cfg.timezone}（/health 暂不可用）`;
-        }
 
         state.prompts = cfg.prompts || {};
         const sel = document.getElementById('promptSelect');
@@ -7087,7 +7392,10 @@
         ).join('');
         if (prev && state.prompts[prev]) sel.value = prev;
         renderSelectedPrompt();
-      } catch (e) { showToast('加载设置失败：' + e.message); }
+      } catch (e) {
+        if (e.name === 'AbortError' || !state.token || signatures.has('Settings')) return;
+        showToast('加载设置失败：' + e.message);
+      }
     }
 
     function renderSelectedPrompt() {
@@ -7129,7 +7437,8 @@
         document.getElementById('cfgTextKey').value = '';
         document.getElementById('cfgVisionKey').value = '';
         document.getElementById('cfgAsrKey').value = '';
-        showToast('✅ 大模型与识图设置已保存');
+        modelDirty = false;
+        showToast('模型配置已保存');
         loadSettings();
       } catch (e) { showToast('❌ ' + e.message); }
     }
@@ -7167,7 +7476,8 @@
       const hint = document.getElementById('otaStatusHint');
       const dlBtn = document.getElementById('btnDownloadLatestApk');
       try {
-        const v = await apiFetch('/api/v1/app/version?current_version_code=0');
+        const v = await tabRead('/api/v1/app/version?current_version_code=0', 'settings');
+        if (unchanged('OtaStatus', v)) return;
         if (v && v.has_release) {
           if (hint) hint.textContent = `最新 APK：v${v.version_name} (code ${v.version_code} · ${(v.size_bytes / 1048576).toFixed(1)} MB)`;
           if (dlBtn) dlBtn.classList.remove('hidden');
@@ -7519,6 +7829,7 @@
         const clean = String(token || '').trim();
         if (!clean) return;
         const changed = state.token !== clean;
+        if (changed && state.token) clearAuthSession();
         state.token = clean;
         browserSession(clean);
         if (changed) tabSnapshots.clear();
@@ -7614,8 +7925,8 @@
 
       onNetworkStateChanged(online) {
         setOfflineMode(!online);
-        if (online && state.token && state.tab === 'feed') loadFeed(false);
-        if (online) checkSoftUiUpdate(true);
+        if (online && state.token && state.tab === 'feed') retryReconnect();
+        if (online) checkSoftUiUpdate();
       },
     };
 
@@ -7661,15 +7972,22 @@
       `;
     }
 
+    let healthRequest = null;
+    function readHealth() {
+      const loggedIn = Boolean(state.token);
+      if (!healthRequest || healthRequest.loggedIn !== loggedIn || Date.now() - healthRequest.ts >= 15000) {
+        healthRequest = {loggedIn, ts:Date.now(), promise:apiFetch('/health', {cache:'no-store'})};
+      }
+      return healthRequest.promise;
+    }
+
     async function checkSoftUiUpdate(force = false) {
       if (!navigator.onLine) return;
       const now = Date.now();
       if (!force && now - (state.lastSoftUpdateCheckMs || 0) < 15000) return;
       state.lastSoftUpdateCheckMs = now;
       try {
-        const resp = await fetch('/health', { cache: 'no-store' });
-        if (!resp.ok) return;
-        const data = await resp.json();
+        const data = await readHealth();
         const remoteHash = String(data?.ui_hash || '').trim();
         if (!remoteHash) return;
         if (!state.loadedUiHash) {
@@ -7688,10 +8006,7 @@
       } catch {}
     }
 
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') checkSoftUiUpdate(false);
-    });
-    window.addEventListener('focus', () => checkSoftUiUpdate(false));
+    window.addEventListener('focus', () => { if (!document.hidden) checkSoftUiUpdate(); });
     setInterval(() => {
       if (document.visibilityState === 'visible') checkSoftUiUpdate(false);
     }, 300000);
@@ -8198,7 +8513,7 @@
       const pill = document.getElementById('livePill');
       const lbl = document.getElementById('livePillText');
       if (pill) pill.classList.toggle('connected', connected);
-      if (lbl) lbl.textContent = text || (connected ? 'LIVE' : 'SYNC');
+      if (lbl) lbl.textContent = text || (connected ? '在线' : '同步');
     }
 
     function disconnectEventStream() {
@@ -8212,7 +8527,7 @@
         try { state.sseSource.close(); } catch {}
         state.sseSource = null;
       }
-      setLivePillState(false, 'SYNC');
+      setLivePillState(false, '同步');
     }
 
     // Merge bursts from the queue and RSS into one visual refresh.
@@ -8238,7 +8553,7 @@
       state.liveFullRefresh = false;
       if (ids.length) {
         Study.invalidate(true);
-      Inquiry.refreshHome();
+        Inquiry.refreshHome();
         loadFacets();
       }
       if (refreshAll) return loadFeed(false, { isPoll: true });
@@ -8269,7 +8584,17 @@
     }
 
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden || !state.token) return;
+      if (document.hidden) {
+        saveReadingPosition();
+        stopNarration();
+        return;
+      }
+      checkSoftUiUpdate();
+      if (!state.token || !mediaReady) return;
+      if (state.tab === 'feed') {
+        Inquiry.refreshHome();
+        if (!Study.isOpen()) Study.loadPlan();
+      }
       if (!state.sseSource && typeof EventSource !== 'undefined') {
         connectEventStream();
         queueLiveRefresh();
@@ -8279,13 +8604,13 @@
     });
 
     function connectEventStream() {
-      if (!state.token || typeof EventSource === 'undefined') return;
+      if (!mediaReady || !state.token || typeof EventSource === 'undefined') return;
       disconnectEventStream();
       try {
         const es = new EventSource('/api/v1/events/stream');
         state.sseSource = es;
         es.addEventListener('hello', (ev) => {
-          setLivePillState(true, 'LIVE');
+          setLivePillState(true, '在线');
           try {
             const payload = JSON.parse(ev.data || '{}');
             (payload.active_stages || []).forEach(st => {
@@ -8345,7 +8670,7 @@
           } catch {}
         });
         es.onerror = () => {
-          setLivePillState(false, 'RECONN');
+          setLivePillState(false, '重连中');
           try { es.close(); } catch {}
           state.sseSource = null;
           if (state.token) {
@@ -8356,7 +8681,7 @@
           }
         };
       } catch {
-        setLivePillState(false, 'SYNC');
+        setLivePillState(false, '同步');
       }
     }
 
@@ -8372,43 +8697,19 @@
       const valid = ['graph', 'dossiers', 'radar', 'analytics', 'rules'];
       const target = valid.includes(sub) ? sub : 'graph';
       state.intelSub = target;
-      document.querySelectorAll('#intelSubPills .pill').forEach(p => {
-        p.classList.toggle('active', p.dataset.sub === target);
-      });
-      valid.forEach(s => {
-        document.getElementById('intel-sub-' + s)?.classList.toggle('hidden', s !== target);
-      });
+      cancelReads(target);
+      subSections.forEach(el => el.classList.toggle('hidden', el.id !== 'intel-sub-' + target));
       if (target !== 'graph') pauseGraphSimulation();
-      updateWorkspaceHeader();
-
-      // Smart SWR Cache per Intel sub-tab (prevents re-fetching & re-running force graph on every swipe!)
-      const now = Date.now();
-      const last = (state.intelSubLoadedAt && state.intelSubLoadedAt[target]) || 0;
-      const isFresh = !forceLoad && last && (now - last < 60000);
-      if (target === 'graph') {
-        if (isFresh && _graphSim.nodes.length) {
-          requestAnimationFrame(() => drawForceGraph(false));
-          return;
-        }
-        state.intelSubLoadedAt.graph = now;
-        loadKnowledgeGraph();
-      } else if (target === 'dossiers') {
-        if (isFresh && (state.dossiers || []).length) return;
-        state.intelSubLoadedAt.dossiers = now;
-        loadDossiers();
-      } else if (target === 'radar') {
-        if (isFresh && (state.radarFeeds || []).length) return;
-        state.intelSubLoadedAt.radar = now;
-        loadRadar();
-      } else if (target === 'analytics') {
-        if (isFresh) return;
-        state.intelSubLoadedAt.analytics = now;
-        loadAnalytics();
-      } else if (target === 'rules') {
-        if (isFresh && (state.autoRules || []).length) return;
-        state.intelSubLoadedAt.rules = now;
-        loadRules();
+      else if (state.graphData) {
+        _graphSim.rect = null;
+        scheduleGraphDraw();
       }
+      updateWorkspaceHeader();
+      if (!state.collections.length) loadCollections();
+      if (forceLoad) intents.clear();
+      const loaders = {graph:loadKnowledgeGraph, dossiers:loadDossiers, radar:loadRadar,
+                       analytics:loadAnalytics, rules:loadRules};
+      loaders[target]();
     }
 
     // ---- 1. Interactive Force-Directed Canvas Knowledge Graph ----
@@ -8416,6 +8717,9 @@
       nodes: [],
       edges: [],
       adj: new Map(),
+      nodeById: new Map(),
+      physics: null,
+      rect: null,
       camX: 0,
       camY: 0,
       scale: 1,
@@ -8444,49 +8748,54 @@
       _graphSim.camX = 0;
       _graphSim.camY = 0;
       _graphSim.scale = 1;
-      drawForceGraph();
+      scheduleGraphDraw();
     }
 
     function redrawGraphIfActive() {
       if (state.tab === 'intel' && state.intelSub === 'graph' && _graphSim.nodes.length) {
-        drawForceGraph();
+        scheduleGraphDraw();
       }
     }
 
     function focusGraphNodeById(nodeId) {
-      const n = _graphSim.nodes.find(x => x.id === nodeId);
+      const n = _graphSim.nodeById.get(nodeId);
       if (!n) return;
       state.graphSelectedId = n.id;
       _graphSim.camX = -n.x * _graphSim.scale;
       _graphSim.camY = -n.y * _graphSim.scale;
-      drawForceGraph();
+      scheduleGraphDraw();
       inspectGraphNode(n);
+    }
+
+    function graphPath() {
+      const isMobile = matchMedia('(max-width:820px)').matches;
+      const params = new URLSearchParams({ max_items: isMobile ? '45' : '80' });
+      const src = document.getElementById('graphSourceFilter')?.value || '';
+      const col = document.getElementById('graphCollectionFilter')?.value || '';
+      const sharedOnlyEl = document.getElementById('graphSharedOnly');
+      const sharedOnly = Boolean(sharedOnlyEl?.checked);
+      if (src) params.set('source_type', src);
+      if (col) params.set('collection_id', col);
+      const minDeg = (sharedOnly || (isMobile && !src && !col)) ? '2' : '1';
+      params.set('min_entity_degree', minDeg);
+
+      return '/api/v1/intelligence/graph?' + params.toString();
     }
 
     async function loadKnowledgeGraph() {
       const hud = document.getElementById('graphTelemetryHud');
       const hubsEl = document.getElementById('graphHubsStrip');
       try {
-        const isMobile = window.innerWidth <= 820;
-        const params = new URLSearchParams({ max_items: isMobile ? '45' : '80' });
-        const src = document.getElementById('graphSourceFilter')?.value || '';
-        const col = document.getElementById('graphCollectionFilter')?.value || '';
-        const sharedOnlyEl = document.getElementById('graphSharedOnly');
-        const sharedOnly = Boolean(sharedOnlyEl?.checked);
-        if (src) params.set('source_type', src);
-        if (col) params.set('collection_id', col);
-        const minDeg = (sharedOnly || (isMobile && !src && !col)) ? '2' : '1';
-        params.set('min_entity_degree', minDeg);
-
-        const data = await apiFetch('/api/v1/intelligence/graph?' + params.toString());
+        const path = graphPath();
+        const data = await tabRead(path, 'graph');
+        if (path !== graphPath() || unchanged('KnowledgeGraph', data)) return;
         state.graphData = data;
-        state.intelSubLoadedAt.graph = Date.now();
         const sm = data.summary || {};
         if (hud) {
           hud.innerHTML = `
-            <span class="graph-stat-chip">NODES: ${Number(sm.total_nodes || 0)} (${Number(sm.item_nodes || 0)} 情报 · ${Number(sm.entity_nodes || 0)} 实体)</span>
-            <span class="graph-stat-chip">EDGES: ${Number(sm.total_edges || 0)}</span>
-            <span class="graph-stat-chip">DENSITY: ${Number(sm.density || 0).toFixed(3)}</span>
+            <span class="graph-stat-chip">节点 ${Number(sm.total_nodes || 0)} (${Number(sm.item_nodes || 0)} 情报 · ${Number(sm.entity_nodes || 0)} 实体)</span>
+            <span class="graph-stat-chip">连线 ${Number(sm.total_edges || 0)}</span>
+            <span class="graph-stat-chip">密度 ${Number(sm.density || 0).toFixed(3)}</span>
           `;
         }
         if (hubsEl) {
@@ -8499,6 +8808,8 @@
         }
         setupForceGraphSimulation(data);
       } catch (e) {
+        if (e.name === 'AbortError' || !state.token || signatures.has('KnowledgeGraph')) return;
+
         if (hud) hud.innerHTML = `<span class="graph-stat-chip">加载失败：${esc(e.message)}</span>`;
       }
     }
@@ -8511,7 +8822,7 @@
       const nCount = nodesRaw.length;
       const radiusBase = Math.max(105, Math.min(240, nCount * 3.1));
       const nodes = nodesRaw.map((n, idx) => {
-        const angle = (idx / Math.max(1, nCount)) * Math.PI * 2;
+        const angle = idx * 2.39996323; // Golden angle distributes consecutive hubs around the circle.
         const ring = n.kind === 'entity' ? radiusBase * 0.52 : radiusBase * (0.78 + (idx % 3) * 0.14);
         return {
           ...n,
@@ -8536,45 +8847,49 @@
         adj.get(t.id).add(s.id);
       });
       _graphSim.nodes = nodes;
+      _graphSim.nodeById = nodeMap;
+      _graphSim.draggingNode = null;
+      _graphSim.panning = false;
+      _graphSim.hoverId = null;
       _graphSim.edges = edges;
       _graphSim.adj = adj;
       _graphSim.camX = 0;
       _graphSim.camY = 0;
       _graphSim.scale = isMobile ? 0.88 : 1;
       _graphSim.ticks = 0;
-      _graphSim.maxTicks = isMobile ? 56 : 110;
+      _graphSim.maxTicks = isMobile ? 32 : 48;
       _graphSim.viewW = 0;
       _graphSim.viewH = 0;
       state.graphSelectedId = null;
 
-      // Warm pre-settle offscreen so first paint is already clustered without long RAF CPU burn
-      const warmTicks = isMobile ? 28 : 40;
-      for (let k = 0; k < warmTicks; k++) {
-        tickForceLayout();
-        _graphSim.ticks += 1;
-      }
-
+      _graphSim.physics = nodes.length ? tickForceLayout() : null;
+      _graphSim.rect = null;
       bindForceGraphEvents();
-      const step = () => {
-        if (state.tab !== 'intel' || state.intelSub !== 'graph') {
-          _graphSim.rafId = null;
-          return;
-        }
-        tickForceLayout();
-        _graphSim.ticks += 1;
-        const stillMoving = _graphSim.ticks < _graphSim.maxTicks && !_graphSim.draggingNode;
-        drawForceGraph(stillMoving);
-        if (_graphSim.ticks < _graphSim.maxTicks || _graphSim.draggingNode) {
-          _graphSim.rafId = requestAnimationFrame(step);
-        } else {
-          _graphSim.rafId = null;
-          drawForceGraph(false);
-        }
-      };
-      _graphSim.rafId = requestAnimationFrame(step);
+      scheduleGraphDraw();
     }
 
-    function tickForceLayout() {
+    function scheduleGraphDraw() {
+      const sim = _graphSim;
+      if (sim.rafId || state.tab !== 'intel' || state.intelSub !== 'graph') return;
+      sim.rafId = requestAnimationFrame(() => {
+        sim.rafId = null;
+        if (state.tab !== 'intel' || state.intelSub !== 'graph') return;
+        // Paint the initial rings before doing any physics. Yield even inside
+        // one dense grid cell, retaining the loop cursors across frames.
+        if (sim.rect && sim.physics && !sim.draggingNode) {
+          const deadline = performance.now() + 3.5;
+          while (performance.now() < deadline) {
+            if (!sim.physics.next().done) continue;
+            sim.physics = ++sim.ticks < sim.maxTicks ? tickForceLayout() : null;
+            break;
+          }
+        }
+        drawForceGraph(Boolean(sim.physics));
+        if (sim.rect && sim.physics && !sim.draggingNode) scheduleGraphDraw();
+      });
+    }
+
+    function* tickForceLayout() {
       const nodes = _graphSim.nodes;
       const edges = _graphSim.edges;
       const n = nodes.length;
@@ -8582,26 +8897,36 @@
       const maxT = _graphSim.maxTicks || 90;
       const alpha = _graphSim.draggingNode ? 0.35 : Math.max(0.04, 1 - _graphSim.ticks / maxT);
 
-      // Pairwise repulsion (tighter cutoff keeps mobile frame time < 2ms)
-      for (let i = 0; i < n; i++) {
-        const a = nodes[i];
-        const aEnt = a.kind === 'entity';
-        for (let j = i + 1; j < n; j++) {
-          const b = nodes[j];
-          const dx = a.x - b.x;
-          const dy = a.y - b.y;
-          const dist2 = dx * dx + dy * dy + 28;
-          if (dist2 > 140000) continue;
-          const invDist = 1 / Math.sqrt(dist2);
-          const rep = ((aEnt || b.kind === 'entity') ? 1400 : 860) * invDist * invDist * alpha;
-          const fx = dx * invDist * rep;
-          const fy = dy * invDist * rep;
-          a.vx += fx; a.vy += fy;
-          b.vx -= fx; b.vy -= fy;
+      const grid = new Map(), cell = 96;
+      let work = 0;
+      for (const a of nodes) {
+        const x = Math.floor(a.x / cell), y = Math.floor(a.y / cell);
+        for (let dx = -1; dx <= 1; dx++) {
+          for (let dy = -1; dy <= 1; dy++) {
+            const nearby = grid.get((x + dx) * 65536 + y + dy);
+            if (!nearby) continue;
+            for (const b of nearby) {
+              if (++work % 32 === 0) yield;
+              const ax = a.x - b.x, ay = a.y - b.y;
+              const dist2 = ax * ax + ay * ay + 28;
+              if (dist2 > cell * cell) continue;
+              const distance = Math.sqrt(dist2);
+              const overlap = Math.max(0, a.r + b.r + 6 - distance);
+              const repulsion = a.kind === 'entity' || b.kind === 'entity' ? 1400 : 860;
+              const force = (repulsion * alpha / dist2 + overlap * 0.28) / distance;
+              a.vx += ax * force; a.vy += ay * force;
+              b.vx -= ax * force; b.vy -= ay * force;
+            }
+          }
         }
+        const key = x * 65536 + y;
+        if (!grid.has(key)) grid.set(key, []);
+        grid.get(key).push(a);
+        yield;
       }
       // Spring edges
       for (let i = 0; i < edges.length; i++) {
+        if (i % 32 === 0) yield;
         const e = edges[i];
         const dx = e.t.x - e.s.x;
         const dy = e.t.y - e.s.y;
@@ -8615,10 +8940,11 @@
       }
       // Center gravity + velocity damping
       for (let i = 0; i < n; i++) {
+        if (i % 32 === 0) yield;
         const nd = nodes[i];
         if (nd === _graphSim.draggingNode) { nd.vx = 0; nd.vy = 0; continue; }
-        nd.vx = (nd.vx - nd.x * 0.005 * alpha) * 0.8;
-        nd.vy = (nd.vy - nd.y * 0.005 * alpha) * 0.8;
+        nd.vx = (nd.vx - nd.x * 0.005 * alpha) * 0.72;
+        nd.vy = (nd.vy - nd.y * 0.005 * alpha) * 0.72;
         nd.x += Math.max(-18, Math.min(18, nd.vx));
         nd.y += Math.max(-18, Math.min(18, nd.vy));
       }
@@ -8626,11 +8952,11 @@
 
     function drawForceGraph(isMoving = false) {
       const canvas = document.getElementById('intelGraphCanvas');
-      const stage = document.getElementById('intelGraphStage');
-      if (!canvas || !stage) return;
-      if (!_graphSim.viewW || !_graphSim.viewH || !isMoving) {
-        const rect = stage.getBoundingClientRect();
+      if (!canvas) return;
+      if (!_graphSim.rect) {
+        const rect = canvas.getBoundingClientRect();
         if (rect.width < 10 || rect.height < 10) return;
+        _graphSim.rect = rect;
         _graphSim.viewW = rect.width;
         _graphSim.viewH = rect.height;
       }
@@ -8714,7 +9040,7 @@
       }
 
       // Draw nodes
-      const drawLabels = !isMoving || !isMobile;
+      const labels = [];
       const fontSize = Math.max(10, Math.min(13, 11.5 / Math.sqrt(sc)));
       ctx.textAlign = 'center';
       for (let i = 0; i < _graphSim.nodes.length; i++) {
@@ -8751,20 +9077,38 @@
           }
         }
 
-        // Labels on entity hubs, high-degree nodes, or focused neighborhood
-        if (drawLabels && (nd.kind === 'entity' || isSel || isNbr || sc > 1.25)) {
-          ctx.font = `${nd.kind === 'entity' ? '500 ' : ''}${fontSize}px sans-serif`;
-          ctx.fillStyle = isDark ? (isSel ? '#ffffff' : '#e3e3e3') : (isSel ? '#041e49' : '#1f1f1f');
-          const lbl = nd.label.length > 16 ? nd.label.slice(0, 15) + '…' : nd.label;
-          ctx.fillText(lbl, nd.x, nd.y + nd.r + 12 / sc);
+        if (isSel) labels.unshift(nd);
+        else if (!isMoving && (nd.kind === 'entity' || isNbr || sc > 1.25)) labels.push(nd);
+      }
+
+      // Reserve screen cells for the selected label first, without measuring text per node.
+      const occupied = new Set();
+      for (const nd of labels) {
+        const label = nd.label.length > 16 ? nd.label.slice(0, 15) + '…' : nd.label;
+        const x = Math.floor(nd.x * sc / 12);
+        const y = Math.floor((nd.y + nd.r) * sc / 16);
+        const half = Math.ceil(label.length * fontSize * sc / 24);
+        let free = true;
+        for (let i = x - half; i <= x + half; i++) {
+          if (occupied.has(y * 65536 + i)) { free = false; break; }
         }
+        if (!free) continue;
+        for (let row = y - 1; row <= y + 1; row++) {
+          for (let i = x - half; i <= x + half; i++) occupied.add(row * 65536 + i);
+        }
+        const isSel = nd.id === focusId;
+        ctx.globalAlpha = focusId && !isSel && !focusNbrs.has(nd.id) ? 0.3 : 1;
+        ctx.font = `${nd.kind === 'entity' ? '500 ' : ''}${fontSize}px sans-serif`;
+        ctx.fillStyle = isDark ? (isSel ? '#ffffff' : '#e3e3e3') : (isSel ? '#041e49' : '#1f1f1f');
+        ctx.fillText(label, nd.x, nd.y + nd.r + 12 / sc);
       }
       ctx.globalAlpha = 1;
       ctx.restore();
     }
 
     function _graphScreenToWorld(canvas, clientX, clientY) {
-      const rect = canvas.getBoundingClientRect();
+      const rect = _graphSim.rect;
+      if (!rect) return {x: Infinity, y: Infinity};
       const sx = clientX - rect.left;
       const sy = clientY - rect.top;
       return {
@@ -8787,6 +9131,19 @@
       const canvas = document.getElementById('intelGraphCanvas');
       if (!canvas) return;
       _graphSim.bound = true;
+      const invalidateBounds = () => {
+        _graphSim.rect = null;
+        scheduleGraphDraw();
+      };
+      if (window.ResizeObserver) new ResizeObserver(invalidateBounds).observe(canvas);
+      window.addEventListener('scroll', invalidateBounds, {passive:true});
+      window.addEventListener('resize', invalidateBounds, {passive:true});
+      document.getElementById('tab-intel').addEventListener('animationend', invalidateBounds);
+      canvas.addEventListener('pointercancel', () => {
+        _graphSim.draggingNode = null;
+        _graphSim.panning = false;
+        scheduleGraphDraw();
+      });
 
       let downX = 0, downY = 0;
       canvas.addEventListener('pointerdown', (e) => {
@@ -8796,16 +9153,7 @@
         const hit = _findGraphNodeAt(w.x, w.y);
         if (hit) {
           _graphSim.draggingNode = hit;
-          if (!_graphSim.rafId) {
-            _graphSim.ticks = 200;
-            const resume = () => {
-              tickForceLayout();
-              drawForceGraph();
-              if (_graphSim.draggingNode) _graphSim.rafId = requestAnimationFrame(resume);
-              else _graphSim.rafId = null;
-            };
-            _graphSim.rafId = requestAnimationFrame(resume);
-          }
+          scheduleGraphDraw();
         } else {
           _graphSim.panning = true;
           _graphSim.panStartX = e.clientX;
@@ -8820,13 +9168,13 @@
           const w = _graphScreenToWorld(canvas, e.clientX, e.clientY);
           _graphSim.draggingNode.x = w.x;
           _graphSim.draggingNode.y = w.y;
-          drawForceGraph();
+          scheduleGraphDraw();
           return;
         }
         if (_graphSim.panning) {
           _graphSim.camX = _graphSim.camStartX + (e.clientX - _graphSim.panStartX);
           _graphSim.camY = _graphSim.camStartY + (e.clientY - _graphSim.panStartY);
-          drawForceGraph();
+          scheduleGraphDraw();
           return;
         }
         const w = _graphScreenToWorld(canvas, e.clientX, e.clientY);
@@ -8835,7 +9183,7 @@
         if (nextHover !== _graphSim.hoverId) {
           _graphSim.hoverId = nextHover;
           canvas.style.cursor = hit ? 'pointer' : 'grab';
-          drawForceGraph();
+          scheduleGraphDraw();
         }
       });
 
@@ -8844,11 +9192,12 @@
         const dragged = _graphSim.draggingNode;
         _graphSim.draggingNode = null;
         _graphSim.panning = false;
+        scheduleGraphDraw();
         if (moved < 6) {
           const w = _graphScreenToWorld(canvas, e.clientX, e.clientY);
           const hit = dragged || _findGraphNodeAt(w.x, w.y);
           state.graphSelectedId = hit ? hit.id : null;
-          drawForceGraph();
+          scheduleGraphDraw();
           if (hit) inspectGraphNode(hit);
         }
       });
@@ -8857,7 +9206,7 @@
         e.preventDefault();
         const factor = e.deltaY < 0 ? 1.12 : 0.89;
         _graphSim.scale = Math.max(0.35, Math.min(3.0, _graphSim.scale * factor));
-        drawForceGraph();
+        scheduleGraphDraw();
       }, { passive: false });
     }
 
@@ -8867,7 +9216,7 @@
       if (nd.kind === 'item' && nd.item_id) {
         const nbrIds = Array.from(_graphSim.adj.get(nd.id) || []);
         const entChips = nbrIds
-          .map(id => _graphSim.nodes.find(x => x.id === id))
+          .map(id => _graphSim.nodeById.get(id))
           .filter(x => x && x.kind === 'entity')
           .map(x => `<button class="tag" data-action="focus-graph-entity" data-key="${esc(x.id.slice(4))}">◆ ${esc(x.label)}</button>`)
           .join(' ');
@@ -8892,7 +9241,8 @@
       // Entity node: fetch rich 1-hop neighborhood from backend
       pane.innerHTML = `<div class="card-title"><span>◆ ${esc(nd.label)}</span></div><div class="sub">⏳ 正在透视关联情报...</div>`;
       try {
-        const res = await apiFetch('/api/v1/intelligence/graph/neighbors?q=' + encodeURIComponent(nd.label) + '&limit=10');
+        const res = await tabRead('/api/v1/intelligence/graph/neighbors?q=' + encodeURIComponent(nd.label) + '&limit=10', 'graph');
+        if (state.graphSelectedId !== nd.id) return;
         const itemsHtml = (res.items || []).map(it => {
           const sm = SOURCE_MAP[it.source_type] || SOURCE_MAP.web;
           return `
@@ -8914,12 +9264,13 @@
             <span class="badge b-text mono">${Number((res.items || []).length)} 条关联</span>
           </div>
           <div style="margin-bottom:10px;">
-            <button class="btn btn-ai btn-sm" style="width:100%;" data-action="dossier-from-topic" data-topic="${esc(nd.label)}">⚡ 基于「${esc(nd.label)}」生成跨源决策研报</button>
+            <button class="btn btn-ai btn-sm" style="width:100%;" data-action="dossier-from-topic" data-topic="${esc(nd.label)}">⚡ 基于「${esc(nd.label)}」生成综合研报</button>
           </div>
           ${itemsHtml || '<div class="sub">暂无关联条目</div>'}
           ${relEnts ? `<div style="margin-top:10px;padding-top:9px;border-top:1px dashed var(--border);"><div class="sub" style="margin-bottom:5px;">共现关联概念：</div><div class="row" style="gap:5px;">${relEnts}</div></div>` : ''}
         `;
       } catch (e) {
+        if (e.name === 'AbortError' || state.graphSelectedId !== nd.id) return;
         pane.innerHTML = `<div class="sub">透视失败：${esc(e.message)}</div>`;
       }
     }
@@ -8933,7 +9284,7 @@
         return;
       }
       listEl.innerHTML = state.dossiers.map(d => `
-        <div class="feed-card" style="padding:12px 14px;${state.activeDossierId === d.id ? 'border-color:var(--primary);' : ''}" data-action="open-dossier" data-id="${esc(d.id)}">
+        <div class="feed-card ${state.activeDossierId === d.id ? 'active-card' : ''}" style="padding:12px 14px;" data-action="open-dossier" data-id="${esc(d.id)}">
           <div class="row" style="justify-content:space-between;margin-bottom:5px;">
             <span class="badge b-github mono">置信 ${Number(d.confidence_score || 75)}%</span>
             ${d.conflict_count > 0 ? `<span class="badge b-q-caution">⚔️ ${Number(d.conflict_count)} 冲突</span>` : `<span class="badge b-q-high">✓ 共识</span>`}
@@ -8951,7 +9302,7 @@
       [idx - 1, idx + 1].forEach(nIdx => {
         const it = list[nIdx];
         if (!it || !it.id || state.dossierCache.has(it.id)) return;
-        apiFetch('/api/v1/intelligence/dossiers/' + encodeURIComponent(it.id))
+        tabRead('/api/v1/intelligence/dossiers/' + encodeURIComponent(it.id), 'dossiers')
           .then(d => { if (d && d.id) _lruSet(state.dossierCache, d.id, d, 30); })
           .catch(() => {});
       });
@@ -8973,13 +9324,19 @@
       const listEl = document.getElementById('dossierList');
       if (!listEl) return;
       try {
-        const list = await apiFetch('/api/v1/intelligence/dossiers');
+        const list = await tabRead('/api/v1/intelligence/dossiers', 'dossiers');
+        if (unchanged('Dossiers', list)) {
+          if (!state.activeDossierId && list[0]) openDossier(list[0].id);
+          return;
+        }
         state.dossiers = list || [];
         renderDossierListCards();
         if (!state.activeDossierId && state.dossiers[0]) {
           openDossier(state.dossiers[0].id);
         }
       } catch (e) {
+        if (e.name === 'AbortError' || !state.token || signatures.has('Dossiers')) return;
+
         listEl.innerHTML = `<div class="card empty">加载研报列表失败：${esc(e.message)}</div>`;
       }
     }
@@ -9011,8 +9368,8 @@
     }
 
     async function openDossier(dossierId, { dir = 0 } = {}) {
+      selectReportCard('dossierList', state.activeDossierId, dossierId);
       state.activeDossierId = dossierId;
-      renderDossierListCards();
       const cached = state.dossierCache.get(dossierId);
       if (cached && cached.data) {
         renderDossierDetail(cached.data, dir);
@@ -9022,11 +9379,17 @@
       const pane = document.getElementById('dossierDetailPane');
       if (pane) pane.innerHTML = '<div class="card empty">⏳ 正在加载决策研报...</div>';
       try {
-        const d = await apiFetch('/api/v1/intelligence/dossiers/' + encodeURIComponent(dossierId));
+        const d = await tabRead('/api/v1/intelligence/dossiers/' + encodeURIComponent(dossierId), 'dossiers');
+        if (dossierId !== state.activeDossierId) return;
         _lruSet(state.dossierCache, dossierId, d, 30);
         renderDossierDetail(d, dir);
         prefetchDossierNeighbors(dossierId);
       } catch (e) {
+        if (e.name === 'AbortError' || !state.token) {
+          if (state.activeDossierId === dossierId) state.activeDossierId = null;
+          return;
+        }
+
         if (pane) pane.innerHTML = `<div class="card empty">加载失败：${esc(e.message)}</div>`;
       }
     }
@@ -9118,7 +9481,7 @@
         <div class="card">
           <div class="row" style="justify-content:space-between;margin-bottom:10px;">
             <div>
-              <div class="mono" style="font-size:11px;color:var(--primary);">DECISION DOSSIER // CONFIDENCE ${Number(c.confidence_score || 75)}% · AVG SIGNAL ${d.avg_signal_score ? Number(d.avg_signal_score).toFixed(2) : 'N/A'}/5</div>
+              <div class="mono" style="font-size:11px;color:var(--primary);">研报可信度 ${Number(c.confidence_score || 75)}% · 平均质量 ${d.avg_signal_score ? Number(d.avg_signal_score).toFixed(2) : 'N/A'}/5</div>
               <h3 style="margin:3px 0 0;font-size:18px;">${esc(c.title || d.title)}</h3>
             </div>
             <div class="row" style="gap:6px;">
@@ -9175,9 +9538,10 @@
       const presetEl = document.getElementById('radarPresetsStrip');
       try {
         const [feeds, presets] = await Promise.all([
-          apiFetch('/api/v1/radar/feeds'),
-          state.radarPresets.length ? Promise.resolve(state.radarPresets) : apiFetch('/api/v1/radar/presets'),
+          tabRead('/api/v1/radar/feeds', 'radar'),
+          state.radarPresets.length ? Promise.resolve(state.radarPresets) : tabRead('/api/v1/radar/presets', 'radar'),
         ]);
+        if (unchanged('Radar', [feeds, presets])) return;
         state.radarFeeds = feeds || [];
         state.radarPresets = presets || [];
         if (presetEl) {
@@ -9220,6 +9584,8 @@
           `;
         }).join('');
       } catch (e) {
+        if (e.name === 'AbortError' || !state.token || signatures.has('Radar')) return;
+
         if (listEl) listEl.innerHTML = `<div class="card empty">加载情报雷达失败：${esc(e.message)}</div>`;
       }
     }
@@ -9311,7 +9677,8 @@
       const el = document.getElementById('analyticsContainer');
       if (!el) return;
       try {
-        const a = await apiFetch('/api/v1/intelligence/analytics');
+        const a = await tabRead('/api/v1/intelligence/analytics', 'analytics');
+        if (unchanged('Analytics', a)) return;
         const maxDay = Math.max(1, ...(a.activity_30d || []).map(d => Number(d.count || 0)));
         const heatBars = (a.activity_30d || []).map(d => {
           const pct = d.count ? Math.max(14, Math.round((d.count / maxDay) * 100)) : 6;
@@ -9345,34 +9712,34 @@
         el.innerHTML = `
           <div class="kpi-grid">
             <div class="kpi-card">
-              <div class="kpi-label">ACTIVE INTEL</div>
+              <div class="kpi-label">当前收藏</div>
               <div class="kpi-val">${Number(a.total_active_items)}</div>
               <div class="sub">总库 ${Number(a.total_all_items)} 条 · 已鉴真 ${Number(a.audited_items)}</div>
             </div>
             <div class="kpi-card">
-              <div class="kpi-label">SIGNAL-TO-NOISE</div>
-              <div class="kpi-val" style="color:var(--green);">${Number(a.signal_to_noise_ratio || 100).toFixed(1)}%</div>
+              <div class="kpi-label">通过审核的占比</div>
+              <div class="kpi-val" style="color:var(--green);">${Number(a.signal_to_noise_ratio ?? 100).toFixed(1)}%</div>
               <div class="sub">高干货 ${Number(a.high_signal_count)} · 隔离 ${Number(a.quarantine_count)}</div>
             </div>
             <div class="kpi-card">
-              <div class="kpi-label">AVG SIGNAL SCORE</div>
+              <div class="kpi-label">平均质量评分</div>
               <div class="kpi-val" style="color:var(--primary);">${Number(a.avg_signal_score || 0).toFixed(2)}<span style="font-size:13px;color:var(--muted);">/5</span></div>
-              <div class="sub">V3.1 独立审稿平均分</div>
+              <div class="sub">已评分内容</div>
             </div>
             <div class="kpi-card">
-              <div class="kpi-label">OS GRAPH / ASSETS</div>
+              <div class="kpi-label">星图实体数</div>
               <div class="kpi-val">${Number(a.entity_count)}</div>
               <div class="sub">实体 · ${Number(a.dossier_count)} 研报 · ${Number(a.radar_feed_count)} 雷达 · ${Number(a.active_rule_count)} 规则</div>
             </div>
           </div>
 
           <div class="card">
-            <div class="card-title"><span>📈 近 30 天情报捕获节奏</span><span class="sub mono">LAST 30 DAYS</span></div>
+            <div class="card-title"><span>📈 近 30 天收藏趋势</span></div>
             <div class="heatmap-wrap">${heatBars}</div>
           </div>
 
           <div class="card">
-            <div class="card-title"><span>🏆 多平台信噪比排行榜（Platform SNR Leaderboard）</span><span class="sub">点击平台徽章跳转筛选</span></div>
+            <div class="card-title"><span>🏆 各平台内容质量</span><span class="sub">点击平台徽章跳转筛选</span></div>
             <div class="snr-table-wrap">
               <table class="snr-table">
                 <thead><tr><th>信息源</th><th>条目数</th><th>平均信号分</th><th>高干货率</th><th>软广/风险拦截率</th></tr></thead>
@@ -9387,7 +9754,9 @@
           </div>
         `;
       } catch (e) {
-        el.innerHTML = `<div class="card empty">加载信号仪表盘失败：${esc(e.message)}</div>`;
+        if (e.name === 'AbortError' || !state.token || signatures.has('Analytics')) return;
+
+        el.innerHTML = `<div class="card empty">加载收藏统计失败：${esc(e.message)}</div>`;
       }
     }
 
@@ -9396,7 +9765,8 @@
       const listEl = document.getElementById('rulesList');
       if (!listEl) return;
       try {
-        const rules = await apiFetch('/api/v1/intelligence/rules');
+        const rules = await tabRead('/api/v1/intelligence/rules', 'rules');
+        if (unchanged('Rules', [rules, state.collections])) return;
         state.autoRules = rules || [];
         if (!state.autoRules.length) {
           listEl.innerHTML = '<div class="card empty">⚡ 暂无自动规则。试试创建一条「低质软广自动归档」或「GitHub 高干货自动标星并推送微信」规则！</div>';
@@ -9430,11 +9800,13 @@
                   <button class="btn btn-xs btn-danger" data-action="rule-delete" data-id="${esc(r.id)}">删除</button>
                 </div>
               </div>
-              <div class="sub" style="font-size:12.5px;"><b>IF</b> ${esc(conds.join(' AND ') || '全部条目')} &nbsp;→&nbsp; <b>THEN</b> ${esc(acts.join(' + ') || '仅统计')}</div>
+              <div class="sub" style="font-size:12.5px;"><b>如果</b> ${esc(conds.join(' 且 ') || '全部条目')} &nbsp;→&nbsp; <b>则</b> ${esc(acts.join(' + ') || '仅统计')}</div>
             </div>
           `;
         }).join('');
       } catch (e) {
+        if (e.name === 'AbortError' || !state.token || signatures.has('Rules')) return;
+
         listEl.innerHTML = `<div class="card empty">加载规则失败：${esc(e.message)}</div>`;
       }
     }
@@ -9479,7 +9851,7 @@
         document.getElementById('ruleActStar').checked = false;
         document.getElementById('ruleActArchive').checked = false;
         document.getElementById('ruleActWecom').checked = false;
-        showToast('✅ 自动路由规则已创建并立即生效');
+        showToast('✅ 自动整理规则已创建并立即生效');
         loadRules();
       } catch (e) { showToast('❌ ' + e.message); }
     }
@@ -9496,7 +9868,7 @@
     }
 
     async function deleteAutoRule(id) {
-      if (!confirm('确认删除该自动路由规则？')) return;
+      if (!confirm('确认删除该自动整理规则？')) return;
       try {
         await apiFetch('/api/v1/intelligence/rules/' + encodeURIComponent(id), { method: 'DELETE' });
         showToast('🗑️ 已删除规则');
@@ -9522,7 +9894,7 @@
 
     function renderMcpConfig() {
       const box = document.getElementById('mcpConfigPreview');
-      if (box) box.textContent = buildMcpConfigSnippet(false);
+      if (box && !box.textContent) box.textContent = buildMcpConfigSnippet(false);
     }
 
     async function copyMcpConfig() {
@@ -9565,11 +9937,11 @@
       const actions = [
         { group: '快捷动作', label: '长期问题 · 核对新线索或写判断', hint: '回访', run: () => document.getElementById('btnInquiries').click() },
         { group: '快捷动作', label: '研读本 · 回看自己的理解', hint: '回忆', run: () => document.getElementById('btnStudyHistory').click() },
-        { group: '快捷动作', label: '🕸️ 打开情报知识星图（Knowledge Graph）', hint: 'Intel', run: () => { switchTab('intel'); switchIntelSub('graph'); } },
-        { group: '快捷动作', label: '📑 打开跨源决策研报 & 观点冲突雷达', hint: 'Dossier', run: () => { switchTab('intel'); switchIntelSub('dossiers'); } },
-        { group: '快捷动作', label: '📡 打开主动情报雷达（RSS / Atom / GitHub）', hint: 'Radar', run: () => { switchTab('intel'); switchIntelSub('radar'); } },
-        { group: '快捷动作', label: '📊 查看多平台信噪比仪表盘与热力图', hint: 'Telemetry', run: () => { switchTab('intel'); switchIntelSub('analytics'); } },
-        { group: '快捷动作', label: '⚡ 管理智能自动路由规则引擎', hint: 'Rules', run: () => { switchTab('intel'); switchIntelSub('rules'); } },
+        { group: '快捷动作', label: '🕸️ 打开知识星图', hint: '情报台', run: () => { switchTab('intel'); switchIntelSub('graph'); } },
+        { group: '快捷动作', label: '📑 打开综合研报 & 观点冲突雷达', hint: '情报台', run: () => { switchTab('intel'); switchIntelSub('dossiers'); } },
+        { group: '快捷动作', label: '📡 打开订阅雷达（RSS / Atom / GitHub）', hint: '情报台', run: () => { switchTab('intel'); switchIntelSub('radar'); } },
+        { group: '快捷动作', label: '📊 查看收藏质量和活跃日历', hint: '情报台', run: () => { switchTab('intel'); switchIntelSub('analytics'); } },
+        { group: '快捷动作', label: '⚡ 管理自动整理规则', hint: '情报台', run: () => { switchTab('intel'); switchIntelSub('rules'); } },
         { group: '快捷动作', label: '长期问题', hint: '线索、反方推演与判断时间线', run: () => Inquiry.open() },
       { group: '快捷动作', label: '今日研读', hint: '复习和对读', run: () => Study.start() },
         { group: '快捷动作', label: '研读本', hint: '我的复述与行动', run: () => Study.history() },
@@ -10208,6 +10580,7 @@
     function toggleBatchMode(forceState = null) {
       const next = forceState === null ? !state.batchMode : Boolean(forceState);
       state.batchMode = next;
+      syncGuide();
       Study.syncHome();
       if (!next) state.selectedBatchIds.clear();
       document.getElementById('btnBatchMode')?.classList.toggle('active', next);
@@ -10338,7 +10711,7 @@
         ? `${firstObj.parsed_title.slice(0, 20)} 等 ${ids.length} 条综合研报`
         : `跨源精选 ${ids.length} 条综合决策研报`;
       const topic = await openInputDialog({
-        title: `📑 用已选 ${ids.length} 条情报合成跨源决策研报`,
+        title: `📑 用已选 ${ids.length} 条情报合成综合研报`,
         placeholder: '输入研报主题...',
         defaultValue: defaultTopic,
         confirmText: '⚡ 开始合成',
@@ -10688,10 +11061,6 @@
       generateDigest2(event) { generateDigest('weekly') },
       createManualTodo(event) { createManualTodo() },
       loadUsage(event) { loadUsage() },
-      applyPreset(event) { applyPreset('deepseek') },
-      applyPreset2(event) { applyPreset('qwen') },
-      applyPreset3(event) { applyPreset('gemini') },
-      applyPreset4(event) { applyPreset('openai') },
       applyAsrPreset(event) { applyAsrPreset('siliconflow') },
       applyAsrPreset2(event) { applyAsrPreset('openai') },
       testConn(event) { testConn('llm_text') },

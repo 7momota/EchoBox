@@ -162,3 +162,40 @@
 .todo-tail .todo-keep {background:var(--primary-soft); color:var(--primary); border:none; min-height:36px; padding:5px 12px; border-radius:18px}
 .todo-record .todo-actions {justify-content:flex-end; margin-top:12px; gap:8px}
 .todo-actions .btn {min-height:42px; padding-inline:12px; font-size:13px}
+
+#gatePairInput {width:100%;font-size:18px;letter-spacing:.14em;padding:13px 16px}
+#gateMethod {width:100%;color:var(--primary);background:none;border:0;margin-top:8px}
+.gate-help {margin-top:12px;color:var(--text-soft);font-size:13px;line-height:1.65;overflow-wrap:anywhere}
+.gate-help p {margin:6px 0 0}
+summary {cursor:pointer}
+#onboardingGuide {background:var(--study-tint);color:var(--study-ink)}
+#onboardingGuide .sub {margin:6px 0 14px;line-height:1.65}
+#settingsOverview {font-size:13px;color:var(--text-soft);padding:8px 4px 16px;gap:10px}
+#deviceStatus {margin-right:auto}
+#tab-settings .card {margin-bottom:12px;overflow-wrap:anywhere}
+#tab-settings .card-title {margin-bottom:10px}
+#deviceSettings, #modelSettings, #themeOptions {scroll-margin-top:84px}
+.pair-actions {justify-content:space-between;margin-bottom:12px}
+#modelPresets {margin:12px 0;gap:6px}
+#modelPresets [aria-pressed=true] {background:var(--study-tint);color:var(--study-ink);border-color:currentColor}
+.key-row {margin:6px 0 15px}
+.key-row .input {flex:1;min-width:110px}
+.settings-fold > summary, .model-options > summary {display:flex;align-items:center;gap:8px;font-weight:500;font-size:14px}
+.settings-fold > summary::-webkit-details-marker, .model-options > summary::-webkit-details-marker {display:none}
+.settings-fold > summary::after, .model-options > summary::after {
+  content:'';flex:none;width:7px;height:7px;margin:0 3px 3px;
+  border:solid var(--muted);border-width:0 1.5px 1.5px 0;transform:rotate(45deg)
+}
+.settings-fold[open] > summary::after, .model-options[open] > summary::after {transform:rotate(225deg);margin:3px 3px 0}
+.settings-fold[open] > summary, .model-options[open] > summary {margin-bottom:16px}
+.settings-fold .badge {margin-left:auto;background:var(--study-tint);color:var(--study-ink);font-weight:500}
+.model-options > summary {color:var(--primary);font-size:13px}
+@media (max-width:540px) {
+  #deviceStatus {margin-right:auto;color:var(--primary);background:var(--study-tint);padding:2px 9px;border-radius:14px}
+  .graph-hud > .graph-stat-chip {display:none}
+  #onboardingGuide .row .btn {width:100%;justify-content:flex-start}
+  #tab-settings .card {padding:15px}
+  #tab-settings .row {gap:7px}
+  #tab-settings .btn-xs {padding:7px 10px}
+  .settings-fold > summary {font-size:13px;gap:4px}
+}

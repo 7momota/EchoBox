@@ -13,6 +13,7 @@ from typing import Any
 
 import aiosqlite
 
+from app.core.read_cache import cached_read
 from app.core.db import Database
 from app.core.tz import get_local_tz
 from app.models.domain import new_id
@@ -190,6 +191,7 @@ class InquiryService:
             await conn.commit()
         return {"id": body.id}
 
+    @cached_read(1, clock=lambda s: s._now().replace(second=0, microsecond=0))
     async def overview(self) -> list[dict]:
         now = _stamp(self._now())
         async with self.db.connect() as conn:

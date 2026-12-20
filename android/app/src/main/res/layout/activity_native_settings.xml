@@ -27,7 +27,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="🔐 EchoBox 客户端原生设置"
+                android:text="EchoBox 设置"
                 android:textSize="18sp"
                 android:textStyle="bold" />
         </LinearLayout>
@@ -37,7 +37,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="14dp"
-            android:text="🌐 多服务器加密配置（EncryptedSharedPreferences）"
+            android:text="1. 填写服务器 HTTPS 地址"
             android:textSize="15sp"
             android:textStyle="bold" />
 
@@ -45,32 +45,67 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="支持配置多台自托管 EchoBox（如公网 IP、域名 HTTPS、局域网地址），换地址无需重编译 APK。"
+            android:text="与电脑或网页使用同一地址。"
             android:textColor="#64748B"
             android:textSize="12.5sp" />
-
-        <LinearLayout
-            android:id="@+id/serverListContainer"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:orientation="vertical" />
-
-        <EditText
-            android:id="@+id/etServerName"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:hint="服务器名称（如：阿里云 ECS / 家里 NAS）"
-            android:inputType="text" />
 
         <EditText
             android:id="@+id/etServerUrl"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:hint="HTTPS 服务器地址（如 https://example.invalid:8000）"
+            android:hint="https://echobox.example.com"
+            android:imeOptions="actionNext"
+            android:nextFocusForward="@id/etPairCode"
             android:inputType="textUri" />
+
+        <!-- One-time 8-char Pairing Code Login -->
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="2. 用 8 位配对码一键登录"
+            android:textSize="13.5sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:text="在主设备打开「设置 → 生成配对码」，3 分钟内输入。"
+            android:textColor="#64748B"
+            android:textSize="12sp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:orientation="horizontal">
+
+            <EditText
+                android:id="@+id/etPairCode"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:hint="K7M9-P2QX"
+                android:imeOptions="actionDone"
+                android:inputType="textCapCharacters|textNoSuggestions"
+                android:maxLength="12" />
+
+            <Button
+                android:id="@+id/btnClaimPairCode"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:text="配对登录" />
+        </LinearLayout>
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="或手动填写 ACCESS_TOKEN"
+            android:textStyle="bold" />
 
         <EditText
             android:id="@+id/etServerToken"
@@ -91,7 +126,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="保存并切换此服务器" />
+                android:text="保存并连接" />
 
             <Button
                 android:id="@+id/btnTestServer"
@@ -102,46 +137,20 @@
                 android:text="测试连通" />
         </LinearLayout>
 
-        <!-- One-time 8-char Pairing Code Login -->
-        <TextView
+        <EditText
+            android:id="@+id/etServerName"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:text="🔗 免输长密钥：用电脑 / 网页生成的 8 位配对码一键获取"
-            android:textSize="13.5sp"
-            android:textStyle="bold" />
-
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:text="在电脑或网页进入「设置 → 绑定电脑 / 新设备 → 生成配对码」，填好上方 HTTPS 地址和下方 8 位短码即可自动加密保存密钥并登录。"
-            android:textColor="#64748B"
-            android:textSize="12sp" />
+            android:layout_marginTop="10dp"
+            android:hint="服务器名称（可选）"
+            android:inputType="text" />
 
         <LinearLayout
+            android:id="@+id/serverListContainer"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:orientation="horizontal">
-
-            <EditText
-                android:id="@+id/etPairCode"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:hint="8 位配对码（如 K7M9-P2QX）"
-                android:inputType="textCapCharacters"
-                android:maxLength="12" />
-
-            <Button
-                android:id="@+id/btnClaimPairCode"
-                style="@style/Widget.MaterialComponents.Button.OutlinedButton"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
-                android:text="配对登录" />
-        </LinearLayout>
+            android:layout_marginTop="10dp"
+            android:orientation="vertical" />
 
         <!-- Biometric Lock -->
         <View

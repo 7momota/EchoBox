@@ -54,7 +54,7 @@ async def seed(app):
 def measure(page, url):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
-    page.add_init_script("localStorage.setItem('echobox_access_token', 'test-perf-only')")
+    page.add_init_script("sessionStorage.setItem('echobox_access_token', 'test-perf-only')")
     page.goto(url, wait_until="domcontentloaded")
     # Wait through the DevTools driver, without granting unsafe-eval to the page.
     for _ in range(160):
@@ -92,7 +92,7 @@ def measure(page, url):
     assert not errors, errors
 
 
-def benchmark():
+def benchmark(run=measure):
     with tempfile.TemporaryDirectory() as folder, socket.socket() as sock:
         app = create_app(Settings(
             _env_file=None, data_dir=folder, access_token="test-perf-only",
@@ -127,7 +127,7 @@ def benchmark():
                     cdp = page.context.new_cdp_session(page)
                     cdp.send("Emulation.setCPUThrottlingRate", {"rate": 4})
                     print("Browser", browser.version)
-                    measure(page, f"http://127.0.0.1:{port}/")
+                    run(page, f"http://127.0.0.1:{port}/")
                 finally:
                     browser.close()
         finally:

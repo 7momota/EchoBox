@@ -393,3 +393,19 @@ html, body {
   text-transform: uppercase;
   text-align: center;
 }
+
+.optional-name { margin-top: 14px; color: var(--muted); font-size: 13px; }
+.optional-name summary { cursor: pointer; }
+.optional-name input { margin-top: 8px; }
+.local-hint:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 14px;
+  padding: 14px 18px;
+  background: rgba(66, 133, 244, .1);
+  border-radius: 16px;
+  font-size: 14px;
+}

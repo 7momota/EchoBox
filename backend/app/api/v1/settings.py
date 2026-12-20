@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
 
+from app.api.conditional import ConditionalRoute
 from app.api.deps import AppContainer, get_container
 from app.core.devices import issue_device, rate_limit
 from app.core.http_client import get_http_pool_stats
@@ -31,6 +32,7 @@ from app.models.schemas import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(
+    route_class=ConditionalRoute,
     prefix="/settings",
     tags=["5. 系统设置（API Key / Cookie / 提示词）"],
 )

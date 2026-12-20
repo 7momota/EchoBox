@@ -146,6 +146,11 @@ fn get_app_state(state: State<'_, AppState>) -> DesktopStateDto {
 }
 
 #[tauri::command]
+async fn probe_local_server() -> Option<String> {
+    api::probe_local_server().await
+}
+
+#[tauri::command]
 async fn test_server_connection(
     url: String,
     token: String,
@@ -317,6 +322,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_app_state,
+            probe_local_server,
             test_server_connection,
             save_and_connect_server,
             pair_and_connect_server,

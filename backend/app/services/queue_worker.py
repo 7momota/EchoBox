@@ -15,11 +15,11 @@ from app.core.config import Settings
 from app.core.db import Database
 from app.core.events import EventBus
 from app.models.domain import ItemStatus, ParsedContent, utc_now_iso
-from app.models.schemas import QualityAuditOutput, SummaryOutput
+from app.models.schemas import NoteHighlightBlock, QualityAuditOutput, SummaryOutput
 from app.parsers.base import ParseInput, ParserContext
 from app.parsers.media_utils import load_gallery_attachments
 from app.parsers.registry import ParserRegistry
-from app.services.llm_service import LLMService, summary_to_search_text
+from app.services.llm_service import LLMService, MissingModelKey, summary_to_search_text
 from app.services.settings_service import SettingsService
 from app.services.todo_service import reconcile_suggestions
 
@@ -499,25 +499,37 @@ class QueueWorker:
             for stale in (old_gallery | {old_media_path, old_thumb_path, old_snapshot_path}) - retained:
                 self._safe_unlink(job.item_id, stale)
 
-        # Step 3: Stage-1 LLM structured block summary
-        self._emit_stage(job.item_id, "summarizing", "阶段 1：AI 结构化提炼与要点拆解")
-        summary, used_fallback = await self.llm_service.summarize_item(parsed, item_id=job.item_id)
-        if used_fallback and not degraded_reason:
-            degraded_reason = "llm_json_fallback"
-
-        # Step 4: Stage-2 independent critical reviewer & risk audit (graceful fallback if unavailable)
-        self._emit_stage(job.item_id, "auditing", "阶段 2：AI 鉴真核查、批判审视与风控")
+        # New textual captures are usable without a model. Keep retry failures,
+        # prior summaries and media requiring recognition distinct from this path.
         audit: QualityAuditOutput | None = None
+        local_only = False
+        self._emit_stage(job.item_id, "summarizing", "整理收藏")
         try:
-            audit = await self.llm_service.audit_item_quality(
-                parsed,
-                summary,
-                raw_url=row["raw_url"],
-                user_note=row["user_note"],
-                item_id=job.item_id,
+            summary, used_fallback = await self.llm_service.summarize_item(parsed, item_id=job.item_id)
+        except MissingModelKey:
+            text = parsed.content.strip()
+            if not text or parsed.source_type == "image" or row["summary_blocks_json"]:
+                raise
+            local_only = used_fallback = True
+            summary = SummaryOutput(
+                title=parsed.title,
+                tldr=text[:160],
+                blocks=[NoteHighlightBlock(title="原文摘录", content=text[:1200])],
             )
-        except Exception as audit_exc:
-            logger.warning("Stage-2 quality audit skipped for item %s: %s", job.item_id, type(audit_exc).__name__)
+        else:
+            if used_fallback and not degraded_reason:
+                degraded_reason = "llm_json_fallback"
+            self._emit_stage(job.item_id, "auditing", "核对内容与风险")
+            try:
+                audit = await self.llm_service.audit_item_quality(
+                    parsed,
+                    summary,
+                    raw_url=row["raw_url"],
+                    user_note=row["user_note"],
+                    item_id=job.item_id,
+                )
+            except Exception as audit_exc:
+                logger.warning("Stage-2 quality audit skipped for item %s: %s", job.item_id, type(audit_exc).__name__)
 
         final_status = ItemStatus.DEGRADED if degraded_reason else ItemStatus.COMPLETED
         now = utc_now_iso()
@@ -525,7 +537,7 @@ class QueueWorker:
         tags_json = json.dumps(summary.tags, ensure_ascii=False)
 
         # Pre-tokenize FTS segments off-thread BEFORE acquiring SQLite WAL write lock
-        base_search_text = summary_to_search_text(summary)
+        base_search_text = parsed.content if local_only else summary_to_search_text(summary)
         fts_title = summary.title or parsed.title
         fts_tags = " ".join([summary.category, *summary.tags])
         note_hint = row["user_note"] or ""

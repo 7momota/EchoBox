@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import hashlib
 import logging
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
 
+from app.api.conditional import ConditionalRoute
 from app.api.deps import AppContainer, get_container
 from app.core.security import require_access_token
 from app.models.schemas import (
@@ -29,6 +29,7 @@ from app.models.schemas import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(
+    route_class=ConditionalRoute,
     prefix="/items",
     tags=["2. 情报收件箱（查看/搜索/重试）"],
     dependencies=[Depends(require_access_token)],
@@ -78,19 +79,9 @@ async def list_items(
     summary="获取活跃收藏的分类与标签聚合统计（用于标签/分类快速浏览）",
 )
 async def get_item_facets(
-    request: Request,
-    response: Response,
     container: AppContainer = Depends(get_container),
-) -> ItemFacetsResponse | Response:
-    # The same in-process version can recur after a restart or across workers.
-    facets = await container.item_service.get_facets()
-    digest = hashlib.sha256(facets.model_dump_json().encode()).hexdigest()[:24]
-    etag = f'W/"facets-{digest}"'
-    if request.headers.get("if-none-match") == etag:
-        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"ETag": etag, "Cache-Control": "private, no-cache"})
-    response.headers["ETag"] = etag
-    response.headers["Cache-Control"] = "private, no-cache"
-    return facets
+) -> ItemFacetsResponse:
+    return await container.item_service.get_facets()
 
 
 @router.get(

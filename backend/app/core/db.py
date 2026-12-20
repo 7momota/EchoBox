@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 import sys
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
@@ -488,6 +489,23 @@ class Database:
         self._pool_loop: asyncio.AbstractEventLoop | None = None
         self._pool_enabled: bool = False
         self.data_version: int = 1
+        self._observer: aiosqlite.Connection | None = None
+        self._observer_lock: asyncio.Lock | None = None
+        self.read_cache: dict[str, OrderedDict[tuple, bytes]] = {}
+
+    async def read_stamp(self) -> tuple[int, ...] | None:
+        # PRAGMA data_version is comparable only on the SAME connection.
+        # This connection never writes or holds an open read transaction.
+        lock = self._observer_lock
+        if self._observer is None or lock is None:
+            return None
+        async with lock:
+            if self._observer is None:
+                return None
+            rows = await self._observer.execute_fetchall(
+                "SELECT revision, data_version FROM feed_state, pragma_data_version WHERE id = 1"
+            )
+            return (*rows[0], self.data_version)
 
     def bump_version(self) -> int:
         """Increment monotonic mutation version to invalidate derived read caches & weak ETags."""
@@ -572,6 +590,21 @@ class Database:
                 "ON item_entities(entity_key, item_id, entity_name, entity_type)"
             )
 
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_items_active_quality "
+                "ON items(is_archived, status, quality_level, created_at DESC, quality_override)"
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_study_notes ON study_reviews(seq DESC) WHERE reflection != ''"
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_todo_order "
+                "ON todos(is_completed, (due_date IS NULL), due_date, created_at DESC)"
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_usage_summary "
+                "ON token_usage(operation, model, created_at, prompt_tokens, completion_tokens, total_tokens)"
+            )
             # The index and its migration marker must commit together, including on retry.
             marker = await conn.execute("SELECT tags_indexed FROM feed_state WHERE id = 1")
             if not (await marker.fetchone())[0]:
@@ -672,6 +705,11 @@ class Database:
                 logger.info("Repaired %d misaligned search rows", misaligned)
             await conn.commit()
 
+        if self._pool_enabled and self._observer is None:
+            self._observer_lock = asyncio.Lock()
+            self._observer = await self._open_tuned_connection()
+            await self._observer.execute("PRAGMA query_only = ON")
+
     async def optimize_db(self) -> dict[str, int | str]:
         """Run PRAGMA optimize + WAL checkpoint(TRUNCATE) and return compact DB diagnostics."""
         async with self.connect() as conn:
@@ -717,6 +755,18 @@ class Database:
         """Optimize query planner stats and close all pooled SQLite connections cleanly."""
         self._pool_enabled = False
         conns = list(self._pool)
+        if self._observer is not None:
+            lock = self._observer_lock
+            if lock is not None:
+                async with lock:
+                    if self._observer is not None:
+                        await self._observer.close()
+                        self._observer = None
+            else:
+                await self._observer.close()
+                self._observer = None
+        self._observer_lock = None
+        self.read_cache.clear()
         self._pool.clear()
         self._pool_loop = None
         for idx, conn in enumerate(conns):

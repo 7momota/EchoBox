@@ -12,6 +12,7 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from app.core.config import Settings
+from app.core.read_cache import cached_read
 from app.core.db import Database
 from app.core.tz import get_local_tz as get_tz
 from app.models.domain import ItemStatus, new_id, utc_now_iso
@@ -518,6 +519,7 @@ class DigestService:
 
         return await self.get_detail(digest_id)
 
+    @cached_read(8)
     async def list_digests(self, digest_type: str | None = None, limit: int = 30) -> list[DigestListItem]:
         where = "WHERE digest_type = ?" if digest_type in ("daily", "weekly") else ""
         params = [digest_type, limit] if where else [limit]

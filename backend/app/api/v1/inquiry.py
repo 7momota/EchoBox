@@ -4,13 +4,14 @@ from contextlib import contextmanager
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
+from app.api.conditional import ConditionalRoute
 from app.api.deps import AppContainer, get_container
 from app.core.security import require_access_token
 from app.models.inquiry import Challenge, CreateInquiry, MarkSource, PauseInquiry, SaveJudgment
 from app.models.study import ItemId, ReviewId
 from app.services.inquiry_service import InquiryConflict
 
-router = APIRouter(prefix="/inquiries", tags=["长期问题与证据"], dependencies=[Depends(require_access_token)])
+router = APIRouter(route_class=ConditionalRoute, prefix="/inquiries", tags=["长期问题与证据"], dependencies=[Depends(require_access_token)])
 
 
 @contextmanager

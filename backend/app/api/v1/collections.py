@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response, status
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 
+from app.api.conditional import ConditionalRoute
 from app.api.deps import AppContainer, get_container
 from app.core.security import require_access_token
 from app.models.schemas import (
@@ -16,6 +17,7 @@ from app.models.schemas import (
 )
 
 router = APIRouter(
+    route_class=ConditionalRoute,
     prefix="/collections",
     tags=["2. 情报收件箱（查看/搜索/重试）"],
 )
