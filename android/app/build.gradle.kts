@@ -11,8 +11,8 @@ android {
         applicationId = "com.echobox.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 8
-        versionName = "4.4.1"
+        versionCode = 9
+        versionName = "4.4.2"
 
         vectorDrawables.useSupportLibrary = true
     }
