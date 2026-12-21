@@ -163,7 +163,17 @@ class EchoBoxJsBridge(
     @JavascriptInterface
     fun checkAppUpdate() {
         if (!activity.canUseNativeBridge()) return
-        activity.checkSelfHostedOta(manual = true)
+        activity.runOnUiThread {
+            if (activity.canUseNativeBridge()) activity.checkSelfHostedOta(manual = true)
+        }
+    }
+
+    @JavascriptInterface
+    fun checkAppUpdateSilent() {
+        if (!activity.canUseNativeBridge()) return
+        activity.runOnUiThread {
+            if (activity.canUseNativeBridge()) activity.checkSelfHostedOta(manual = false)
+        }
     }
 
     @JavascriptInterface

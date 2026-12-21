@@ -87,6 +87,9 @@ class MainActivity : AppCompatActivity() {
     private var refreshingShots = false
     private var initialLoad = true
     private var pendingOtaCheck = false
+    @Volatile private var lastAutoOtaCheckMs: Long = 0L
+    private var lastPromptedOtaCode: Int = 0
+    private var otaDialogShowing: Boolean = false
     @Volatile private var activeProfile: com.echobox.app.data.ServerProfile? = null
     private var pendingTab: String? = null
     private var pendingItemId: String? = null
@@ -195,6 +198,8 @@ class MainActivity : AppCompatActivity() {
             dispatchPendingDeepLinks()
         }
         checkPendingOta()
+        // A biometric unlock may complete after onStart.
+        checkAutoOtaThrottled()
     }
 
     private fun checkPendingOta() {
@@ -210,6 +215,7 @@ class MainActivity : AppCompatActivity() {
             unlockOnReturn = false
             if (store.biometricLockEnabled) showBiometricPrompt() else unlockAndLoad()
         }
+        if (isUnlocked && !initialLoad) checkAutoOtaThrottled()
     }
 
     fun canUseNativeBridge(): Boolean =
@@ -788,6 +794,10 @@ class MainActivity : AppCompatActivity() {
         cookieLauncher.launch(intent)
     }
 
+    private fun checkAutoOtaThrottled(nowMs: Long = System.currentTimeMillis()) {
+        if (OtaThrottle.due(lastAutoOtaCheckMs, nowMs)) checkSelfHostedOta(manual = false)
+    }
+
     fun checkSelfHostedOta(manual: Boolean) {
         if (!isUnlocked) {
             pendingOtaCheck = pendingOtaCheck || manual
@@ -802,6 +812,7 @@ class MainActivity : AppCompatActivity() {
             if (manual) Toast.makeText(this, "请先登录再检查更新", Toast.LENGTH_SHORT).show()
             return
         }
+        if (!manual) lastAutoOtaCheckMs = System.currentTimeMillis()
         lifecycleScope.launch(Dispatchers.IO) {
             val info = api.checkOtaVersion(BuildConfig.VERSION_CODE)
             withContext(Dispatchers.Main) {
@@ -814,7 +825,9 @@ class MainActivity : AppCompatActivity() {
                     return@withContext
                 }
                 if (info.hasRelease && info.hasUpdate) {
-                    showOtaDialog(info)
+                    if (OtaThrottle.shouldPrompt(manual, info.versionCode, lastPromptedOtaCode, otaDialogShowing)) {
+                        showOtaDialog(info)
+                    }
                 } else if (manual) {
                     Toast.makeText(this@MainActivity, "当前已是最新版本 (v${BuildConfig.VERSION_NAME})", Toast.LENGTH_SHORT).show()
                 }
@@ -824,12 +837,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun showOtaDialog(info: OtaReleaseInfo) {
         if (!isUnlocked || isFinishing || isDestroyed || info.serverId != store.getActiveServer().id) return
+        lastPromptedOtaCode = maxOf(lastPromptedOtaCode, info.versionCode)
+        otaDialogShowing = true
         val sizeMb = String.format("%.1f MB", info.sizeBytes / 1048576.0)
         val msg = "发现新版 EchoBox v${info.versionName}（$sizeMb）\n\n${info.changelog.ifBlank { "包含最新稳定性与功能优化。" }}"
         AlertDialog.Builder(this)
             .setTitle("🚀 发现新版本")
             .setMessage(msg)
             .setCancelable(!info.forceUpdate)
+            .setOnDismissListener { otaDialogShowing = false }
             .setPositiveButton("立即下载安装") { _, _ -> downloadAndInstallOta(info) }
             .apply { if (!info.forceUpdate) setNegativeButton("稍后再说", null) }
             .show()

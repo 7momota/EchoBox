@@ -94,6 +94,8 @@ def verify(browser, url, screens, db_path, width=390, height=844):
       window.EchoBoxNative = {
         isNative: () => true, setThemeMode: () => {}, openNativeSettings: () => {},
         checkAppUpdate: () => window.updateChecked = true,
+        getAppInfo: () => JSON.stringify({versionCode:9}),
+        checkAppUpdateSilent: () => window.silentChecks = (window.silentChecks || 0) + 1,
         readSummary: (text,id) => window.spoken = [text,id],
         stopReading: () => window.stopped = true,
         cacheOfflineSnapshot: () => {}, readOfflineSnapshot: () => null,
@@ -131,6 +133,56 @@ def verify(browser, url, screens, db_path, width=390, height=844):
         page.evaluate("t => window.EchoBoxWeb.applyNativeAuth(t)", TOKEN)
         wait("state.total === 6 && document.querySelector('#studyCaption').innerText.includes('精选')")
         capture("home")
+        if width == 390:
+            wait("state.sseConnected")
+            # The production uploader replaces the metadata directly, outside the API.
+            meta = db_path.parent / "releases" / "latest.json"
+            tmp = meta.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"version_code": 10, "version_name": "4.4.3"}), encoding="utf-8")
+            tmp.replace(meta)
+            wait("window.silentChecks === 1 && state.lastNotifiedApkCode === 10")
+            assert page.evaluate("""async () => {
+              healthRequest = null;
+              await checkSoftUiUpdate(true);
+              maybeTriggerNativeOta(9);
+              return window.silentChecks === 1 && !window.updateChecked;
+            }""")
+            assert page.evaluate("""async () => {
+              const original = window.fetch, size = state.pageSize, calls = [];
+              window.fetch = async (...args) => {
+                const response = await original(...args);
+                const url = new URL(response.url);
+                if (url.pathname === '/api/v1/items') calls.push(url.searchParams.get('page') + ':' + response.status);
+                if (url.pathname === '/api/v1/items/cards') calls.push('cards');
+                return response;
+              };
+              try {
+                state.pageSize = 2;
+                await loadFeed();
+                await loadFeed(true);
+                await loadFeed(true);
+                const list = document.getElementById('feedList'), last = list.children[5];
+                last.focus({preventScroll:true});
+                calls.length = 0;
+                await loadFeed(false, {isPoll:true});
+                if (calls.join() !== '1:304' || state.loadedItems.length !== 6 || last !== list.children[5]) return false;
+                state.liveDirtyIds.add(state.loadedItems[5].id);
+                await flushLiveRefresh();
+                if (calls.join() !== '1:304,cards') return false;
+                state.loadedItems = state.loadedItems.toReversed();
+                renderFeedItemsList();
+                if (document.activeElement !== last || list.firstElementChild !== last) return false;
+                calls.length = 0;
+                etags.clear();
+                state.total++;
+                await loadFeed(false, {isPoll:true});
+                return calls.length === 3 && state.total === 6 && state.loadedItems.length === 6;
+              } finally {
+                window.fetch = original;
+                state.pageSize = size;
+                await loadFeed();
+              }
+            }""")
         # Preserve card identity for a live text edit, safely display literal text,
         # then verify pagination, trimming, order changes and a failed load-more retry.
         assert page.evaluate("""() => {
@@ -426,7 +478,9 @@ def verify(browser, url, screens, db_path, width=390, height=844):
         }""")
         assert page.evaluate("""!document.querySelector('#cfgTextKey').value && !document.querySelector('#cfgBiliCookie').value &&
                 !document.querySelector('#ingestNote').value && !state.selectedFile && !state.graphData &&
-                !state.nativeScreenshots.length && !state.lightboxImages.length""")
+                !state.nativeScreenshots.length && !state.lightboxImages.length && !state.lastNotifiedApkCode &&
+                [state.detailCache, state.detailPrefetching, state.digestCache, state.dossierCache].every(c => !c.size) &&
+                !document.getElementById('feedList').childNodes.length""")
         assert page.evaluate("!document.querySelector('#pairCodeText').textContent && !document.querySelector('#pairedDevices').textContent")
         assert page.evaluate("!state.token && !document.querySelector('#studyBody').innerText && !document.querySelector('#iqBody').innerText")
         assert not errors, errors

@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from fastapi.responses import StreamingResponse
 
 from app.api.conditional import ConditionalRoute
+from app.api.v1.app_ota import get_latest_apk_code
 from app.core.events import SubscriberLimitError
 from app.api.deps import AppContainer, get_container
 from app.core.devices import device_active
@@ -262,7 +263,7 @@ async def stream_events(
     container: AppContainer = Depends(get_container),
 ) -> StreamingResponse:
     # Reserve before sending headers, without an await between check and add.
-    events = container.event_bus.subscribe()
+    events = container.event_bus.subscribe(latest_apk_code=get_latest_apk_code(container.settings.releases_path))
     try:
         hello = await anext(events)
     except SubscriberLimitError as exc:

@@ -1,0 +1,1190 @@
+    // ==================== V4.0 Intel Hub Controller ====================
+    function pauseGraphSimulation() {
+      if (typeof _graphSim !== 'undefined' && _graphSim.rafId) {
+        cancelAnimationFrame(_graphSim.rafId);
+        _graphSim.rafId = null;
+      }
+    }
+
+    function switchIntelSub(sub, forceLoad = false) {
+      const valid = ['graph', 'dossiers', 'radar', 'analytics', 'rules'];
+      const target = valid.includes(sub) ? sub : 'graph';
+      state.intelSub = target;
+      cancelReads(target);
+      subSections.forEach(el => el.classList.toggle('hidden', el.id !== 'intel-sub-' + target));
+      if (target !== 'graph') pauseGraphSimulation();
+      else if (state.graphData) {
+        _graphSim.rect = null;
+        scheduleGraphDraw();
+      }
+      updateWorkspaceHeader();
+      if (!state.collections.length) loadCollections();
+      if (forceLoad) intents.clear();
+      const loaders = {graph:loadKnowledgeGraph, dossiers:loadDossiers, radar:loadRadar,
+                       analytics:loadAnalytics, rules:loadRules};
+      loaders[target]();
+    }
+
+    // ---- 1. Interactive Force-Directed Canvas Knowledge Graph ----
+    const _graphSim = {
+      nodes: [],
+      edges: [],
+      adj: new Map(),
+      nodeById: new Map(),
+      physics: null,
+      rect: null,
+      camX: 0,
+      camY: 0,
+      scale: 1,
+      rafId: null,
+      ticks: 0,
+      maxTicks: 90,
+      viewW: 0,
+      viewH: 0,
+      draggingNode: null,
+      panning: false,
+      panStartX: 0,
+      panStartY: 0,
+      camStartX: 0,
+      camStartY: 0,
+      hoverId: null,
+      bound: false,
+    };
+
+    const _GRAPH_SRC_COLORS = {
+      bilibili: '#e52592', heybox: '#5f6368', douyin: '#1a73e8', xiaohongshu: '#ea4335',
+      zhihu: '#4285f4', youtube: '#d93025', x: '#80868b', voice: '#12b5cb',
+      github: '#24c1e0', document: '#fbbc04', image: '#34a853', text: '#a142f4', web: '#4285f4',
+    };
+
+    function resetGraphCamera() {
+      _graphSim.camX = 0;
+      _graphSim.camY = 0;
+      _graphSim.scale = 1;
+      scheduleGraphDraw();
+    }
+
+    function redrawGraphIfActive() {
+      if (state.tab === 'intel' && state.intelSub === 'graph' && _graphSim.nodes.length) {
+        scheduleGraphDraw();
+      }
+    }
+
+    function focusGraphNodeById(nodeId) {
+      const n = _graphSim.nodeById.get(nodeId);
+      if (!n) return;
+      state.graphSelectedId = n.id;
+      _graphSim.camX = -n.x * _graphSim.scale;
+      _graphSim.camY = -n.y * _graphSim.scale;
+      scheduleGraphDraw();
+      inspectGraphNode(n);
+    }
+
+    function graphPath() {
+      const isMobile = matchMedia('(max-width:820px)').matches;
+      const params = new URLSearchParams({ max_items: isMobile ? '45' : '80' });
+      const src = document.getElementById('graphSourceFilter')?.value || '';
+      const col = document.getElementById('graphCollectionFilter')?.value || '';
+      const sharedOnlyEl = document.getElementById('graphSharedOnly');
+      const sharedOnly = Boolean(sharedOnlyEl?.checked);
+      if (src) params.set('source_type', src);
+      if (col) params.set('collection_id', col);
+      const minDeg = (sharedOnly || (isMobile && !src && !col)) ? '2' : '1';
+      params.set('min_entity_degree', minDeg);
+
+      return '/api/v1/intelligence/graph?' + params.toString();
+    }
+
+    async function loadKnowledgeGraph() {
+      const hud = document.getElementById('graphTelemetryHud');
+      const hubsEl = document.getElementById('graphHubsStrip');
+      try {
+        const path = graphPath();
+        const data = await tabRead(path, 'graph');
+        if (path !== graphPath() || unchanged('KnowledgeGraph', data)) return;
+        state.graphData = data;
+        const sm = data.summary || {};
+        if (hud) {
+          hud.innerHTML = `
+            <span class="graph-stat-chip">节点 ${Number(sm.total_nodes || 0)} (${Number(sm.item_nodes || 0)} 情报 · ${Number(sm.entity_nodes || 0)} 实体)</span>
+            <span class="graph-stat-chip">连线 ${Number(sm.total_edges || 0)}</span>
+            <span class="graph-stat-chip">密度 ${Number(sm.density || 0).toFixed(3)}</span>
+          `;
+        }
+        if (hubsEl) {
+          const hubs = sm.top_hubs || [];
+          hubsEl.innerHTML = hubs.length
+            ? '<span class="sub" style="flex-shrink:0;">🔥 核心枢纽实体：</span>' + hubs.map(h =>
+                `<button class="pill" data-action="focus-graph-entity" data-key="${esc(h.key)}">◆ ${esc(h.name)} (${Number(h.count || 0)})</button>`
+              ).join('')
+            : '<span class="sub">当前筛选范围内暂无实体枢纽，试试取消「仅看跨条共享实体」或收藏更多内容</span>';
+        }
+        setupForceGraphSimulation(data);
+      } catch (e) {
+        if (e.name === 'AbortError' || !state.token || signatures.has('KnowledgeGraph')) return;
+
+        if (hud) hud.innerHTML = `<span class="graph-stat-chip">加载失败：${esc(e.message)}</span>`;
+      }
+    }
+
+    function setupForceGraphSimulation(data) {
+      pauseGraphSimulation();
+      const isMobile = window.innerWidth <= 820;
+      const nodesRaw = data.nodes || [];
+      const edgesRaw = data.edges || [];
+      const nCount = nodesRaw.length;
+      const radiusBase = Math.max(105, Math.min(240, nCount * 3.1));
+      const nodes = nodesRaw.map((n, idx) => {
+        const angle = idx * 2.39996323; // Golden angle distributes consecutive hubs around the circle.
+        const ring = n.kind === 'entity' ? radiusBase * 0.52 : radiusBase * (0.78 + (idx % 3) * 0.14);
+        return {
+          ...n,
+          x: Math.cos(angle) * ring + (Math.sin(idx * 17) * 18),
+          y: Math.sin(angle) * ring + (Math.cos(idx * 13) * 18),
+          vx: 0,
+          vy: 0,
+          r: n.kind === 'entity' ? Math.min(18, 7 + Math.sqrt(n.degree || 1) * 3.2) : (n.quality_level === 'high' ? 8.5 : 6.5),
+        };
+      });
+      const nodeMap = new Map(nodes.map(n => [n.id, n]));
+      const adj = new Map();
+      const edges = [];
+      edgesRaw.forEach(e => {
+        const s = nodeMap.get(e.source);
+        const t = nodeMap.get(e.target);
+        if (!s || !t) return;
+        edges.push({ ...e, s, t });
+        if (!adj.has(s.id)) adj.set(s.id, new Set());
+        if (!adj.has(t.id)) adj.set(t.id, new Set());
+        adj.get(s.id).add(t.id);
+        adj.get(t.id).add(s.id);
+      });
+      _graphSim.nodes = nodes;
+      _graphSim.nodeById = nodeMap;
+      _graphSim.draggingNode = null;
+      _graphSim.panning = false;
+      _graphSim.hoverId = null;
+      _graphSim.edges = edges;
+      _graphSim.adj = adj;
+      _graphSim.camX = 0;
+      _graphSim.camY = 0;
+      _graphSim.scale = isMobile ? 0.88 : 1;
+      _graphSim.ticks = 0;
+      _graphSim.maxTicks = isMobile ? 32 : 48;
+      _graphSim.viewW = 0;
+      _graphSim.viewH = 0;
+      state.graphSelectedId = null;
+
+      _graphSim.physics = nodes.length ? tickForceLayout() : null;
+      _graphSim.rect = null;
+      bindForceGraphEvents();
+      scheduleGraphDraw();
+    }
+
+    function scheduleGraphDraw() {
+      const sim = _graphSim;
+      if (sim.rafId || state.tab !== 'intel' || state.intelSub !== 'graph') return;
+      sim.rafId = requestAnimationFrame(() => {
+        sim.rafId = null;
+        if (state.tab !== 'intel' || state.intelSub !== 'graph') return;
+        // Paint the initial rings before doing any physics. Yield even inside
+        // one dense grid cell, retaining the loop cursors across frames.
+        if (sim.rect && sim.physics && !sim.draggingNode) {
+          const deadline = performance.now() + 3.5;
+          while (performance.now() < deadline) {
+            if (!sim.physics.next().done) continue;
+            sim.physics = ++sim.ticks < sim.maxTicks ? tickForceLayout() : null;
+            break;
+          }
+        }
+        drawForceGraph(Boolean(sim.physics));
+        if (sim.rect && sim.physics && !sim.draggingNode) scheduleGraphDraw();
+      });
+    }
+
+    function* tickForceLayout() {
+      const nodes = _graphSim.nodes;
+      const edges = _graphSim.edges;
+      const n = nodes.length;
+      if (!n) return;
+      const maxT = _graphSim.maxTicks || 90;
+      const alpha = _graphSim.draggingNode ? 0.35 : Math.max(0.04, 1 - _graphSim.ticks / maxT);
+
+      const grid = new Map(), cell = 96;
+      let work = 0;
+      for (const a of nodes) {
+        const x = Math.floor(a.x / cell), y = Math.floor(a.y / cell);
+        for (let dx = -1; dx <= 1; dx++) {
+          for (let dy = -1; dy <= 1; dy++) {
+            const nearby = grid.get((x + dx) * 65536 + y + dy);
+            if (!nearby) continue;
+            for (const b of nearby) {
+              if (++work % 32 === 0) yield;
+              const ax = a.x - b.x, ay = a.y - b.y;
+              const dist2 = ax * ax + ay * ay + 28;
+              if (dist2 > cell * cell) continue;
+              const distance = Math.sqrt(dist2);
+              const overlap = Math.max(0, a.r + b.r + 6 - distance);
+              const repulsion = a.kind === 'entity' || b.kind === 'entity' ? 1400 : 860;
+              const force = (repulsion * alpha / dist2 + overlap * 0.28) / distance;
+              a.vx += ax * force; a.vy += ay * force;
+              b.vx -= ax * force; b.vy -= ay * force;
+            }
+          }
+        }
+        const key = x * 65536 + y;
+        if (!grid.has(key)) grid.set(key, []);
+        grid.get(key).push(a);
+        yield;
+      }
+      // Spring edges
+      for (let i = 0; i < edges.length; i++) {
+        if (i % 32 === 0) yield;
+        const e = edges[i];
+        const dx = e.t.x - e.s.x;
+        const dy = e.t.y - e.s.y;
+        const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+        const targetLen = e.kind === 'co_occurs' ? 92 : 68;
+        const force = (dist - targetLen) * 0.02 * alpha;
+        const fx = (dx / dist) * force;
+        const fy = (dy / dist) * force;
+        e.s.vx += fx; e.s.vy += fy;
+        e.t.vx -= fx; e.t.vy -= fy;
+      }
+      // Center gravity + velocity damping
+      for (let i = 0; i < n; i++) {
+        if (i % 32 === 0) yield;
+        const nd = nodes[i];
+        if (nd === _graphSim.draggingNode) { nd.vx = 0; nd.vy = 0; continue; }
+        nd.vx = (nd.vx - nd.x * 0.005 * alpha) * 0.72;
+        nd.vy = (nd.vy - nd.y * 0.005 * alpha) * 0.72;
+        nd.x += Math.max(-18, Math.min(18, nd.vx));
+        nd.y += Math.max(-18, Math.min(18, nd.vy));
+      }
+    }
+
+    function drawForceGraph(isMoving = false) {
+      const canvas = document.getElementById('intelGraphCanvas');
+      if (!canvas) return;
+      if (!_graphSim.rect) {
+        const rect = canvas.getBoundingClientRect();
+        if (rect.width < 10 || rect.height < 10) return;
+        _graphSim.rect = rect;
+        _graphSim.viewW = rect.width;
+        _graphSim.viewH = rect.height;
+      }
+      const w = _graphSim.viewW;
+      const h = _graphSim.viewH;
+      const isMobile = window.innerWidth <= 820;
+      const dpr = Math.min(isMobile ? 1.5 : 2, window.devicePixelRatio || 1);
+      const cw = Math.round(w * dpr);
+      const ch = Math.round(h * dpr);
+      if (canvas.width !== cw || canvas.height !== ch) {
+        canvas.width = cw;
+        canvas.height = ch;
+      }
+      const ctx = canvas.getContext('2d');
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, w, h);
+
+      const isDark = document.documentElement.dataset.theme === 'dark';
+      const cx = w / 2 + _graphSim.camX;
+      const cy = h / 2 + _graphSim.camY;
+      const sc = _graphSim.scale;
+
+      if (!_graphSim.nodes.length) {
+        ctx.fillStyle = isDark ? '#8e918f' : '#5f6368';
+        ctx.font = '14px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('暂无图谱节点，收藏并解析情报后将自动编织知识星图', w / 2, h / 2);
+        ctx.restore();
+        return;
+      }
+
+      const focusId = state.graphSelectedId || _graphSim.hoverId;
+      const focusNbrs = focusId ? (_graphSim.adj.get(focusId) || new Set()) : null;
+
+      ctx.translate(cx, cy);
+      ctx.scale(sc, sc);
+
+      // Batched Edge Rendering (3 draw calls total instead of 800+ individual strokes -> 20x faster on mobile!)
+      const edges = _graphSim.edges;
+      ctx.lineWidth = 0.9 / sc;
+      ctx.strokeStyle = isDark
+        ? (focusId ? 'rgba(227,227,227,0.05)' : 'rgba(168,199,250,0.18)')
+        : (focusId ? 'rgba(31,31,31,0.04)' : 'rgba(31,31,31,0.12)');
+      ctx.beginPath();
+      for (let i = 0; i < edges.length; i++) {
+        const e = edges[i];
+        if (e.kind === 'co_occurs') continue;
+        if (focusId && (e.s.id === focusId || e.t.id === focusId)) continue;
+        ctx.moveTo(e.s.x, e.s.y);
+        ctx.lineTo(e.t.x, e.t.y);
+      }
+      ctx.stroke();
+
+      ctx.lineWidth = 1.25 / sc;
+      ctx.strokeStyle = isDark
+        ? (focusId ? 'rgba(155,114,203,0.07)' : 'rgba(155,114,203,0.28)')
+        : (focusId ? 'rgba(103,80,164,0.06)' : 'rgba(103,80,164,0.24)');
+      ctx.beginPath();
+      for (let i = 0; i < edges.length; i++) {
+        const e = edges[i];
+        if (e.kind !== 'co_occurs') continue;
+        if (focusId && (e.s.id === focusId || e.t.id === focusId)) continue;
+        ctx.moveTo(e.s.x, e.s.y);
+        ctx.lineTo(e.t.x, e.t.y);
+      }
+      ctx.stroke();
+
+      if (focusId) {
+        ctx.lineWidth = 1.8 / sc;
+        ctx.strokeStyle = 'rgba(66, 133, 244, 0.88)';
+        ctx.beginPath();
+        for (let i = 0; i < edges.length; i++) {
+          const e = edges[i];
+          if (e.s.id === focusId || e.t.id === focusId) {
+            ctx.moveTo(e.s.x, e.s.y);
+            ctx.lineTo(e.t.x, e.t.y);
+          }
+        }
+        ctx.stroke();
+      }
+
+      // Draw nodes
+      const labels = [];
+      const fontSize = Math.max(10, Math.min(13, 11.5 / Math.sqrt(sc)));
+      ctx.textAlign = 'center';
+      for (let i = 0; i < _graphSim.nodes.length; i++) {
+        const nd = _graphSim.nodes[i];
+        const isSel = nd.id === focusId;
+        const isNbr = focusNbrs && focusNbrs.has(nd.id);
+        const dim = focusId && !isSel && !isNbr;
+        ctx.globalAlpha = dim ? 0.2 : 1;
+
+        if (nd.kind === 'entity') {
+          const r = nd.r;
+          ctx.beginPath();
+          ctx.moveTo(nd.x, nd.y - r);
+          ctx.lineTo(nd.x + r, nd.y);
+          ctx.lineTo(nd.x, nd.y + r);
+          ctx.lineTo(nd.x - r, nd.y);
+          ctx.closePath();
+          ctx.fillStyle = isSel ? '#4285f4' : (isDark ? '#8ab4f8' : '#1a73e8');
+          ctx.fill();
+          ctx.strokeStyle = isSel ? '#ffffff' : (isDark ? '#d3e3fd' : '#041e49');
+          ctx.lineWidth = (isSel ? 2.2 : 1.1) / sc;
+          ctx.stroke();
+        } else {
+          ctx.beginPath();
+          ctx.arc(nd.x, nd.y, nd.r, 0, Math.PI * 2);
+          ctx.fillStyle = _GRAPH_SRC_COLORS[nd.source_type] || '#4285f4';
+          ctx.fill();
+          if (nd.quality_level === 'high' || isSel) {
+            ctx.beginPath();
+            ctx.arc(nd.x, nd.y, nd.r + 3, 0, Math.PI * 2);
+            ctx.strokeStyle = isSel ? '#ffffff' : 'rgba(109, 213, 140, 0.78)';
+            ctx.lineWidth = 1.4 / sc;
+            ctx.stroke();
+          }
+        }
+
+        if (isSel) labels.unshift(nd);
+        else if (!isMoving && (nd.kind === 'entity' || isNbr || sc > 1.25)) labels.push(nd);
+      }
+
+      // Reserve screen cells for the selected label first, without measuring text per node.
+      const occupied = new Set();
+      for (const nd of labels) {
+        const label = nd.label.length > 16 ? nd.label.slice(0, 15) + '…' : nd.label;
+        const x = Math.floor(nd.x * sc / 12);
+        const y = Math.floor((nd.y + nd.r) * sc / 16);
+        const half = Math.ceil(label.length * fontSize * sc / 24);
+        let free = true;
+        for (let i = x - half; i <= x + half; i++) {
+          if (occupied.has(y * 65536 + i)) { free = false; break; }
+        }
+        if (!free) continue;
+        for (let row = y - 1; row <= y + 1; row++) {
+          for (let i = x - half; i <= x + half; i++) occupied.add(row * 65536 + i);
+        }
+        const isSel = nd.id === focusId;
+        ctx.globalAlpha = focusId && !isSel && !focusNbrs.has(nd.id) ? 0.3 : 1;
+        ctx.font = `${nd.kind === 'entity' ? '500 ' : ''}${fontSize}px sans-serif`;
+        ctx.fillStyle = isDark ? (isSel ? '#ffffff' : '#e3e3e3') : (isSel ? '#041e49' : '#1f1f1f');
+        ctx.fillText(label, nd.x, nd.y + nd.r + 12 / sc);
+      }
+      ctx.globalAlpha = 1;
+      ctx.restore();
+    }
+
+    function _graphScreenToWorld(canvas, clientX, clientY) {
+      const rect = _graphSim.rect;
+      if (!rect) return {x: Infinity, y: Infinity};
+      const sx = clientX - rect.left;
+      const sy = clientY - rect.top;
+      return {
+        x: (sx - (rect.width / 2 + _graphSim.camX)) / _graphSim.scale,
+        y: (sy - (rect.height / 2 + _graphSim.camY)) / _graphSim.scale,
+      };
+    }
+
+    function _findGraphNodeAt(wx, wy) {
+      for (let i = _graphSim.nodes.length - 1; i >= 0; i--) {
+        const nd = _graphSim.nodes[i];
+        const hitR = nd.r + 7 / _graphSim.scale;
+        if ((nd.x - wx) ** 2 + (nd.y - wy) ** 2 <= hitR * hitR) return nd;
+      }
+      return null;
+    }
+
+    function bindForceGraphEvents() {
+      if (_graphSim.bound) return;
+      const canvas = document.getElementById('intelGraphCanvas');
+      if (!canvas) return;
+      _graphSim.bound = true;
+      const invalidateBounds = () => {
+        _graphSim.rect = null;
+        scheduleGraphDraw();
+      };
+      if (window.ResizeObserver) new ResizeObserver(invalidateBounds).observe(canvas);
+      window.addEventListener('scroll', invalidateBounds, {passive:true});
+      window.addEventListener('resize', invalidateBounds, {passive:true});
+      document.getElementById('tab-intel').addEventListener('animationend', invalidateBounds);
+      canvas.addEventListener('pointercancel', () => {
+        _graphSim.draggingNode = null;
+        _graphSim.panning = false;
+        scheduleGraphDraw();
+      });
+
+      let downX = 0, downY = 0;
+      canvas.addEventListener('pointerdown', (e) => {
+        canvas.setPointerCapture?.(e.pointerId);
+        downX = e.clientX; downY = e.clientY;
+        const w = _graphScreenToWorld(canvas, e.clientX, e.clientY);
+        const hit = _findGraphNodeAt(w.x, w.y);
+        if (hit) {
+          _graphSim.draggingNode = hit;
+          scheduleGraphDraw();
+        } else {
+          _graphSim.panning = true;
+          _graphSim.panStartX = e.clientX;
+          _graphSim.panStartY = e.clientY;
+          _graphSim.camStartX = _graphSim.camX;
+          _graphSim.camStartY = _graphSim.camY;
+        }
+      });
+
+      canvas.addEventListener('pointermove', (e) => {
+        if (_graphSim.draggingNode) {
+          const w = _graphScreenToWorld(canvas, e.clientX, e.clientY);
+          _graphSim.draggingNode.x = w.x;
+          _graphSim.draggingNode.y = w.y;
+          scheduleGraphDraw();
+          return;
+        }
+        if (_graphSim.panning) {
+          _graphSim.camX = _graphSim.camStartX + (e.clientX - _graphSim.panStartX);
+          _graphSim.camY = _graphSim.camStartY + (e.clientY - _graphSim.panStartY);
+          scheduleGraphDraw();
+          return;
+        }
+        const w = _graphScreenToWorld(canvas, e.clientX, e.clientY);
+        const hit = _findGraphNodeAt(w.x, w.y);
+        const nextHover = hit ? hit.id : null;
+        if (nextHover !== _graphSim.hoverId) {
+          _graphSim.hoverId = nextHover;
+          canvas.style.cursor = hit ? 'pointer' : 'grab';
+          scheduleGraphDraw();
+        }
+      });
+
+      canvas.addEventListener('pointerup', (e) => {
+        const moved = Math.hypot(e.clientX - downX, e.clientY - downY);
+        const dragged = _graphSim.draggingNode;
+        _graphSim.draggingNode = null;
+        _graphSim.panning = false;
+        scheduleGraphDraw();
+        if (moved < 6) {
+          const w = _graphScreenToWorld(canvas, e.clientX, e.clientY);
+          const hit = dragged || _findGraphNodeAt(w.x, w.y);
+          state.graphSelectedId = hit ? hit.id : null;
+          scheduleGraphDraw();
+          if (hit) inspectGraphNode(hit);
+        }
+      });
+
+      canvas.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.12 : 0.89;
+        _graphSim.scale = Math.max(0.35, Math.min(3.0, _graphSim.scale * factor));
+        scheduleGraphDraw();
+      }, { passive: false });
+    }
+
+    async function inspectGraphNode(nd) {
+      const pane = document.getElementById('graphInspectorPane');
+      if (!pane || !nd) return;
+      if (nd.kind === 'item' && nd.item_id) {
+        const nbrIds = Array.from(_graphSim.adj.get(nd.id) || []);
+        const entChips = nbrIds
+          .map(id => _graphSim.nodeById.get(id))
+          .filter(x => x && x.kind === 'entity')
+          .map(x => `<button class="tag" data-action="focus-graph-entity" data-key="${esc(x.id.slice(4))}">◆ ${esc(x.label)}</button>`)
+          .join(' ');
+        const sm = SOURCE_MAP[nd.source_type] || SOURCE_MAP.web;
+        pane.innerHTML = `
+          <div class="card-title" style="margin-bottom:8px;"><span>📌 情报节点</span><span class="badge ${sm.cls}">${sm.label}</span></div>
+          <div style="font-weight:700;font-size:14.5px;margin-bottom:8px;">${esc(nd.label)}</div>
+          <div class="row" style="gap:6px;margin-bottom:10px;">
+            ${qualityBadgeHtml(nd.quality_level, nd.signal_score)}
+            ${signalMeterHtml(nd.signal_score, nd.quality_level)}
+            <span class="sub">${esc(nd.category || '未分类')}</span>
+          </div>
+          ${entChips ? `<div class="sub" style="margin-bottom:5px;">关联实体（${nbrIds.length}）：</div><div class="row" style="gap:5px;margin-bottom:12px;">${entChips}</div>` : ''}
+          <div class="row" style="gap:6px;">
+            <button class="btn btn-primary btn-sm" style="flex:1;" data-action="open-detail" data-id="${esc(nd.item_id)}">查看完整情报</button>
+            <button class="btn btn-ai btn-sm" data-action="dossier-from-topic" data-topic="${esc(nd.label)}">📑 写研报</button>
+          </div>
+        `;
+        return;
+      }
+
+      // Entity node: fetch rich 1-hop neighborhood from backend
+      pane.innerHTML = `<div class="card-title"><span>◆ ${esc(nd.label)}</span></div><div class="sub">⏳ 正在透视关联情报...</div>`;
+      try {
+        const res = await tabRead('/api/v1/intelligence/graph/neighbors?q=' + encodeURIComponent(nd.label) + '&limit=10', 'graph');
+        if (state.graphSelectedId !== nd.id) return;
+        const itemsHtml = (res.items || []).map(it => {
+          const sm = SOURCE_MAP[it.source_type] || SOURCE_MAP.web;
+          return `
+            <div class="related-item" data-action="open-detail" data-id="${esc(it.id)}">
+              <div style="min-width:0;flex:1;">
+                <div style="font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.title)}</div>
+                <div class="row" style="gap:5px;margin-top:3px;"><span class="badge ${sm.cls}" style="font-size:10.5px;">${sm.label}</span>${signalMeterHtml(it.signal_score, it.quality_level)}</div>
+              </div>
+              <span class="sub">›</span>
+            </div>
+          `;
+        }).join('');
+        const relEnts = (res.related_entities || []).slice(0, 8).map(e =>
+          `<button class="tag" data-action="focus-graph-entity" data-key="${esc(e.key)}">◆ ${esc(e.name)} (${Number(e.count || 0)})</button>`
+        ).join(' ');
+        pane.innerHTML = `
+          <div class="card-title" style="margin-bottom:8px;">
+            <span>◆ ${esc(nd.label)}</span>
+            <span class="badge b-text mono">${Number((res.items || []).length)} 条关联</span>
+          </div>
+          <div style="margin-bottom:10px;">
+            <button class="btn btn-ai btn-sm" style="width:100%;" data-action="dossier-from-topic" data-topic="${esc(nd.label)}">⚡ 基于「${esc(nd.label)}」生成综合研报</button>
+          </div>
+          ${itemsHtml || '<div class="sub">暂无关联条目</div>'}
+          ${relEnts ? `<div style="margin-top:10px;padding-top:9px;border-top:1px dashed var(--border);"><div class="sub" style="margin-bottom:5px;">共现关联概念：</div><div class="row" style="gap:5px;">${relEnts}</div></div>` : ''}
+        `;
+      } catch (e) {
+        if (e.name === 'AbortError' || state.graphSelectedId !== nd.id) return;
+        pane.innerHTML = `<div class="sub">透视失败：${esc(e.message)}</div>`;
+      }
+    }
+
+    // ---- 2. Cross-Source Decision Dossiers & Contradiction Radar ----
+    function renderDossierListCards() {
+      const listEl = document.getElementById('dossierList');
+      if (!listEl) return;
+      if (!state.dossiers.length) {
+        listEl.innerHTML = '<div class="card empty">暂无决策研报，在上方输入任意研究主题一键合成跨源研报！</div>';
+        return;
+      }
+      listEl.innerHTML = state.dossiers.map(d => `
+        <div class="feed-card ${state.activeDossierId === d.id ? 'active-card' : ''}" style="padding:12px 14px;" data-action="open-dossier" data-id="${esc(d.id)}">
+          <div class="row" style="justify-content:space-between;margin-bottom:5px;">
+            <span class="badge b-github mono">置信 ${Number(d.confidence_score || 75)}%</span>
+            ${d.conflict_count > 0 ? `<span class="badge b-q-caution">⚔️ ${Number(d.conflict_count)} 冲突</span>` : `<span class="badge b-q-high">✓ 共识</span>`}
+          </div>
+          <div style="font-weight:700;font-size:14px;margin-bottom:4px;">${esc(d.title)}</div>
+          <div class="sub mono" style="font-size:11.5px;">${Number(d.item_count || 0)} 源 · ${esc(formatLocalTime(d.created_at))}</div>
+        </div>
+      `).join('');
+    }
+
+    function prefetchDossierNeighbors(dossierId) {
+      const list = state.dossiers || [];
+      const idx = list.findIndex(x => x.id === dossierId);
+      if (idx < 0) return;
+      [idx - 1, idx + 1].forEach(nIdx => {
+        const it = list[nIdx];
+        if (!it || !it.id || state.dossierCache.has(it.id)) return;
+        tabRead('/api/v1/intelligence/dossiers/' + encodeURIComponent(it.id), 'dossiers')
+          .then(d => { if (d && d.id) _lruSet(state.dossierCache, d.id, d, 30); })
+          .catch(() => {});
+      });
+    }
+
+    function stepDossier(delta) {
+      const list = state.dossiers || [];
+      const idx = list.findIndex(x => x.id === state.activeDossierId);
+      if (idx < 0) return false;
+      const nextIdx = idx + delta;
+      if (nextIdx < 0) { showToast('已是最新一份研报'); return false; }
+      if (nextIdx >= list.length) { showToast('已是最后一份研报'); return false; }
+      subtleHaptic();
+      openDossier(list[nextIdx].id, { dir: delta > 0 ? 1 : -1 });
+      return true;
+    }
+
+    async function loadDossiers() {
+      const listEl = document.getElementById('dossierList');
+      if (!listEl) return;
+      try {
+        const list = await tabRead('/api/v1/intelligence/dossiers', 'dossiers');
+        if (unchanged('Dossiers', list)) {
+          if (!state.activeDossierId && list[0]) openDossier(list[0].id);
+          return;
+        }
+        state.dossiers = list || [];
+        renderDossierListCards();
+        if (!state.activeDossierId && state.dossiers[0]) {
+          openDossier(state.dossiers[0].id);
+        }
+      } catch (e) {
+        if (e.name === 'AbortError' || !state.token || signatures.has('Dossiers')) return;
+
+        listEl.innerHTML = `<div class="card empty">加载研报列表失败：${esc(e.message)}</div>`;
+      }
+    }
+
+    async function generateDossierNow() {
+      const topicInp = document.getElementById('dossierTopicInput');
+      const colId = document.getElementById('dossierColSelect')?.value || null;
+      const includeQ = Boolean(document.getElementById('dossierIncludeQ')?.checked);
+      const topic = (topicInp?.value || '').trim() || (colId ? '专题综合研报' : '');
+      if (!topic) return showToast('请输入研报主题，或先选择一个专题合集');
+      const btn = document.getElementById('btnGenDossier');
+      if (btn) { btn.disabled = true; btn.textContent = '⚡ 跨源交叉研判中...'; }
+      try {
+        const detail = await apiFetch('/api/v1/intelligence/dossiers/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ topic, collection_id: colId || null, include_quarantined: includeQ, max_items: 12 }),
+        });
+        showToast(`✅ 决策研报已生成（交叉比对 ${detail.item_count} 条情报，检出 ${detail.conflict_count} 项冲突）`);
+        _lruSet(state.dossierCache, detail.id, detail, 30);
+        state.activeDossierId = detail.id;
+        await loadDossiers();
+        renderDossierDetail(detail, 0);
+      } catch (e) {
+        showToast('❌ ' + e.message);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '⚡ 生成决策研报'; }
+      }
+    }
+
+    async function openDossier(dossierId, { dir = 0 } = {}) {
+      selectReportCard('dossierList', state.activeDossierId, dossierId);
+      state.activeDossierId = dossierId;
+      const cached = state.dossierCache.get(dossierId);
+      if (cached && cached.data) {
+        renderDossierDetail(cached.data, dir);
+        prefetchDossierNeighbors(dossierId);
+        return;
+      }
+      const pane = document.getElementById('dossierDetailPane');
+      if (pane) pane.innerHTML = '<div class="card empty">⏳ 正在加载决策研报...</div>';
+      try {
+        const d = await tabRead('/api/v1/intelligence/dossiers/' + encodeURIComponent(dossierId), 'dossiers');
+        if (dossierId !== state.activeDossierId) return;
+        _lruSet(state.dossierCache, dossierId, d, 30);
+        renderDossierDetail(d, dir);
+        prefetchDossierNeighbors(dossierId);
+      } catch (e) {
+        if (e.name === 'AbortError' || !state.token) {
+          if (state.activeDossierId === dossierId) state.activeDossierId = null;
+          return;
+        }
+
+        if (pane) pane.innerHTML = `<div class="card empty">加载失败：${esc(e.message)}</div>`;
+      }
+    }
+
+    function renderDossierDetail(d, dir = 0) {
+      const pane = document.getElementById('dossierDetailPane');
+      if (!pane || !d) return;
+      state.activeDossierId = d.id;
+      const dosList = state.dossiers || [];
+      const dosIdx = dosList.findIndex(x => x.id === d.id);
+      const dosPagerHtml = dosIdx >= 0 && dosList.length > 1
+        ? `<div class="reader-pager" aria-label="上下份研报切换">
+            <button class="reader-pager-btn" data-action="dossier-prev" ${dosIdx <= 0 ? 'disabled' : ''} title="上一份 (←)">‹</button>
+            <span class="reader-pager-idx">${dosIdx + 1} / ${dosList.length}</span>
+            <button class="reader-pager-btn" data-action="dossier-next" ${dosIdx >= dosList.length - 1 ? 'disabled' : ''} title="下一份 (→)">›</button>
+          </div>`
+        : '';
+      const c = d.content || {};
+      const cited = d.cited_items || [];
+      const citeChip = (idx) => {
+        const it = cited[idx - 1];
+        if (!it || !it.id) return `<span class="badge b-text mono">[${idx}]</span>`;
+        return `<button class="cite-chip mono" data-action="open-detail" data-id="${esc(it.id)}" title="${esc(it.title)}">[${idx}]</button>`;
+      };
+
+      const consensusHtml = (c.consensus_points || []).map(cp => `
+        <div class="block-box" style="margin-bottom:8px;padding:11px 13px;background:var(--surface);">
+          <div class="row" style="justify-content:space-between;align-items:flex-start;">
+            <b style="font-size:13.5px;flex:1;">✓ ${esc(cp.claim)}</b>
+            <div class="row" style="gap:4px;">${(cp.citation_indices || []).map(citeChip).join('')}</div>
+          </div>
+          ${cp.evidence ? `<div class="sub" style="margin-top:4px;color:var(--text-soft);">${esc(cp.evidence)}</div>` : ''}
+        </div>
+      `).join('');
+
+      const conflictHtml = (c.contradictions || []).map(cf => `
+        <div class="conflict-box sev-${esc(cf.severity || 'medium')}">
+          <div class="row" style="justify-content:space-between;">
+            <b style="font-size:14px;">⚔️ ${esc(cf.topic)}</b>
+            <span class="badge ${cf.severity === 'high' ? 'b-q-caution' : 'b-q-low'} mono">${esc((cf.severity || 'medium').toUpperCase())}</span>
+          </div>
+          <div class="conflict-sides">
+            <div class="conflict-side">
+              <div class="row" style="justify-content:space-between;margin-bottom:4px;"><span class="sub"><b>立场 A</b></span><span class="row" style="gap:3px;">${(cf.citations_a || []).map(citeChip).join('')}</span></div>
+              <div>${esc(cf.position_a)}</div>
+            </div>
+            <div class="conflict-side">
+              <div class="row" style="justify-content:space-between;margin-bottom:4px;"><span class="sub"><b>立场 B</b></span><span class="row" style="gap:3px;">${(cf.citations_b || []).map(citeChip).join('')}</span></div>
+              <div>${esc(cf.position_b)}</div>
+            </div>
+          </div>
+          ${cf.verdict ? `<div class="conflict-verdict"><b>⚖️ 循证裁决：</b>${esc(cf.verdict)}</div>` : ''}
+        </div>
+      `).join('');
+
+      let matrixHtml = '';
+      const mx = c.comparison_matrix || {};
+      if (Array.isArray(mx.columns) && mx.columns.length && Array.isArray(mx.rows) && mx.rows.length) {
+        matrixHtml = `
+          <div class="block-box">
+            <div class="block-head"><span>📐 方案与维度对比矩阵</span></div>
+            <div class="snr-table-wrap"><table class="snr-table">
+              <thead><tr>${mx.columns.map(col => `<th>${esc(col)}</th>`).join('')}</tr></thead>
+              <tbody>${mx.rows.map(row => `<tr>${row.map(cell => `<td style="white-space:normal;min-width:110px;">${esc(cell)}</td>`).join('')}</tr>`).join('')}</tbody>
+            </table></div>
+          </div>
+        `;
+      }
+
+      const playbookHtml = (c.action_playbook || []).map(st => `
+        <div class="related-item" style="cursor:default;">
+          <div style="flex:1;min-width:0;">
+            <div class="row" style="gap:6px;margin-bottom:3px;">
+              <span class="badge ${st.priority === 'high' ? 'b-q-caution' : 'b-web'} mono">${esc((st.priority || 'normal').toUpperCase())}</span>
+              <b style="font-size:13.5px;">${esc(st.step)}</b>
+            </div>
+            ${st.expected_impact ? `<div class="sub">预期收益：${esc(st.expected_impact)}</div>` : ''}
+          </div>
+          <button class="btn btn-xs" data-action="dossier-step-todo" data-step="${esc(st.step)}" data-prio="${esc(st.priority || 'normal')}">+ 转待办</button>
+        </div>
+      `).join('');
+
+      const citedListHtml = cited.map((it, idx) => {
+        const sm = SOURCE_MAP[it.source_type] || SOURCE_MAP.web;
+        return `<button class="cite-chip" data-action="open-detail" data-id="${esc(it.id)}"><span class="mono">[${idx + 1}]</span> ${sm.label} ${esc(it.title)}</button>`;
+      }).join(' ');
+
+      pane.innerHTML = `
+        <div class="card">
+          <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+            <div>
+              <div class="mono" style="font-size:11px;color:var(--primary);">研报可信度 ${Number(c.confidence_score || 75)}% · 平均质量 ${d.avg_signal_score ? Number(d.avg_signal_score).toFixed(2) : 'N/A'}/5</div>
+              <h3 style="margin:3px 0 0;font-size:18px;">${esc(c.title || d.title)}</h3>
+            </div>
+            <div class="row" style="gap:6px;">
+              ${dosPagerHtml}
+              <button class="btn btn-xs btn-primary" data-action="export-dossier" data-id="${esc(d.id)}" data-fmt="html">📄 导出 HTML 简报</button>
+              <button class="btn btn-xs" data-action="export-dossier" data-id="${esc(d.id)}" data-fmt="md">📝 导出 MD</button>
+              <button class="btn btn-xs btn-danger" data-action="delete-dossier" data-id="${esc(d.id)}">删除</button>
+            </div>
+          </div>
+          <div class="block-tldr"><b>🎯 核心决策总览：</b>${esc(c.executive_summary || '')}</div>
+          ${consensusHtml ? `<div class="block-box"><div class="block-head"><span>🤝 跨源核心共识</span></div>${consensusHtml}</div>` : ''}
+          ${conflictHtml ? `<div class="block-box"><div class="block-head"><span>⚔️ 观点冲突与打假雷达（${(c.contradictions || []).length} 项）</span></div>${conflictHtml}</div>` : '<div class="block-box"><div class="sub">✅ 跨源核查未发现严重观点冲突。</div></div>'}
+          ${matrixHtml}
+          ${playbookHtml ? `<div class="block-box"><div class="block-head"><span>🚀 可执行落地清单</span></div>${playbookHtml}</div>` : ''}
+          ${(c.blind_spots || []).length ? `<div class="block-box"><div class="block-head"><span>🔭 信息盲区与待核实项</span></div>${c.blind_spots.map(b => `<div class="sub" style="margin-bottom:4px;">• ${esc(b)}</div>`).join('')}</div>` : ''}
+          ${citedListHtml ? `<div class="block-box"><div class="block-head"><span>🔗 引用情报溯源（${cited.length} 篇）</span></div><div class="row" style="gap:6px;">${citedListHtml}</div></div>` : ''}
+        </div>
+      `;
+      if (dir !== 0) playGeminiSlideIn(pane, dir);
+    }
+
+    async function deleteDossier(id) {
+      if (!confirm('确认删除这份决策研报？')) return;
+      try {
+        await apiFetch('/api/v1/intelligence/dossiers/' + encodeURIComponent(id), { method: 'DELETE' });
+        state.dossierCache.delete(id);
+        if (state.activeDossierId === id) {
+          state.activeDossierId = null;
+          document.getElementById('dossierDetailPane').innerHTML = '<div class="card empty">已删除，请选择其他研报或新建</div>';
+        }
+        showToast('🗑️ 已删除研报');
+        loadDossiers();
+      } catch (e) { showToast('❌ ' + e.message); }
+    }
+
+    function exportDossierFile(id, fmt) {
+      downloadProtectedFile(`/api/v1/intelligence/dossiers/${encodeURIComponent(id)}/export?format=${encodeURIComponent(fmt)}`, `echobox_dossier.${fmt}`);
+    }
+
+    async function addDossierStepToTodo(step, priority) {
+      try {
+        await apiFetch('/api/v1/todos', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ title: step, priority: ['low', 'normal', 'high'].includes(priority) ? priority : 'normal' }),
+        });
+        showToast('✅ 已加入待办清单');
+      } catch (e) { showToast('❌ ' + e.message); }
+    }
+
+    // ---- 3. Signal Radar (RSS / Atom / GitHub Releases) ----
+    async function loadRadar() {
+      const listEl = document.getElementById('radarFeedList');
+      const presetEl = document.getElementById('radarPresetsStrip');
+      try {
+        const [feeds, presets] = await Promise.all([
+          tabRead('/api/v1/radar/feeds', 'radar'),
+          state.radarPresets.length ? Promise.resolve(state.radarPresets) : tabRead('/api/v1/radar/presets', 'radar'),
+        ]);
+        if (unchanged('Radar', [feeds, presets])) return;
+        state.radarFeeds = feeds || [];
+        state.radarPresets = presets || [];
+        if (presetEl) {
+          presetEl.innerHTML = state.radarPresets.map((p, idx) =>
+            `<button class="pill" data-action="radar-apply-preset" data-idx="${idx}" title="${esc(p.description || '')}">+ ${esc(p.name)}</button>`
+          ).join('');
+        }
+        if (!listEl) return;
+        if (!state.radarFeeds.length) {
+          listEl.innerHTML = '<div class="card empty">📡 尚未配置任何情报雷达，点击上方精选预设或粘贴任意 RSS / Atom / GitHub Releases 链接即可自动巡检！</div>';
+          return;
+        }
+        listEl.innerHTML = state.radarFeeds.map(f => {
+          const stCls = f.last_status === 'error' ? 'b-failed' : (f.is_enabled ? 'b-q-high' : 'b-heybox');
+          const stTxt = f.last_status === 'error' ? '异常' : (f.is_enabled ? '巡检中' : '已暂停');
+          return `
+            <div class="radar-card">
+              <div class="row" style="justify-content:space-between;margin-bottom:6px;">
+                <div class="row" style="gap:7px;">
+                  <span class="badge ${stCls}">${stTxt}</span>
+                  <b style="font-size:14.5px;">${esc(f.name)}</b>
+                  <span class="badge b-github mono">${esc(f.feed_type)}</span>
+                </div>
+                <div class="row" style="gap:6px;">
+                  <button class="btn btn-xs btn-primary" data-action="radar-poll-one" data-id="${esc(f.id)}">⚡ 立即巡检</button>
+                  <button class="btn btn-xs" data-action="radar-toggle" data-id="${esc(f.id)}" data-next="${f.is_enabled ? '0' : '1'}">${f.is_enabled ? '暂停' : '启用'}</button>
+                  <button class="btn btn-xs btn-danger" data-action="radar-delete" data-id="${esc(f.id)}">删除</button>
+                </div>
+              </div>
+              <div class="sub mono" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(f.feed_url)}</div>
+              <div class="row sub" style="margin-top:6px;gap:10px;font-size:12px;">
+                <span class="mono">已捕获: <b>${Number(f.total_ingested || 0)}</b> 条</span>
+                <span class="mono">频率: 每 ${Number(f.poll_interval_min || 60)} 分钟</span>
+                <span>上次巡检: ${f.last_checked_at ? esc(formatLocalTime(f.last_checked_at)) : '未巡检'}</span>
+                ${f.keyword_include ? `<span>🎯 包含: <b>${esc(f.keyword_include)}</b></span>` : ''}
+                ${f.keyword_exclude ? `<span>🚫 排除: <b>${esc(f.keyword_exclude)}</b></span>` : ''}
+              </div>
+              ${f.last_error ? `<div class="sub" style="color:var(--red);margin-top:4px;">⚠️ ${esc(f.last_error)}</div>` : ''}
+            </div>
+          `;
+        }).join('');
+      } catch (e) {
+        if (e.name === 'AbortError' || !state.token || signatures.has('Radar')) return;
+
+        if (listEl) listEl.innerHTML = `<div class="card empty">加载情报雷达失败：${esc(e.message)}</div>`;
+      }
+    }
+
+    function applyRadarPreset(idx) {
+      const p = state.radarPresets[idx];
+      if (!p) return;
+      document.getElementById('radarNameInput').value = p.name || '';
+      document.getElementById('radarUrlInput').value = p.feed_url || '';
+      document.getElementById('radarTypeSelect').value = p.feed_type || 'rss';
+      document.getElementById('radarIncInput').value = p.suggested_keywords || '';
+      showToast(`✨ 已填入预设「${p.name}」，可调整关键词后点「+ 添加雷达订阅」`);
+    }
+
+    async function createRadarFeed() {
+      const name = (document.getElementById('radarNameInput')?.value || '').trim();
+      const feed_url = (document.getElementById('radarUrlInput')?.value || '').trim();
+      const feed_type = document.getElementById('radarTypeSelect')?.value || 'rss';
+      const keyword_include = (document.getElementById('radarIncInput')?.value || '').trim();
+      const keyword_exclude = (document.getElementById('radarExcInput')?.value || '').trim();
+      const collection_id = document.getElementById('radarColSelect')?.value || null;
+      const poll_interval_min = Math.max(15, Number(document.getElementById('radarIntervalInput')?.value || 60));
+      if (!name || !feed_url) return showToast('请填写订阅源名称与 URL');
+      try {
+        await apiFetch('/api/v1/radar/feeds', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, feed_url, feed_type, keyword_include, keyword_exclude, collection_id, poll_interval_min }),
+        });
+        document.getElementById('radarNameInput').value = '';
+        document.getElementById('radarUrlInput').value = '';
+        document.getElementById('radarIncInput').value = '';
+        document.getElementById('radarExcInput').value = '';
+        showToast('✅ 已添加情报雷达订阅源');
+        loadRadar();
+      } catch (e) { showToast('❌ ' + e.message); }
+    }
+
+    async function pollRadarFeed(id) {
+      showToast('📡 正在巡检订阅源...');
+      try {
+        const res = await apiFetch(`/api/v1/radar/feeds/${encodeURIComponent(id)}/poll?force=true`, { method: 'POST' });
+        if (res.ok) {
+          showToast(`✅ 巡检完成：抓取 ${res.fetched_entries} 条，命中入库 ${res.ingested_count} 条（去重 ${res.skipped_duplicates}）`);
+        } else {
+          showToast('❌ 巡检异常：' + (res.error || '未知错误'));
+        }
+        loadRadar();
+      } catch (e) { showToast('❌ ' + e.message); }
+    }
+
+    async function pollAllRadarFeeds() {
+      const btn = document.getElementById('btnRadarPollAll');
+      if (btn) { btn.disabled = true; btn.textContent = '📡 巡检中...'; }
+      try {
+        const results = await apiFetch('/api/v1/radar/poll-all?force_all=true', { method: 'POST' });
+        const totalNew = (results || []).reduce((acc, r) => acc + Number(r.ingested_count || 0), 0);
+        showToast(`✅ 已巡检 ${(results || []).length} 个订阅源，新捕获入库 ${totalNew} 条情报`);
+        loadRadar();
+      } catch (e) { showToast('❌ ' + e.message); }
+      finally {
+        if (btn) { btn.disabled = false; btn.textContent = '⚡ 立即巡检全部'; }
+      }
+    }
+
+    async function toggleRadarFeed(id, enabled) {
+      try {
+        await apiFetch(`/api/v1/radar/feeds/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ is_enabled: enabled }),
+        });
+        showToast(enabled ? '✅ 已恢复巡检' : '⏸️ 已暂停该订阅源');
+        loadRadar();
+      } catch (e) { showToast('❌ ' + e.message); }
+    }
+
+    async function deleteRadarFeed(id) {
+      if (!confirm('确认删除该情报雷达订阅源？')) return;
+      try {
+        await apiFetch(`/api/v1/radar/feeds/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        showToast('🗑️ 已删除订阅源');
+        loadRadar();
+      } catch (e) { showToast('❌ ' + e.message); }
+    }
+
+    // ---- 4. Executive Telemetry Analytics (SNR Leaderboard + 30d Heatmap) ----
+    async function loadAnalytics() {
+      const el = document.getElementById('analyticsContainer');
+      if (!el) return;
+      try {
+        const a = await tabRead('/api/v1/intelligence/analytics', 'analytics');
+        if (unchanged('Analytics', a)) return;
+        const maxDay = Math.max(1, ...(a.activity_30d || []).map(d => Number(d.count || 0)));
+        const heatBars = (a.activity_30d || []).map(d => {
+          const pct = d.count ? Math.max(14, Math.round((d.count / maxDay) * 100)) : 6;
+          const lvl = d.count === 0 ? '' : (d.count >= maxDay * 0.66 ? 'l3' : (d.count >= maxDay * 0.33 ? 'l2' : 'l1'));
+          return `<div class="hm-col" title="${esc(d.date)} · 捕获 ${Number(d.count)} 条（高干货 ${Number(d.high_count)} 条）"><div class="hm-bar ${lvl}" style="height:${pct}%"></div></div>`;
+        }).join('');
+
+        const platRows = (a.platform_leaderboard || []).map(p => {
+          const sm = SOURCE_MAP[p.source_type] || { label: p.source_type, cls: 'b-web' };
+          const barPct = Math.round((Number(p.avg_signal_score || 0) / 5) * 100);
+          return `
+            <tr>
+              <td><button class="badge ${sm.cls}" style="border:none;cursor:pointer;" data-action="analytics-filter-source" data-source="${esc(p.source_type)}">${sm.label}</button></td>
+              <td class="mono"><b>${Number(p.total_items)}</b></td>
+              <td class="mono">
+                <div style="display:flex;align-items:center;gap:7px;">
+                  <span>${p.avg_signal_score ? Number(p.avg_signal_score).toFixed(2) : '-'}</span>
+                  <div class="bar-bg" style="width:74px;margin:0;"><div class="bar-fill" style="width:${barPct}%"></div></div>
+                </div>
+              </td>
+              <td class="mono" style="color:var(--green);">${Number(p.high_ratio || 0).toFixed(1)}% (${Number(p.high_count)})</td>
+              <td class="mono" style="color:${p.quarantine_ratio >= 25 ? 'var(--red)' : 'var(--muted)'};">${Number(p.quarantine_ratio || 0).toFixed(1)}% (${Number(p.low_count + p.caution_count)})</td>
+            </tr>
+          `;
+        }).join('');
+
+        const topEntChips = (a.top_entities || []).map(t =>
+          `<button class="tag" data-action="dossier-from-topic" data-topic="${esc(t.name)}">◆ ${esc(t.name)} <span class="mono">(${Number(t.count)})</span></button>`
+        ).join(' ');
+
+        el.innerHTML = `
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-label">当前收藏</div>
+              <div class="kpi-val">${Number(a.total_active_items)}</div>
+              <div class="sub">总库 ${Number(a.total_all_items)} 条 · 已鉴真 ${Number(a.audited_items)}</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">通过审核的占比</div>
+              <div class="kpi-val" style="color:var(--green);">${Number(a.signal_to_noise_ratio ?? 100).toFixed(1)}%</div>
+              <div class="sub">高干货 ${Number(a.high_signal_count)} · 隔离 ${Number(a.quarantine_count)}</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">平均质量评分</div>
+              <div class="kpi-val" style="color:var(--primary);">${Number(a.avg_signal_score || 0).toFixed(2)}<span style="font-size:13px;color:var(--muted);">/5</span></div>
+              <div class="sub">已评分内容</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">星图实体数</div>
+              <div class="kpi-val">${Number(a.entity_count)}</div>
+              <div class="sub">实体 · ${Number(a.dossier_count)} 研报 · ${Number(a.radar_feed_count)} 雷达 · ${Number(a.active_rule_count)} 规则</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title"><span>📈 近 30 天收藏趋势</span></div>
+            <div class="heatmap-wrap">${heatBars}</div>
+          </div>
+
+          <div class="card">
+            <div class="card-title"><span>🏆 各平台内容质量</span><span class="sub">点击平台徽章跳转筛选</span></div>
+            <div class="snr-table-wrap">
+              <table class="snr-table">
+                <thead><tr><th>信息源</th><th>条目数</th><th>平均信号分</th><th>高干货率</th><th>软广/风险拦截率</th></tr></thead>
+                <tbody>${platRows || '<tr><td colspan="5" class="sub">暂无数据</td></tr>'}</tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title"><span>🧬 高频知识实体（点击一键合成该实体研报）</span></div>
+            <div class="row" style="gap:6px;">${topEntChips || '<span class="sub">暂无实体数据</span>'}</div>
+          </div>
+        `;
+      } catch (e) {
+        if (e.name === 'AbortError' || !state.token || signatures.has('Analytics')) return;
+
+        el.innerHTML = `<div class="card empty">加载收藏统计失败：${esc(e.message)}</div>`;
+      }
+    }
+
+    // ---- 5. Smart Auto-Routing Rules Engine ----
+    async function loadRules() {
+      const listEl = document.getElementById('rulesList');
+      if (!listEl) return;
+      try {
+        const rules = await tabRead('/api/v1/intelligence/rules', 'rules');
+        if (unchanged('Rules', [rules, state.collections])) return;
+        state.autoRules = rules || [];
+        if (!state.autoRules.length) {
+          listEl.innerHTML = '<div class="card empty">⚡ 暂无自动规则。试试创建一条「低质软广自动归档」或「GitHub 高干货自动标星并推送微信」规则！</div>';
+          return;
+        }
+        listEl.innerHTML = state.autoRules.map(r => {
+          const conds = [];
+          if ((r.conditions?.source_types || []).length) conds.push('平台=' + r.conditions.source_types.join('/'));
+          if ((r.conditions?.quality_levels || []).length) conds.push('评级=' + r.conditions.quality_levels.join('/'));
+          if (r.conditions?.min_signal_score) conds.push('信号≥' + r.conditions.min_signal_score);
+          if ((r.conditions?.keywords || []).length) conds.push('关键词:' + r.conditions.keywords.join(','));
+          const acts = [];
+          if (r.actions?.add_collection_id) {
+            const cn = (state.collections || []).find(c => c.id === r.actions.add_collection_id)?.name || r.actions.add_collection_id;
+            acts.push('入专题[' + cn + ']');
+          }
+          if ((r.actions?.add_tags || []).length) acts.push('加标签#' + r.actions.add_tags.join(' #'));
+          if (r.actions?.set_starred) acts.push('⭐ 标星');
+          if (r.actions?.set_archived) acts.push('📦 归档');
+          if (r.actions?.push_wecom) acts.push('📨 推微信');
+          return `
+            <div class="rule-card">
+              <div class="row" style="justify-content:space-between;margin-bottom:6px;">
+                <div class="row" style="gap:7px;">
+                  <span class="badge ${r.is_enabled ? 'b-q-high' : 'b-heybox'}">${r.is_enabled ? '启用中' : '已停用'}</span>
+                  <b>${esc(r.name)}</b>
+                  <span class="sub mono">命中 ${Number(r.hit_count || 0)} 次</span>
+                </div>
+                <div class="row" style="gap:6px;">
+                  <button class="btn btn-xs" data-action="rule-toggle" data-id="${esc(r.id)}" data-next="${r.is_enabled ? '0' : '1'}">${r.is_enabled ? '停用' : '启用'}</button>
+                  <button class="btn btn-xs btn-danger" data-action="rule-delete" data-id="${esc(r.id)}">删除</button>
+                </div>
+              </div>
+              <div class="sub" style="font-size:12.5px;"><b>如果</b> ${esc(conds.join(' 且 ') || '全部条目')} &nbsp;→&nbsp; <b>则</b> ${esc(acts.join(' + ') || '仅统计')}</div>
+            </div>
+          `;
+        }).join('');
+      } catch (e) {
+        if (e.name === 'AbortError' || !state.token || signatures.has('Rules')) return;
+
+        listEl.innerHTML = `<div class="card empty">加载规则失败：${esc(e.message)}</div>`;
+      }
+    }
+
+    async function createAutoRule() {
+      const name = (document.getElementById('ruleNameInput')?.value || '').trim();
+      if (!name) return showToast('请填写规则名称');
+      const kws = (document.getElementById('ruleKwInput')?.value || '').split(/[,，|;；\n]+/).map(s => s.trim()).filter(Boolean);
+      const src = document.getElementById('ruleSourceSelect')?.value || '';
+      const qual = document.getElementById('ruleQualitySelect')?.value || '';
+      const colId = document.getElementById('ruleColSelect')?.value || null;
+      const tags = (document.getElementById('ruleTagsInput')?.value || '').split(/[,，\s]+/).map(s => s.trim().replace(/^#+/, '')).filter(Boolean);
+      const setStar = Boolean(document.getElementById('ruleActStar')?.checked);
+      const setArch = Boolean(document.getElementById('ruleActArchive')?.checked);
+      const pushWecom = Boolean(document.getElementById('ruleActWecom')?.checked);
+      if (!colId && !tags.length && !setStar && !setArch && !pushWecom) {
+        return showToast('请至少勾选或填写一项执行动作');
+      }
+      try {
+        await apiFetch('/api/v1/intelligence/rules', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name,
+            conditions: {
+              source_types: src ? [src] : [],
+              quality_levels: qual ? [qual] : [],
+              keywords: kws,
+            },
+            actions: {
+              add_collection_id: colId || null,
+              add_tags: tags,
+              set_starred: setStar ? true : null,
+              set_archived: setArch ? true : null,
+              push_wecom: pushWecom,
+            },
+          }),
+        });
+        document.getElementById('ruleNameInput').value = '';
+        document.getElementById('ruleKwInput').value = '';
+        document.getElementById('ruleTagsInput').value = '';
+        document.getElementById('ruleActStar').checked = false;
+        document.getElementById('ruleActArchive').checked = false;
+        document.getElementById('ruleActWecom').checked = false;
+        showToast('✅ 自动整理规则已创建并立即生效');
+        loadRules();
+      } catch (e) { showToast('❌ ' + e.message); }
+    }
+
+    async function toggleAutoRule(id, enabled) {
+      try {
+        await apiFetch('/api/v1/intelligence/rules/' + encodeURIComponent(id), {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ is_enabled: enabled }),
+        });
+        loadRules();
+      } catch (e) { showToast('❌ ' + e.message); }
+    }
+
+    async function deleteAutoRule(id) {
+      if (!confirm('确认删除该自动整理规则？')) return;
+      try {
+        await apiFetch('/api/v1/intelligence/rules/' + encodeURIComponent(id), { method: 'DELETE' });
+        showToast('🗑️ 已删除规则');
+        loadRules();
+      } catch (e) { showToast('❌ ' + e.message); }
+    }

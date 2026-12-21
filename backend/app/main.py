@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import gzip
 import hashlib
@@ -15,10 +16,11 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.deps import AppContainer
 from app.api.mcp import router as mcp_router
+from app.api.v1.app_ota import get_latest_apk_code, watch_app_releases
 from app.api.v1.router import v1_router
 from app.api.webhooks import router as webhooks_router, shutdown_webhook_tasks
 from app.connectors.registry import ConnectorRegistry
@@ -55,7 +57,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "4.4.2"
+APP_VERSION = "4.4.3"
 
 _GZIP_BYPASS_PREFIXES = (
     "/api/v1/media/",
@@ -110,7 +112,7 @@ class TelemetryAndSecurityMiddleware:
         request_id = secrets.token_hex(12)
         scope.setdefault("state", {})["request_id"] = request_id
 
-        async def send_with_headers(message: dict) -> None:
+        async def send_with_headers(message: Message) -> None:
             if message.get("type") == "http.response.start":
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 headers = list(message.get("headers") or [])
@@ -264,9 +266,13 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             container.connectors.wecom_kf.is_enabled(),
             len(container.parser_registry.list_supported_types()),
         )
+        container.event_bus.latest_apk_code = get_latest_apk_code(settings.releases_path)
+        release_watcher = asyncio.create_task(watch_app_releases(container))
         try:
             yield
         finally:
+            release_watcher.cancel()
+            await asyncio.gather(release_watcher, return_exceptions=True)
             await shutdown_webhook_tasks()
             await container.digest_service.stop_scheduler()
             await container.queue_worker.stop()
@@ -311,17 +317,23 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     # invalidate the soft-update hash, including when HTML is unchanged.
     web_dir = Path(__file__).resolve().parent / "web"
     ui_files = tuple(web_dir / name for name in (
-        "index.html", "study.css", "study.js", "inquiry.css", "inquiry.js", "privacy.js"
+        "index.html", "study.css", "study.js", "inquiry.css", "inquiry.js", "privacy.js",
+        "session.js", "feed.js", "detail.js", "graph.js",
     ))
 
     @lru_cache(maxsize=1)
     def _bundle(_stamp: tuple[int, ...]) -> tuple[bytes, bytes, str, str]:
-        html, style, script, inquiry_css, inquiry_js, privacy_js = (
+        html, style, script, inquiry_css, inquiry_js, privacy_js, *modules = (
             file.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n") for file in ui_files
         )
         document = html.replace(b"/* ECHOBOX_STUDY_STYLE */", style + b"\n" + inquiry_css, 1).replace(
             b"/* ECHOBOX_STUDY_SCRIPT */", b"\n".join((script, inquiry_js, privacy_js)), 1
         )
+        for name, source in zip(("SESSION", "FEED", "DETAIL", "GRAPH"), modules, strict=True):
+            marker = f"/* ECHOBOX_{name}_SCRIPT */".encode("ascii")
+            if document.count(marker) != 1:
+                raise ValueError(f"Invalid {name} script marker")
+            document = document.replace(marker, source, 1)
         document = _compact_css(document)
         if settings.echobox_edge:
             document = document.replace(b'data-ota-local="1"', b'data-ota-local="1" hidden', 1)
@@ -425,14 +437,13 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         logged_in = auth.startswith("Bearer ") and await authenticate(request, auth[7:].strip())
         if "authorization" in request.headers and not logged_in:
             rate_limit(request, "auth", ip, 60)
-        if settings.echobox_edge and not logged_in and (
-            not request.client or request.client.host not in ("127.0.0.1", "::1") or request.headers.get("x-forwarded-proto")
-        ):
+        if settings.echobox_edge and not logged_in:
             return {"status": "ok", "version": APP_VERSION, "ui_hash": _get_ui_hash()}
         return {
             "status": "ok",
             "version": APP_VERSION,
             "ui_hash": _get_ui_hash(),
+            "latest_apk_code": get_latest_apk_code(settings.releases_path),
             "worker_running": container.queue_worker.is_running,
             "worker_concurrency": container.queue_worker.concurrency,
             "worker_active": container.queue_worker.active_count,

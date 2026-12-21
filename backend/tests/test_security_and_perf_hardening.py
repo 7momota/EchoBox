@@ -1,15 +1,28 @@
 """Offline hardening tests. All credentials are ephemeral and generated locally."""
+import asyncio
+import base64
+import hashlib
 import io
+import json
+import os
+import re
+import shutil
 import secrets
 import sqlite3
 import struct
 import time
 import zipfile
 from contextlib import closing
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from fastapi import Request
+
+import app.main as main
+from app.api.v1.app_ota import get_latest_apk_code
+from app.api.v1.intelligence import stream_events
 
 from app.connectors.wecom import WXBizMsgCryptError, _safe_parse_xml
 from app.core.config import Settings
@@ -331,3 +344,79 @@ def test_bounded_response_lru():
     assert cache.get(("a",))
     cache.put(("c",), CachedRepresentation.encode(b"34"))
     assert cache.get(("a",)) and not cache.get(("b",))
+
+
+async def test_single_document_modules_and_hot_reload(box, monkeypatch, tmp_path):
+    _, c, _ = box
+    web = tmp_path / "web"
+    shutil.copytree(Path(main.__file__).parent / "web", web)
+    monkeypatch.setattr(main, "__file__", str(tmp_path / "main.py"))
+    app = create_app(c.settings)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        page = await client.get("/")
+        html = page.content
+        assert html.count(b"<script>") == html.count(b"</script>") == 1
+        assert not re.search(rb"\son[a-z]+\s*=", html, re.I)
+        script = html.split(b"<script>")[1].split(b"</script>")[0]
+        signature = base64.b64encode(hashlib.sha256(script).digest()).decode("ascii")
+        csp = page.headers["content-security-policy"]
+        assert f"script-src 'sha256-{signature}';" in csp and "script-src-attr 'none'" in csp
+        digest = hashlib.sha256(html).hexdigest()[:12]
+        assert (await client.get("/health")).json()["ui_hash"] == digest
+        for name in ("session", "feed", "detail", "graph"):
+            path = web / f"{name}.js"
+            assert path.read_text(encoding="utf-8").encode() in script
+            assert f"/* ECHOBOX_{name.upper()}_SCRIPT */".encode() not in script
+            stamp = path.stat().st_mtime_ns + 2_000_000_000
+            path.write_bytes(path.read_bytes() + b"\n// reload test\n")
+            os.utime(path, ns=(stamp, stamp))
+            updated = (await client.get("/health")).json()["ui_hash"]
+            assert updated != digest
+            page = await client.get("/", headers={"If-None-Match": f'"{digest}"'})
+            assert page.status_code == 200 and page.headers["etag"] == f'"{updated}"'
+            digest = updated
+    await app.state.container.llm_service.close()
+
+
+async def test_edge_apk_health_and_invalid_metadata(box):
+    app, c, client = box
+    releases = c.settings.releases_path
+    releases.mkdir(parents=True, exist_ok=True)
+    assert (await client.get("/health")).json()["latest_apk_code"] == 0
+    for invalid in ("{", "[]", "{}", '{"version_code":true}', '{"version_code":"10"}', '{"version_code":-1}'):
+        (releases / "latest.json").write_text(invalid, encoding="utf-8")
+        assert get_latest_apk_code(releases) == 0
+    c.settings.echobox_edge = True
+    (releases / "latest.json").write_text('{"version_code":10}', encoding="utf-8")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as public:
+        assert set((await public.get("/health")).json()) == {"status", "version", "ui_hash"}
+    code = (await client.get("/health")).json()["latest_apk_code"]
+    assert type(code) is int and code == 10
+
+
+async def test_apk_stream_handshake_and_atomic_publication(box):
+    app, c, client = box
+    releases = c.settings.releases_path
+    releases.mkdir(parents=True, exist_ok=True)
+    (releases / "latest.json").write_text('{"version_code":9}', encoding="utf-8")
+    response = await stream_events(Request({"type": "http", "app": app}), c)
+    frames = response.body_iterator
+    try:
+        hello = await anext(frames)
+        assert hello.startswith("event: hello\n")
+        assert json.loads(hello.split("data: ")[1])["latest_apk_code"] == 9
+        data = {"version_code": 10, "version_name": "4.4.3"}
+        url = "/api/v1/app/release"
+        bad = await client.post(url, data=data, files={"file": ("test.apk", b"bad")})
+        assert bad.status_code == 400
+        good = await client.post(url, data=data, files={"file": ("test.apk", b"PK\x03\x04test")})
+        assert good.status_code == 201
+        event = await asyncio.wait_for(anext(frames), timeout=2)
+        assert "event: app_update_available\n" in event
+        assert json.loads(event.split("data: ")[1]) == data
+        assert (await client.get("/health")).json()["latest_apk_code"] == 10
+        assert (await client.get("/api/v1/app/version?current_version_code=9")).json()["has_update"] is True
+    finally:
+        await frames.aclose()
+        await response.subscription.aclose()
+    assert c.event_bus.subscriber_count == 0

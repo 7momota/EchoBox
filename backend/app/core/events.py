@@ -34,6 +34,13 @@ class EventBus:
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._stages: dict[str, PipelineStageState] = {}
         self._seq: int = 0
+        self.latest_apk_code = 0
+
+    def notify_app_update(self, version_code: int, version_name: str) -> None:
+        if version_code == self.latest_apk_code:
+            return
+        self.latest_apk_code = version_code
+        self.publish("app_update_available", {"version_code": version_code, "version_name": version_name})
 
     @property
     def subscriber_count(self) -> int:
@@ -82,7 +89,7 @@ class EventBus:
         for q in dead:
             self._subscribers.discard(q)
 
-    async def subscribe(self, heartbeat_sec: float = 20.0) -> AsyncIterator[str]:
+    async def subscribe(self, heartbeat_sec: float = 20.0, *, latest_apk_code: int = 0) -> AsyncIterator[str]:
         """Yield SSE-formatted event frames with periodic keep-alive comments."""
         if self.subscriber_count >= self.max_subscribers:
             raise SubscriberLimitError
@@ -91,7 +98,7 @@ class EventBus:
         try:
             # Initial handshake frame carrying any currently active pipeline jobs
             hello = json.dumps(
-                {"connected": True, "active_stages": self.get_active_stages()},
+                {"connected": True, "active_stages": self.get_active_stages(), "latest_apk_code": latest_apk_code},
                 ensure_ascii=False,
             )
             yield f"event: hello\ndata: {hello}\n\n"

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tempfile
+from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -26,6 +27,23 @@ _SAFE_APK_NAME_RE = re.compile(rf"^[A-Za-z0-9._-]{{1,{_MAX_APK_STEM_LENGTH}}}\.a
 _PUBLISH_LOCK = Lock()
 
 
+@lru_cache(maxsize=8)
+def _cached_apk_code(path: Path, _mtime_ns: int, _inode: int) -> int:
+    data = json.loads(path.read_bytes())
+    code = data.get("version_code") if isinstance(data, dict) else None
+    return code if type(code) is int and code > 0 else 0
+
+
+def get_latest_apk_code(releases_dir: Path) -> int:
+    """Expose only the code. Atomic releases can replace the file within one clock tick."""
+    path = releases_dir / "latest.json"
+    try:
+        stamp = path.stat()
+        return _cached_apk_code(path, stamp.st_mtime_ns, stamp.st_ino)
+    except (OSError, ValueError, RecursionError):
+        return 0
+
+
 def _read_latest_meta_sync(releases_dir: Path) -> dict[str, Any] | None:
     meta_file = releases_dir / "latest.json"
     if not meta_file.is_file():
@@ -35,6 +53,22 @@ def _read_latest_meta_sync(releases_dir: Path) -> dict[str, Any] | None:
         return data if isinstance(data, dict) else None
     except Exception:
         return None
+
+
+async def watch_app_releases(container: AppContainer) -> None:
+    """Also notify open streams when the deployment script atomically replaces latest.json."""
+    bus = container.event_bus
+    releases = container.settings.releases_path
+    while True:
+        await asyncio.sleep(2)
+        if not bus.subscriber_count:
+            continue
+        code = get_latest_apk_code(releases)
+        if code and code != bus.latest_apk_code:
+            meta = await asyncio.to_thread(_read_latest_meta_sync, releases)
+            if meta and meta.get("version_code") == code and code == get_latest_apk_code(releases):
+                name = meta.get("version_name")
+                bus.notify_app_update(code, name[:40] if isinstance(name, str) else "")
 
 
 def _finalize_release_sync(
@@ -211,6 +245,7 @@ async def publish_app_release(
     finally:
         if tmp_apk is not None:
             tmp_apk.unlink(missing_ok=True)
+    container.event_bus.notify_app_update(meta["version_code"], meta["version_name"])
     return AppVersionResponse(
         has_release=True,
         has_update=True,
