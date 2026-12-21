@@ -11,7 +11,7 @@ import re
 import secrets
 import struct
 import time
-import xml.etree.ElementTree as ET
+from lxml import etree
 from typing import Any
 
 import httpx
@@ -34,6 +34,16 @@ _TOKEN_INVALID_ERRCODES = frozenset({40001, 40014, 42001})
 
 class WXBizMsgCryptError(Exception):
     """Raised when WeCom signature validation or AES decryption fails."""
+
+
+def _safe_parse_xml(xml_text: str):
+    if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", xml_text, re.IGNORECASE):
+        raise WXBizMsgCryptError("Forbidden XML declaration")
+    parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=False, encoding="utf-8")
+    try:
+        return etree.fromstring(xml_text.encode("utf-8"), parser)
+    except (etree.XMLSyntaxError, ValueError) as exc:
+        raise WXBizMsgCryptError("Malformed WeCom XML") from exc
 
 
 class WXBizMsgCrypt:
@@ -122,14 +132,11 @@ class WXBizMsgCrypt:
         return self.decrypt_message(msg_signature, timestamp, nonce, echostr)
 
     def decrypt_xml(self, msg_signature: str, timestamp: str, nonce: str, post_xml: str) -> str:
-        try:
-            root = ET.fromstring(post_xml)
-            encrypt_node = root.find("Encrypt")
-            if encrypt_node is None or not encrypt_node.text:
-                raise WXBizMsgCryptError("Missing <Encrypt> tag in XML")
-            return self.decrypt_message(msg_signature, timestamp, nonce, encrypt_node.text.strip())
-        except ET.ParseError as exc:
-            raise WXBizMsgCryptError(f"Malformed WeCom XML: {exc}") from exc
+        root = _safe_parse_xml(post_xml)
+        encrypt_node = root.find("Encrypt")
+        if encrypt_node is None or not encrypt_node.text:
+            raise WXBizMsgCryptError("Missing <Encrypt> tag in XML")
+        return self.decrypt_message(msg_signature, timestamp, nonce, encrypt_node.text.strip())
 
 
 class WeComConnector(BaseConnector):
@@ -168,10 +175,7 @@ class WeComConnector(BaseConnector):
 
     def parse_plain_xml(self, plain_xml: str) -> IngestPayload | None:
         """Parse already-decrypted WeCom callback XML into a normalized IngestPayload."""
-        try:
-            root = ET.fromstring(plain_xml)
-        except ET.ParseError as exc:
-            raise WXBizMsgCryptError(f"Malformed decrypted WeCom XML: {exc}") from exc
+        root = _safe_parse_xml(plain_xml)
 
         def _text(tag: str) -> str:
             node = root.find(tag)

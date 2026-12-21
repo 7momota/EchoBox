@@ -34,17 +34,29 @@ async def issue_device(db: Database, settings: Settings, label: str) -> dict[str
 async def device_active(request: Request, device_id: str, token: str | None = None) -> bool:
     """Call without a token only for a session whose signature has already been verified."""
     c = request.app.state.container
+    expected = _digest(c.settings, token) if token is not None else None
+    stamp = c.db.read_stamp_sync()
+    key = (stamp, device_id, expected)
+    cache = c.db.device_cache
+    now = int(time.time())
+    if stamp is not None and key in cache and cache[key] > now - 60:
+        cache.move_to_end(key)
+        request.state.device_id = device_id
+        return True
     async with c.db.connect() as conn:
         row = await (await conn.execute(
             "SELECT digest,last_seen FROM paired_devices WHERE id=?", (device_id,)
         )).fetchone()
-        if not row or (token is not None and not hmac.compare_digest(row["digest"], _digest(c.settings, token))):
+        if not row or (expected is not None and not hmac.compare_digest(row["digest"], expected)):
             return False
-        now = int(time.time())
         if row["last_seen"] <= now - 60:
             await conn.execute("UPDATE paired_devices SET last_seen=? WHERE id=? AND last_seen<=?",
                                (now, device_id, now - 60))
             await conn.commit()
+        elif stamp is not None and stamp == c.db.read_stamp_sync():
+            cache[key] = row["last_seen"]
+            if len(cache) > 256:
+                cache.popitem(last=False)
     request.state.device_id = device_id
     return True
 

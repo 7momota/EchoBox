@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import re
 import socket
 import time
 import urllib.parse
@@ -102,7 +103,13 @@ def validate_url_syntax(url: str) -> tuple[str, str]:
     try:
         ipaddress.ip_address(host)
     except ValueError:
-        pass
+        if re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){0,3}", host):
+            try:
+                literal = socket.inet_ntoa(socket.inet_aton(host))
+            except OSError as exc:
+                raise UnsafeUrlError("无效的数字 IP 地址") from exc
+            if not _is_public_ip(literal):
+                raise UnsafeUrlError("禁止访问内网/保留 IP 地址")
     else:
         if not _is_public_ip(host):
             raise UnsafeUrlError(f"禁止访问内网/保留 IP 地址: {host}")

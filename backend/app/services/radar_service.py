@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import httpx
-from bs4 import BeautifulSoup
+from lxml import html as lxml_html
 from lxml import etree
 
 from app.core.config import Settings
@@ -116,10 +116,16 @@ def _local_name(tag: Any) -> str:
     return tag.lower()
 
 
+_SIMPLE_MARKUP = re.compile(r"(?:[^<]+|</?(?:p|br|div|b|i|em|strong|span|ul|ol|li)\s*/?>)*+", re.I)
+
+
 def _strip_html_text(raw: str, max_len: int | None = None) -> str:
-    """Remove HTML markup cleanly via BeautifulSoup and collapse whitespace."""
+    """Remove HTML markup cleanly from feed fragments and collapse whitespace."""
     if not raw:
         return ""
+    if "<" not in raw and "&" not in raw:
+        clean = " ".join(raw.split())
+        return clean[:max_len].rstrip() if max_len is not None else clean
     text = raw
     # Handle double-escaped HTML fragments (common in some RSS feeds)
     if "&lt;" in text and not _HTML_TAG_RE.search(text):
@@ -127,11 +133,22 @@ def _strip_html_text(raw: str, max_len: int | None = None) -> str:
         if _HTML_TAG_RE.search(unescaped):
             text = unescaped
 
-    if _HTML_TAG_RE.search(text):
-        soup = BeautifulSoup(text, "lxml")
-        for bad in soup(["script", "style", "noscript"]):
-            bad.decompose()
-        text = soup.get_text(separator=" ")
+    if "<" in text and _SIMPLE_MARKUP.fullmatch(text):
+        text = _HTML_TAG_RE.sub(" ", text)
+        if "&" not in text:
+            clean = " ".join(text.split())
+            return clean[:max_len].rstrip() if max_len is not None else clean
+        text = html.unescape(text)
+    elif _HTML_TAG_RE.search(text):
+        try:
+            tree = lxml_html.fragment_fromstring(text, create_parent="div")
+            for hidden in tree.iter("script", "style", "noscript"):
+                if hidden.tail:
+                    hidden.tail = " " + hidden.tail
+            etree.strip_elements(tree, "script", "style", "noscript", with_tail=False)
+            text = " ".join(tree.itertext())
+        except (etree.ParserError, ValueError):
+            return ""
 
     text = html.unescape(text)
     text = _WHITESPACE_RE.sub(" ", text).strip()
@@ -145,7 +162,7 @@ def _extract_elem_text(el: Any, *, strip_html: bool = False, max_len: int | None
     if el is None:
         return ""
 
-    has_child_elements = any(isinstance(c.tag, str) for c in el)
+    has_child_elements = len(el) and any(isinstance(c.tag, str) for c in el)
     if has_child_elements:
         parts: list[str] = []
         if el.text:
@@ -162,7 +179,7 @@ def _extract_elem_text(el: Any, *, strip_html: bool = False, max_len: int | None
                 parts.append(child.tail)
         raw = " ".join(parts)
     else:
-        raw = "".join(el.itertext())
+        raw = "".join(el.itertext()) if len(el) else (el.text or "")
 
     raw = raw.strip()
     if not raw:
@@ -171,7 +188,7 @@ def _extract_elem_text(el: Any, *, strip_html: bool = False, max_len: int | None
     if strip_html:
         return _strip_html_text(raw, max_len=max_len)
 
-    cleaned = _WHITESPACE_RE.sub(" ", html.unescape(raw)).strip()
+    cleaned = " ".join(html.unescape(raw).split())
     if max_len is not None and len(cleaned) > max_len:
         cleaned = cleaned[:max_len].rstrip()
     return cleaned
@@ -184,19 +201,24 @@ def _find_first_child_text(
     strip_html: bool = False,
     max_len: int | None = None,
 ) -> str:
-    """Return the first non-empty direct child matching `local_names` in priority order."""
-    by_name: dict[str, list[Any]] = {}
-    for child in node:
-        lname = _local_name(child.tag)
-        if lname in local_names:
-            by_name.setdefault(lname, []).append(child)
-
+    """Return the first non-empty direct child matching the requested priority."""
+    by_name = node if isinstance(node, dict) else _index_children(node)
     for target in local_names:
-        for child in by_name.get(target, ()):
+        if target not in by_name:
+            continue
+        for child in by_name[target]:
             val = _extract_elem_text(child, strip_html=strip_html, max_len=max_len)
             if val:
                 return val
     return ""
+
+
+def _index_children(node: Any) -> dict[str, list[Any]]:
+    by_name: dict[str, list[Any]] = {}
+    for child in node:
+        lname = _local_name(child.tag)
+        by_name.setdefault(lname, []).append(child)
+    return by_name
 
 
 def _normalize_http_link(candidate: str, base_url: str | None = None) -> str:
@@ -214,9 +236,9 @@ def _normalize_http_link(candidate: str, base_url: str | None = None) -> str:
     return ""
 
 
-def _extract_entry_link(node: Any, *, is_atom: bool, base_url: str | None = None) -> str:
+def _extract_entry_link(node: Any, *, is_atom: bool, base_url: str | None = None, children=None) -> str:
     entry_base = (node.attrib.get(_XML_BASE_ATTR) or "").strip() or base_url
-    link_elems = [c for c in node if _local_name(c.tag) == "link"]
+    link_elems = (children if children is not None else _index_children(node)).get("link", ())
 
     if is_atom:
         # 1. Atom <link rel="alternate" href="..."/> (empty rel defaults to alternate in RFC 4287)
@@ -348,19 +370,20 @@ def parse_feed_xml(xml_bytes: bytes, *, base_url: str | None = None) -> list[dic
 
     entries: list[dict[str, str]] = []
     for node in nodes:
-        link = _extract_entry_link(node, is_atom=is_atom, base_url=feed_base)
+        children = _index_children(node)
+        link = _extract_entry_link(node, is_atom=is_atom, base_url=feed_base, children=children)
         if not link:
             continue
 
-        title = _find_first_child_text(node, ("title",), strip_html=True) or link
+        title = _find_first_child_text(children, ("title",), strip_html=True) or link
         summary = _find_first_child_text(
-            node,
+            children,
             summary_fields,
             strip_html=True,
             max_len=_SUMMARY_MAX_CHARS,
         )
-        published = _find_first_child_text(node, published_fields, strip_html=False)
-        guid = _find_first_child_text(node, guid_fields, strip_html=False)
+        published = _find_first_child_text(children, published_fields, strip_html=False)
+        guid = _find_first_child_text(children, guid_fields, strip_html=False)
         if not guid:
             guid = hashlib.sha1(f"{link}\n{title}".encode("utf-8")).hexdigest()
 

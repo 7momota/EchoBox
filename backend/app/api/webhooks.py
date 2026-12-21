@@ -6,12 +6,20 @@ import time
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 
+from app.core.devices import rate_limit
 from app.api.deps import AppContainer, get_container
 from app.connectors.wecom import WXBizMsgCryptError
 from app.connectors.wecom_kf import WeComKfConnector
 
 logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/webhooks", tags=["6. 内部与回调（图片 / 企微 / 健康检查）"])
+
+
+async def _limit_webhook(request: Request) -> None:
+    rate_limit(request, "webhooks", request.client.host if request.client else "", 180)
+
+
+router = APIRouter(prefix="/webhooks", dependencies=[Depends(_limit_webhook)],
+                    tags=["6. 内部与回调（图片 / 企微 / 健康检查）"])
 
 # Keep strong references to background sync tasks until completion
 _bg_tasks: set[asyncio.Task] = set()
@@ -85,6 +93,7 @@ async def wecom_verify_url(
 ) -> Response:
     if not container.connectors.wecom.is_enabled():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="尚未启用企业微信配置")
+    _check_window(container, timestamp, nonce, msg_signature)
     try:
         plain = container.connectors.wecom.verify_callback_url(
             msg_signature=msg_signature,
@@ -152,6 +161,7 @@ async def wecom_kf_verify_url(
 ) -> Response:
     if not container.connectors.wecom_kf.is_enabled():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="尚未启用微信客服配置")
+    _check_window(container, timestamp, nonce, msg_signature)
     try:
         plain = container.connectors.wecom_kf.verify_callback_url(
             msg_signature=msg_signature,

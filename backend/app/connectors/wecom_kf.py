@@ -6,14 +6,13 @@ import logging
 import re
 import time
 import urllib.parse
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
 from app.connectors.base import BaseConnector
-from app.connectors.wecom import WXBizMsgCrypt, WXBizMsgCryptError
+from app.connectors.wecom import WXBizMsgCrypt, WXBizMsgCryptError, _safe_parse_xml
 from app.core.config import Settings
 from app.core.http_client import get_shared_http_client
 from app.models.domain import IngestPayload, SourceType
@@ -361,8 +360,8 @@ class WeComKfConnector(BaseConnector):
     @staticmethod
     def parse_plain_event_xml(plain_xml: str) -> WeComKfEvent | None:
         try:
-            root = ET.fromstring(plain_xml)
-        except ET.ParseError:
+            root = _safe_parse_xml(plain_xml)
+        except WXBizMsgCryptError:
             return None
 
         def _text(tag: str) -> str:

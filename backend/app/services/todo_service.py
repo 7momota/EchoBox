@@ -105,7 +105,7 @@ class TodoService:
     def __init__(self, db: Database) -> None:
         self.db = db
 
-    @cached_read(3)
+    @cached_read(3, http_route="list_todos")
     async def list_todos(self, completed: str = "all") -> list[TodoResponse]:
         where = ""
         params: list[Any] = []
@@ -231,7 +231,7 @@ class TodoService:
             row = await cur.fetchone()
         return _row_to_todo(row) if row else None
 
-    @cached_read(1)
+    @cached_read(1, http_route="replacements")
     async def replacements(self) -> list[ReplacedTodo]:
         async with self.db.connect() as conn:
             rows = await (await conn.execute("""

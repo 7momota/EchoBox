@@ -18,13 +18,18 @@ class PipelineStageState:
     updated_at: float = field(default_factory=time.time)
 
 
+class SubscriberLimitError(RuntimeError):
+    pass
+
+
 class EventBus:
     """Lightweight in-process pub/sub bus for real-time SSE streaming & pipeline telemetry.
 
     Memory-bounded by per-subscriber queue size so slow/disconnected clients never leak RAM.
     """
 
-    def __init__(self, max_queue_size: int = 64) -> None:
+    def __init__(self, max_queue_size: int = 64, max_subscribers: int = 64) -> None:
+        self.max_subscribers = max_subscribers
         self._max_queue_size = max_queue_size
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._stages: dict[str, PipelineStageState] = {}
@@ -79,6 +84,8 @@ class EventBus:
 
     async def subscribe(self, heartbeat_sec: float = 20.0) -> AsyncIterator[str]:
         """Yield SSE-formatted event frames with periodic keep-alive comments."""
+        if self.subscriber_count >= self.max_subscribers:
+            raise SubscriberLimitError
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=self._max_queue_size)
         self._subscribers.add(q)
         try:

@@ -224,11 +224,15 @@ class StudyService:
     async def _card(
         self, conn: aiosqlite.Connection, item_id: str, reason: str,
         peer_id: str | None = None, revisit: PriorThought | None = None,
+        *, batch: dict | None = None,
     ) -> StudyCard:
-        row = await self._row(conn, item_id)
+        if batch is not None:
+            row, prev = batch[item_id]
+        else:
+            row = await self._row(conn, item_id)
+            prev = await _one(conn, "SELECT * FROM study_reviews WHERE item_id = ? ORDER BY seq DESC LIMIT 1",
+                              (item_id,))
         source = _source(row)
-        prev = await _one(conn, "SELECT * FROM study_reviews WHERE item_id = ? ORDER BY seq DESC LIMIT 1",
-                          (item_id,))
         if peer_id is not None:
             if peer_id == item_id:
                 raise ValueError("对读需要两篇不同的收藏")
@@ -257,7 +261,7 @@ class StudyService:
             await conn.execute("BEGIN")
             return await self._card(conn, item_id, "自选对读" if peer_id else "自主研读", peer_id)
 
-    @cached_read(6, clock=lambda s: s._now().replace(second=0, microsecond=0))
+    @cached_read(6, http_route="plan", clock=lambda s: s._now().replace(second=0, microsecond=0))
     async def today(self, limit: int = 3) -> StudyPlan:
         now = self._now()
         midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -314,12 +318,22 @@ class StudyService:
                     used_sources[best["source_type"]] += 1
                     used_categories[best["category"]] += 1
                     del candidates[best["id"]]
+            batch = {}
+            if queue:
+                ids = tuple(iid for iid, _ in queue)
+                ph = ",".join("?" for _ in ids)
+                sources = await _all(conn, f"SELECT {_SOURCES} FROM items i WHERE i.id IN ({ph})", ids)
+                reviews = await _all(conn, f"""
+                    SELECT * FROM study_reviews r WHERE r.item_id IN ({ph}) AND {_LATEST}
+                """, ids)
+                previous = {r["item_id"]: r for r in reviews}
+                batch = {r["id"]: (r, previous.get(r["id"])) for r in sources}
             cards = []
             for iid, reason in queue:
                 if followup and followup[0] == iid:
-                    cards.append(await self._card(conn, iid, reason, followup[1], followup[2]))
+                    cards.append(await self._card(conn, iid, reason, followup[1], followup[2], batch=batch))
                 else:
-                    cards.append(await self._card(conn, iid, reason))
+                    cards.append(await self._card(conn, iid, reason, batch=batch))
             return StudyPlan(local_date=now.date().isoformat(), goal=3, completed=len(week[-1]),
                              due=due_rows[0]["total"] if due_rows else 0, week=[len(ids) for ids in week],
                              saved_notes=notes[0], cards=cards)

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.core.url_norm import normalize_url
-from app.parsers.document_parser import IMAGE_EXTENSIONS, _is_image_bytes, is_document_filename
+from app.parsers.document_parser import IMAGE_EXTENSIONS, _is_image_bytes, _read_zip_member_bounded, is_document_filename
 from app.parsers.voice_parser import is_audio_filename
 
 MAX_ZIP_ENTRIES = 100
@@ -202,111 +202,122 @@ def unpack_wechat_chat_zip(raw_bytes: bytes, filename: str = "") -> UnpackedWeCh
         return UnpackedWeChatZip()
 
     with zf:
-        infos = [i for i in zf.infolist() if not i.is_dir()]
-        if not infos or len(infos) > MAX_ZIP_ENTRIES:
+        try:
+            return _unpack_members(zf, filename)
+        except (ValueError, zipfile.BadZipFile, EOFError):
             return UnpackedWeChatZip()
 
-        total_uncompressed = sum(max(0, i.file_size) for i in infos)
-        if total_uncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES:
-            return UnpackedWeChatZip()
 
-        decoded_entries: list[tuple[zipfile.ZipInfo, str, str]] = []
-        for info in infos:
-            dec_name = _decode_zip_member_name(info).replace("\\", "/")
-            if dec_name.startswith("__MACOSX/") or "/__MACOSX/" in dec_name:
-                continue
-            base = Path(dec_name).name
-            if not base or base.startswith("._"):
-                continue
-            decoded_entries.append((info, dec_name, base))
+def _unpack_members(zf: zipfile.ZipFile, filename: str) -> UnpackedWeChatZip:
+    budget = [MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES]
+    sample = None
+    infos = [i for i in zf.infolist() if not i.is_dir()]
+    if not infos or len(zf.infolist()) > MAX_ZIP_ENTRIES:
+        return UnpackedWeChatZip()
 
-        if not decoded_entries:
-            return UnpackedWeChatZip()
+    total_uncompressed = sum(max(0, i.file_size) for i in infos)
+    if total_uncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES:
+        return UnpackedWeChatZip()
 
-        txt_entries = [e for e in decoded_entries if e[2].lower().endswith(".txt")]
-        chat_txt_entry: tuple[zipfile.ZipInfo, str, str] | None = None
-        for entry in txt_entries:
-            if _is_chat_txt_candidate(entry[1], filename, len(txt_entries)):
-                chat_txt_entry = entry
-                break
+    decoded_entries: list[tuple[zipfile.ZipInfo, str, str]] = []
+    for info in infos:
+        dec_name = _decode_zip_member_name(info).replace("\\", "/")
+        if dec_name.startswith("__MACOSX/") or "/__MACOSX/" in dec_name:
+            continue
+        base = Path(dec_name).name
+        if not base or base.startswith("._"):
+            continue
+        decoded_entries.append((info, dec_name, base))
 
-        # Fallback: single .txt in a small archive whose content looks like a WeChat export
-        if chat_txt_entry is None and len(txt_entries) == 1 and len(decoded_entries) <= 15:
-            cand_info, cand_name, cand_base = txt_entries[0]
-            if cand_info.file_size <= MAX_CHAT_TEXT_BYTES:
-                sample = _decode_text_bytes(zf.read(cand_info))
-                if (
-                    _LINK_PREFIX_RE.search(sample)
-                    or _PLACEHOLDER_LINE_RE.search(sample)
-                    or ("聊天记录" in filename)
-                ):
-                    chat_txt_entry = (cand_info, cand_name, cand_base)
+    if not decoded_entries:
+        return UnpackedWeChatZip()
 
-        if chat_txt_entry is None:
-            return UnpackedWeChatZip(is_chat_export=False, mode="none")
+    txt_entries = [e for e in decoded_entries if e[2].lower().endswith(".txt")]
+    chat_txt_entry: tuple[zipfile.ZipInfo, str, str] | None = None
+    for entry in txt_entries:
+        if _is_chat_txt_candidate(entry[1], filename, len(txt_entries)):
+            chat_txt_entry = entry
+            break
 
-        chat_info, _, _ = chat_txt_entry
-        if chat_info.file_size > MAX_CHAT_TEXT_BYTES:
-            return UnpackedWeChatZip(is_chat_export=True, mode="none")
+    # Fallback: single .txt in a small archive whose content looks like a WeChat export
+    if chat_txt_entry is None and len(txt_entries) == 1 and len(decoded_entries) <= 15:
+        cand_info, cand_name, cand_base = txt_entries[0]
+        if cand_info.file_size <= MAX_CHAT_TEXT_BYTES:
+            sample = _decode_text_bytes(_read_zip_member_bounded(zf, cand_info, MAX_CHAT_TEXT_BYTES, budget))
+            if (
+                _LINK_PREFIX_RE.search(sample)
+                or _PLACEHOLDER_LINE_RE.search(sample)
+                or ("聊天记录" in filename)
+            ):
+                chat_txt_entry = (cand_info, cand_name, cand_base)
 
-        raw_txt = _decode_text_bytes(zf.read(chat_info))
-        urls, prose_lines, cleaned_full = parse_wechat_chat_text(raw_txt)
+    if chat_txt_entry is None:
+        return UnpackedWeChatZip(is_chat_export=False, mode="none")
 
-        # Collect non-chat attachments inside the same ZIP
-        extracted_files: list[ExtractedFileEntry] = []
-        for info, _, base in decoded_entries:
-            if info is chat_info:
-                continue
-            if info.file_size <= 0 or info.file_size > MAX_ATTACHMENT_BYTES:
-                continue
-            if len(extracted_files) >= MAX_EXTRACTED_FILES:
-                break
-            data = zf.read(info)
-            ext = Path(base).suffix.lower()
-            if ext in IMAGE_EXTENSIONS or _is_image_bytes(data):
-                extracted_files.append(ExtractedFileEntry(filename=base, data=data, kind="image"))
-            elif is_audio_filename(base):
-                extracted_files.append(ExtractedFileEntry(filename=base, data=data, kind="audio"))
-            elif is_document_filename(base):
-                extracted_files.append(ExtractedFileEntry(filename=base, data=data, kind="document"))
-
-        prose_chars = sum(len(ln) for ln in prose_lines)
-        extra_prose = "\n".join(prose_lines).strip()
-
-        # Case 1: Pure link share(s) (1..N links, no binary attachments, little or no surrounding chat prose)
-        if urls and not extracted_files and prose_chars < 240 and len(prose_lines) <= 3:
-            return UnpackedWeChatZip(
-                is_chat_export=True,
-                mode="urls",
-                urls=urls,
-                chat_text=cleaned_full,
-                title=urls[0].title or Path(filename).stem[:36],
-                extra_prose=extra_prose,
-            )
-
-        # Case 2: Pure media / file share(s) wrapped inside WeChat chat export ZIP
-        if extracted_files and not urls and prose_chars < 120:
-            return UnpackedWeChatZip(
-                is_chat_export=True,
-                mode="files",
-                files=extracted_files,
-                chat_text=cleaned_full,
-                title=extracted_files[0].filename,
-                extra_prose=extra_prose,
-            )
-
-        # Case 3: Genuine multi-message chat conversation (possibly with URLs and/or attachments)
-        if cleaned_full:
-            first_meaningful = (prose_lines[0] if prose_lines else (urls[0].title if urls else ""))[:36]
-            title = first_meaningful or "微信聊天记录"
-            return UnpackedWeChatZip(
-                is_chat_export=True,
-                mode="chat_text",
-                urls=urls,
-                files=extracted_files,
-                chat_text=cleaned_full,
-                title=title,
-                extra_prose=extra_prose,
-            )
-
+    chat_info, _, _ = chat_txt_entry
+    if chat_info.file_size > MAX_CHAT_TEXT_BYTES:
         return UnpackedWeChatZip(is_chat_export=True, mode="none")
+
+    raw_txt = sample if sample is not None else _decode_text_bytes(
+        _read_zip_member_bounded(zf, chat_info, MAX_CHAT_TEXT_BYTES, budget)
+    )
+    urls, prose_lines, cleaned_full = parse_wechat_chat_text(raw_txt)
+
+    # Collect non-chat attachments inside the same ZIP
+    extracted_files: list[ExtractedFileEntry] = []
+    for info, _, base in decoded_entries:
+        if info is chat_info:
+            continue
+        if info.file_size <= 0 or info.file_size > MAX_ATTACHMENT_BYTES:
+            continue
+        if len(extracted_files) >= MAX_EXTRACTED_FILES:
+            break
+        data = _read_zip_member_bounded(zf, info, MAX_ATTACHMENT_BYTES, budget)
+        ext = Path(base).suffix.lower()
+        if ext in IMAGE_EXTENSIONS or _is_image_bytes(data):
+            extracted_files.append(ExtractedFileEntry(filename=base, data=data, kind="image"))
+        elif is_audio_filename(base):
+            extracted_files.append(ExtractedFileEntry(filename=base, data=data, kind="audio"))
+        elif is_document_filename(base):
+            extracted_files.append(ExtractedFileEntry(filename=base, data=data, kind="document"))
+
+    prose_chars = sum(len(ln) for ln in prose_lines)
+    extra_prose = "\n".join(prose_lines).strip()
+
+    # Case 1: Pure link share(s) (1..N links, no binary attachments, little or no surrounding chat prose)
+    if urls and not extracted_files and prose_chars < 240 and len(prose_lines) <= 3:
+        return UnpackedWeChatZip(
+            is_chat_export=True,
+            mode="urls",
+            urls=urls,
+            chat_text=cleaned_full,
+            title=urls[0].title or Path(filename).stem[:36],
+            extra_prose=extra_prose,
+        )
+
+    # Case 2: Pure media / file share(s) wrapped inside WeChat chat export ZIP
+    if extracted_files and not urls and prose_chars < 120:
+        return UnpackedWeChatZip(
+            is_chat_export=True,
+            mode="files",
+            files=extracted_files,
+            chat_text=cleaned_full,
+            title=extracted_files[0].filename,
+            extra_prose=extra_prose,
+        )
+
+    # Case 3: Genuine multi-message chat conversation (possibly with URLs and/or attachments)
+    if cleaned_full:
+        first_meaningful = (prose_lines[0] if prose_lines else (urls[0].title if urls else ""))[:36]
+        title = first_meaningful or "微信聊天记录"
+        return UnpackedWeChatZip(
+            is_chat_export=True,
+            mode="chat_text",
+            urls=urls,
+            files=extracted_files,
+            chat_text=cleaned_full,
+            title=title,
+            extra_prose=extra_prose,
+        )
+
+    return UnpackedWeChatZip(is_chat_export=True, mode="none")

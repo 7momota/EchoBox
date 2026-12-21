@@ -57,6 +57,10 @@ def _matches(row, terms: list[str]) -> list[str]:
     return [term for term in terms if term.casefold() in haystack]
 
 
+_NON_ALNUM = re.compile(r"[\W_]+")
+_PASSAGE_BREAK = re.compile(r"(?<=[。！？!?])\s*|(?<=\.)\s+")
+
+
 def _overlaps(marked: list[dict]) -> list[dict]:
     """Flag similar excerpts for inspection, never infer provenance or a majority.
     Input is bounded by 24 short excerpts. No embedding or remote model is involved.
@@ -65,7 +69,7 @@ def _overlaps(marked: list[dict]) -> list[dict]:
     seen = []
     for item in marked:
         normalized = unicodedata.normalize("NFKC", item["text"]).casefold()
-        value = "".join(c for c in normalized if c.isalnum())
+        value = _NON_ALNUM.sub("", normalized)
         if len(value) < 28:
             continue
         shingles = {value[i:i+4] for i in range(len(value) - 3)}
@@ -95,9 +99,12 @@ def _source(row, terms: list[str], side: str = "") -> dict:
     clean = " ".join((row["content"] or "").split()) if "content" in row.keys() else ""
     clean = _PRIVATE.sub(" ", clean).strip()
     hints = [v.casefold() for v in terms]
-    passages = re.split(r"(?<=[。！？!?])\s*|(?<=\.)\s+", clean)
-    passage = max((p for p in passages if len(p.strip()) >= 8),
-                  key=lambda p: sum(k in p.casefold() for k in hints), default=clean)
+    def relevance(passage):
+        folded = passage.casefold()
+        return sum(k in folded for k in hints)
+
+    passage = max((p for p in _PASSAGE_BREAK.split(clean) if len(p.strip()) >= 8),
+                  key=relevance, default=clean)
     summary = _PRIVATE.sub(" ", row["summary"] or "").strip()
     body = passage if len(passage) >= 8 else summary
     return {
@@ -191,7 +198,7 @@ class InquiryService:
             await conn.commit()
         return {"id": body.id}
 
-    @cached_read(1, clock=lambda s: s._now().replace(second=0, microsecond=0))
+    @cached_read(1, http_route="overview", clock=lambda s: s._now().replace(second=0, microsecond=0))
     async def overview(self) -> list[dict]:
         now = _stamp(self._now())
         async with self.db.connect() as conn:

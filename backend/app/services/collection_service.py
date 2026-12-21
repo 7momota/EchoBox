@@ -9,6 +9,8 @@ import sqlite3
 import tempfile
 import urllib.parse
 import zipfile
+from collections.abc import Iterable, Sized
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -142,11 +144,17 @@ def _render_row_markdown(row: dict[str, Any], todos: list[dict[str, Any]], asset
 def _write_zip_to_target(
     target: Any,
     archive_title: str,
-    items: list[dict[str, Any]],
+    items: Iterable[dict[str, Any]],
     todos_by_item: dict[str, list[dict[str, Any]]],
     media_root: Path,
+    *,
+    total: int | None = None,
 ) -> None:
-    pad_width = max(2, len(str(max(1, len(items)))))
+    if total is None:
+        if not isinstance(items, Sized):
+            raise ValueError("A streamed export must provide its row count")
+        total = len(items)
+    pad_width = max(2, len(str(max(1, total))))
     entry_lines: list[str] = []
     written_assets: set[str] = set()
     media_root_res = media_root.resolve()
@@ -196,30 +204,71 @@ def _write_zip_to_target(
 
 def _build_zip_sync(
     archive_title: str,
-    items: list[dict[str, Any]],
+    items: Iterable[dict[str, Any]],
     todos_by_item: dict[str, list[dict[str, Any]]],
     media_root: Path,
+    *, total: int | None = None,
 ) -> bytes:
     buf = io.BytesIO()
-    _write_zip_to_target(buf, archive_title, items, todos_by_item, media_root)
+    _write_zip_to_target(buf, archive_title, items, todos_by_item, media_root, total=total)
     return buf.getvalue()
 
 
 def _build_zip_tempfile_sync(
     archive_title: str,
-    items: list[dict[str, Any]],
+    items: Iterable[dict[str, Any]],
     todos_by_item: dict[str, list[dict[str, Any]]],
     media_root: Path,
+    *, total: int | None = None,
 ) -> Path:
     fd, tmp_name = tempfile.mkstemp(prefix="echobox_export_", suffix=".zip")
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
-        _write_zip_to_target(tmp_path, archive_title, items, todos_by_item, media_root)
+        _write_zip_to_target(tmp_path, archive_title, items, todos_by_item, media_root, total=total)
         return tmp_path
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _stream_export(db_path: Path, media_root: Path, collection_id: str | None, to_file: bool | None):
+    # One read snapshot on a worker thread. Neither SQLite nor compression
+    # runs on the event loop, and no pooled connection is held while writing.
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=8)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
+        title = "EchoBox_全部情报导出"
+        source = "FROM items i"
+        params = ()
+        if collection_id:
+            params = (collection_id,)
+            col = conn.execute("SELECT name FROM collections WHERE id=?", params).fetchone()
+            if not col:
+                return None
+            title = col["name"]
+            source += " JOIN collection_items ci ON ci.item_id=i.id WHERE ci.collection_id=?"
+        total = conn.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0]
+        cursor = conn.execute(f"SELECT {_EXPORT_ITEM_COLS} {source} ORDER BY i.created_at DESC", params)
+        todos: dict[str, list[dict[str, Any]]] = {}
+
+        def rows():
+            while batch := cursor.fetchmany(250):
+                if to_file is not None:
+                    todos.clear()
+                ids = [row["id"] for row in batch]
+                ph = ",".join("?" for _ in ids)
+                sql = f"SELECT * FROM todos WHERE item_id IN ({ph}) ORDER BY is_completed, created_at"
+                for todo in conn.execute(sql, ids):
+                    todos.setdefault(todo["item_id"], []).append(dict(todo))
+                for row in batch:
+                    yield dict(row)
+
+        if to_file is None:
+            # Compatibility for callers explicitly asking for the uncompressed bundle.
+            return title, list(rows()), todos
+        build = _build_zip_tempfile_sync if to_file else _build_zip_sync
+        return f"{_safe_zip_stem(title)}.zip", build(title, rows(), todos, media_root, total=total)
 
 
 class CollectionService:
@@ -229,7 +278,7 @@ class CollectionService:
         self.db = db
         self.item_service = item_service
 
-    @cached_read(1)
+    @cached_read(1, http_route="list_collections")
     async def list_collections(self) -> list[CollectionResponse]:
         async with self.db.connect() as conn:
             cur = await conn.execute(
@@ -321,73 +370,19 @@ class CollectionService:
     async def _load_export_bundle(
         self, collection_id: str | None = None
     ) -> tuple[str, list[dict[str, Any]], dict[str, list[dict[str, Any]]]] | None:
-        archive_title = "EchoBox_全部情报导出"
-        async with self.db.connect() as conn:
-            if collection_id:
-                c_cur = await conn.execute("SELECT name FROM collections WHERE id = ?", (collection_id,))
-                col = await c_cur.fetchone()
-                if not col:
-                    return None
-                archive_title = col["name"]
-                i_cur = await conn.execute(
-                    f"""
-                    SELECT {_EXPORT_ITEM_COLS}
-                    FROM items i
-                    INNER JOIN collection_items ci ON ci.item_id = i.id
-                    WHERE ci.collection_id = ?
-                    ORDER BY i.created_at DESC
-                    """,
-                    (collection_id,),
-                )
-            else:
-                i_cur = await conn.execute(
-                    f"SELECT {_EXPORT_ITEM_COLS} FROM items i ORDER BY i.created_at DESC"
-                )
-            item_rows = [dict(r) for r in await i_cur.fetchall()]
-
-            todos_by_item: dict[str, list[dict[str, Any]]] = {}
-            if item_rows:
-                item_ids = [r["id"] for r in item_rows]
-                for start in range(0, len(item_ids), 400):
-                    chunk = item_ids[start : start + 400]
-                    ph = ",".join("?" for _ in chunk)
-                    t_cur = await conn.execute(
-                        f"SELECT * FROM todos WHERE item_id IN ({ph}) ORDER BY is_completed ASC, created_at ASC",
-                        chunk,
-                    )
-                    for t in await t_cur.fetchall():
-                        todos_by_item.setdefault(t["item_id"], []).append(dict(t))
-        return archive_title, item_rows, todos_by_item
+        return await asyncio.to_thread(
+            _stream_export, self.db.db_path, self.item_service.settings.media_path, collection_id, None,
+        )
 
     async def export_zip(self, collection_id: str | None = None) -> tuple[str, bytes] | None:
-        """Build an Obsidian/Notion-ready Markdown + assets ZIP archive in memory (compat helper)."""
-        bundle = await self._load_export_bundle(collection_id)
-        if bundle is None:
-            return None
-        archive_title, item_rows, todos_by_item = bundle
-        zip_bytes = await asyncio.to_thread(
-            _build_zip_sync,
-            archive_title,
-            item_rows,
-            todos_by_item,
-            self.item_service.settings.media_path,
+        return await asyncio.to_thread(
+            _stream_export, self.db.db_path, self.item_service.settings.media_path, collection_id, False,
         )
-        return f"{_safe_zip_stem(archive_title)}.zip", zip_bytes
 
     async def export_zip_to_file(self, collection_id: str | None = None) -> tuple[str, Path] | None:
-        """Stream ZIP directly to a temporary disk file to avoid RAM spikes on small-memory servers."""
-        bundle = await self._load_export_bundle(collection_id)
-        if bundle is None:
-            return None
-        archive_title, item_rows, todos_by_item = bundle
-        tmp_path = await asyncio.to_thread(
-            _build_zip_tempfile_sync,
-            archive_title,
-            item_rows,
-            todos_by_item,
-            self.item_service.settings.media_path,
+        return await asyncio.to_thread(
+            _stream_export, self.db.db_path, self.item_service.settings.media_path, collection_id, True,
         )
-        return f"{_safe_zip_stem(archive_title)}.zip", tmp_path
 
     async def suggest_smart_collections(self, max_suggestions: int = 6) -> list[CollectionSuggestion]:
         """Zero-LLM sub-20ms smart topic clustering from item_entities & categories."""

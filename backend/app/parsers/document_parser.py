@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import io
 import logging
 import os
 import re
 import zipfile
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -27,6 +29,38 @@ IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
 MAX_PDF_PAGES = 60
 MAX_DOC_CHARS = 18000
 MAX_DOCX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024  # Anti-ZIP-bomb guard (50 MB)
+
+
+def _read_zip_member_bounded(
+    zf: zipfile.ZipFile, info: zipfile.ZipInfo, max_bytes: int, budget: list[int], *, discard: bool = False,
+) -> bytes:
+    """Charge actual output to a shared remaining budget, including during DOCX validation."""
+    limit = min(max_bytes, budget[0])
+    if info.file_size > limit:
+        raise ValueError("ZIP 解压体积过大")
+    # ZipExtFile truncates to file_size before reporting EOF. Probe one byte
+    # beyond the allowance on a copy, preserving the original for comparison.
+    # Only stored and deflated members support bounded output in zipfile.
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise ValueError("不支持的 ZIP 压缩方法")
+    probe = copy.copy(info)
+    probe.file_size = limit + 1
+    out = bytearray()
+    size = 0
+    try:
+        with zf.open(probe) as stream:
+            while chunk := stream.read(min(65536, limit + 1 - size)):
+                size += len(chunk)
+                budget[0] -= len(chunk)
+                if size > limit:
+                    raise ValueError("ZIP 解压体积过大")
+                if not discard:
+                    out.extend(chunk)
+    except (zipfile.BadZipFile, EOFError, RuntimeError, zlib.error) as exc:
+        raise ValueError("ZIP 数据损坏") from exc
+    if size != info.file_size:
+        raise ValueError("ZIP 成员长度不一致")
+    return bytes(out)
 
 
 def is_document_filename(filename: str | None) -> bool:
@@ -111,8 +145,12 @@ def extract_text_from_document_bytes(raw_bytes: bytes, filename: str) -> tuple[s
         # Inspect ZIP uncompressed size before opening with python-docx (anti-ZIP-bomb)
         with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
             total_uncompressed = sum(info.file_size for info in zf.infolist())
-            if total_uncompressed > MAX_DOCX_UNCOMPRESSED_BYTES:
+            if len(zf.infolist()) > 2000 or total_uncompressed > MAX_DOCX_UNCOMPRESSED_BYTES:
                 raise ValueError("DOCX 解压体积过大，已跳过解析")
+
+            budget = [MAX_DOCX_UNCOMPRESSED_BYTES]
+            for info in zf.infolist():
+                _read_zip_member_bounded(zf, info, MAX_DOCX_UNCOMPRESSED_BYTES, budget, discard=True)
 
         from docx import Document
 

@@ -38,6 +38,11 @@ router = APIRouter(
 )
 
 
+def _is_https_request(request: Request, settings) -> bool:
+    return (settings.echobox_edge or request.url.scheme == "https"
+            or request.headers.get("x-forwarded-proto", "").lower() == "https")
+
+
 @router.post(
     "/session",
     dependencies=[Depends(require_access_token)],
@@ -49,14 +54,12 @@ async def create_media_session(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
     val = make_media_session_value(container.settings, getattr(request.state, "device_id", None))
-    is_https = (container.settings.echobox_edge or request.url.scheme == "https"
-                or request.headers.get("x-forwarded-proto", "").lower() == "https")
     response.set_cookie(
         key=MEDIA_SESSION_COOKIE,
         value=val,
         httponly=True,
         samesite="strict",
-        secure=is_https,
+        secure=_is_https_request(request, container.settings),
         path="/api/v1/",
         max_age=MEDIA_SESSION_TTL,
     )
@@ -67,7 +70,7 @@ async def create_media_session(
 async def clear_media_session(request: Request, response: Response,
                               container: AppContainer = Depends(get_container)) -> dict[str, Any]:
     response.delete_cookie(key=MEDIA_SESSION_COOKIE, path="/api/v1/", httponly=True, samesite="strict",
-                           secure=container.settings.echobox_edge or request.url.scheme == "https")
+                           secure=_is_https_request(request, container.settings))
     return {"ok": True}
 
 
@@ -155,7 +158,10 @@ async def update_llm_settings(
     body: LlmSettingsUpdate,
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
-    return await container.settings_service.update_llm(body)
+    try:
+        return await container.settings_service.update_llm(body)
+    except ValueError as exc:
+        raise HTTPException(422, "模型服务地址无效") from exc
 
 
 @router.put("/cookies", dependencies=[Depends(require_owner)], summary="热更新 B站 / 小黑盒 / 抖音 / 小红书 / 知乎 Cookie")

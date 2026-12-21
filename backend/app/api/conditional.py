@@ -1,8 +1,9 @@
-"""Conditional reads run after authentication and FastAPI response validation."""
-import hashlib
+"""Provide negotiation context while FastAPI runs authentication, validation and the endpoint."""
 
 from fastapi import Request, Response
 from fastapi.routing import APIRoute
+
+from app.core.response_cache import ReadRequest, accepts_gzip, matches, read_request, weak_tag
 
 
 # Only stable read models. Never tag exports, transient device state or streams.
@@ -21,15 +22,21 @@ class ConditionalRoute(APIRoute):
             return handler
 
         async def conditional(request: Request) -> Response:
-            response = await handler(request)
-            if (request.method != "GET" or response.status_code != 200
+            if request.method != "GET":
+                return await handler(request)
+            ctx = ReadRequest(self.name, request.headers.get("if-none-match", ""),
+                              accepts_gzip(request.headers.get("accept-encoding", "")))
+            token = read_request.set(ctx)
+            try:
+                response = await handler(request)
+            finally:
+                read_request.reset(token)
+            if ("etag" in response.headers or response.status_code != 200
                     or response.media_type != "application/json" or not hasattr(response, "body")):
                 return response
-            digest = hashlib.sha256(response.body).hexdigest()[:32]
-            tag = f'W/"{digest}"'
+            tag = weak_tag(response.body)
             response.headers["ETag"] = tag
-            candidates = request.headers.get("if-none-match", "").split(",")
-            if any(c.strip().removeprefix("W/") in ("*", tag[2:]) for c in candidates):
+            if matches(ctx.if_none_match, tag):
                 headers = {"ETag": tag}
                 if cache_control := response.headers.get("cache-control"):
                     headers["Cache-Control"] = cache_control

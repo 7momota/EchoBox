@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from contextlib import aclosing
 import logging
 import urllib.parse
 from typing import Any, Literal
@@ -9,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from fastapi.responses import StreamingResponse
 
 from app.api.conditional import ConditionalRoute
+from app.core.events import SubscriberLimitError
 from app.api.deps import AppContainer, get_container
 from app.core.devices import device_active
 from app.core.security import require_access_token, require_media_token
@@ -172,7 +172,10 @@ async def export_dossier(
     return Response(
         content=html_str,
         media_type="text/html; charset=utf-8",
-        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{fname}", "Cache-Control": "no-store"},
+        headers={"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; "
+                                            "base-uri 'none'; form-action 'none'; sandbox",
+                 "X-Content-Type-Options": "nosniff",
+                 "Content-Disposition": f"attachment; filename*=UTF-8''{fname}", "Cache-Control": "no-store"},
     )
 
 
@@ -235,6 +238,20 @@ async def delete_rule(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+class _EventStream(StreamingResponse):
+    """Release the reservation even if the client disconnects before the first frame."""
+
+    def __init__(self, frames, subscription, **kwargs):
+        super().__init__(frames, **kwargs)
+        self.subscription = subscription
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.subscription.aclose()
+
+
 @router.get(
     "/events/stream",
     dependencies=[Depends(require_media_token)],
@@ -244,16 +261,25 @@ async def stream_events(
     request: Request,
     container: AppContainer = Depends(get_container),
 ) -> StreamingResponse:
+    # Reserve before sending headers, without an await between check and add.
+    events = container.event_bus.subscribe()
+    try:
+        hello = await anext(events)
+    except SubscriberLimitError as exc:
+        raise HTTPException(429, "实时连接已达上限") from exc
+
     async def authorized_events():
         device_id = getattr(request.state, "device_id", None)
-        async with aclosing(container.event_bus.subscribe()) as events:
-            async for frame in events:
-                if device_id and not await device_active(request, device_id):
-                    break
-                yield frame
+        if device_id and not await device_active(request, device_id):
+            return
+        yield hello
+        async for frame in events:
+            if device_id and not await device_active(request, device_id):
+                break
+            yield frame
 
-    return StreamingResponse(
-        authorized_events(),
+    return _EventStream(
+        authorized_events(), events,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",

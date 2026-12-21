@@ -29,6 +29,7 @@ from app.core.events import EventBus
 from app.core.http_client import close_shared_http_client
 from app.core.devices import rate_limit
 from app.core.security import authenticate
+from app.core.response_cache import accepts_gzip as _accepts_gzip
 from app.parsers.heybox_parser import _pw_manager
 from app.parsers.registry import ParserRegistry
 from app.services.backup_service import BackupService
@@ -63,19 +64,6 @@ _GZIP_BYPASS_PREFIXES = (
 )
 
 
-def _accepts_gzip(header: str) -> bool:
-    for entry in header.lower().split(","):
-        coding, _, params = entry.partition(";")
-        if coding.strip() == "gzip":
-            if not params:
-                return True
-            try:
-                return float(params.strip().removeprefix("q=")) > 0
-            except ValueError:
-                return False
-    return False
-
-
 def _compact_css(document: bytes) -> bytes:
     before, css = document.split(b"<style>", 1)
     css, after = css.split(b"</style>", 1)
@@ -98,6 +86,7 @@ class SmartGZipMiddleware:
             path = scope.get("path", "")
             if (
                 path == "/"
+                or not _accepts_gzip(Request(scope).headers.get("accept-encoding", ""))
                 or path.endswith("/events/stream")
                 or path.endswith("/export")
                 or path.startswith(_GZIP_BYPASS_PREFIXES)
@@ -199,7 +188,8 @@ def build_container(settings: Settings) -> AppContainer:
         event_bus=event_bus,
     )
     queue_worker.add_post_hook(intelligence_service.on_item_completed)
-    item_service.set_entity_sync_hook(intelligence_service.sync_item_entities)
+    item_service.set_entity_sync_hook(intelligence_service.sync_item_entities,
+                                      intelligence_service.sync_many_item_entities)
 
     digest_service = DigestService(
         db=db,
@@ -430,7 +420,11 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     @app.get("/health", tags=["6. 内部与回调（图片 / 企微 / 健康检查）"], summary="检查服务运行状态")
     async def health(request: Request) -> dict:
         auth = request.headers.get("authorization", "")
+        ip = request.client.host if request.client else ""
+        rate_limit(request, "health", ip, 600)
         logged_in = auth.startswith("Bearer ") and await authenticate(request, auth[7:].strip())
+        if "authorization" in request.headers and not logged_in:
+            rate_limit(request, "auth", ip, 60)
         if settings.echobox_edge and not logged_in and (
             not request.client or request.client.host not in ("127.0.0.1", "::1") or request.headers.get("x-forwarded-proto")
         ):

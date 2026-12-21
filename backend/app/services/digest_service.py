@@ -519,7 +519,7 @@ class DigestService:
 
         return await self.get_detail(digest_id)
 
-    @cached_read(8)
+    @cached_read(8, http_route="list_digests")
     async def list_digests(self, digest_type: str | None = None, limit: int = 30) -> list[DigestListItem]:
         where = "WHERE digest_type = ?" if digest_type in ("daily", "weekly") else ""
         params = [digest_type, limit] if where else [limit]

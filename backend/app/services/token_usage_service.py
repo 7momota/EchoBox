@@ -122,7 +122,7 @@ class TokenUsageService:
             d["est_rmb"] = round(d["est_rmb"], 4)
         return total, by_op, by_model
 
-    @cached_read(1, clock=lambda s: datetime.now(_get_tz(s.tz_name)).date())
+    @cached_read(1, http_route="get_token_usage", clock=lambda s: datetime.now(_get_tz(s.tz_name)).date())
     async def get_summary(self) -> dict[str, Any]:
         tz = _get_tz(self.tz_name)
         now_local = datetime.now(tz)

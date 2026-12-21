@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import sqlite3
 import sys
+import threading
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from functools import lru_cache
@@ -12,6 +14,8 @@ from typing import AsyncIterator
 
 import aiosqlite
 import jieba
+
+from app.core.response_cache import ResponseCache
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +109,8 @@ END;
 CREATE TABLE IF NOT EXISTS feed_state (
     id INTEGER PRIMARY KEY CHECK(id = 1),
     revision INTEGER NOT NULL,
-    tags_indexed INTEGER NOT NULL DEFAULT 0
+    tags_indexed INTEGER NOT NULL DEFAULT 0,
+    facets_indexed INTEGER NOT NULL DEFAULT 0
 );
 INSERT OR IGNORE INTO feed_state (id, revision) VALUES (1, 0);
 CREATE TRIGGER IF NOT EXISTS feed_insert AFTER INSERT ON items BEGIN
@@ -371,8 +376,180 @@ CREATE TABLE IF NOT EXISTS auto_rules (
     updated_at      TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS facet_quality_counts (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    caution_cnt INTEGER NOT NULL DEFAULT 0,
+    low_cnt INTEGER NOT NULL DEFAULT 0,
+    unaudited_cnt INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS facet_category_counts (
+    category TEXT PRIMARY KEY, cnt INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_facet_cat_rank ON facet_category_counts(cnt DESC, category ASC);
+CREATE TABLE IF NOT EXISTS facet_tag_counts (
+    tag_name TEXT PRIMARY KEY, cnt INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_facet_tag_rank ON facet_tag_counts(cnt DESC, tag_name ASC);
+CREATE TABLE IF NOT EXISTS platform_counts (
+    st TEXT PRIMARY KEY, total INTEGER NOT NULL, high_c INTEGER NOT NULL, normal_c INTEGER NOT NULL,
+    low_c INTEGER NOT NULL, caution_c INTEGER NOT NULL, score_sum INTEGER NOT NULL, score_n INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS entity_stats (
+    entity_key TEXT PRIMARY KEY, entity_name TEXT NOT NULL,
+    entity_type TEXT NOT NULL DEFAULT 'concept', item_count INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_entity_stats_rank ON entity_stats(item_count DESC, entity_name ASC);
+CREATE INDEX IF NOT EXISTS idx_entity_stats_key_rank ON entity_stats(item_count DESC, entity_key ASC);
+
+-- Only active links participate in the ranked neighborhood, while
+-- entity_stats also counts archived links. Keep the two scopes separate.
+CREATE TABLE IF NOT EXISTS entity_rank (
+    entity_key TEXT NOT NULL, score INTEGER NOT NULL, created_at TEXT NOT NULL, item_id TEXT NOT NULL,
+    PRIMARY KEY(entity_key, score DESC, created_at DESC, item_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_entity_rank_item ON entity_rank(item_id, entity_key);
+
+CREATE TRIGGER IF NOT EXISTS items_rank_change AFTER UPDATE OF signal_score, created_at, is_archived ON items
+WHEN OLD.signal_score IS NOT NEW.signal_score OR OLD.created_at != NEW.created_at
+    OR OLD.is_archived != NEW.is_archived
+BEGIN
+    DELETE FROM entity_rank WHERE item_id = OLD.id;
+    INSERT INTO entity_rank SELECT entity_key, COALESCE(NEW.signal_score,3), NEW.created_at, NEW.id
+        FROM item_entities WHERE item_id = NEW.id AND NEW.is_archived = 0;
+END;
+
+-- Delete explicitly even for external connections with foreign_keys OFF.
+-- Child triggers own the decrements. A subsequent cascade finds no rows.
+CREATE TRIGGER IF NOT EXISTS items_stats_delete BEFORE DELETE ON items BEGIN
+    DELETE FROM item_tags WHERE item_id = OLD.id;
+    DELETE FROM item_entities WHERE item_id = OLD.id;
+END;
+
 CREATE INDEX IF NOT EXISTS idx_auto_rules_enabled ON auto_rules(is_enabled, priority ASC);
 """
+
+# UPDATE removes the previous contribution and applies the new one in the
+# same statement. Only constant schema fragments are interpolated here.
+def _summary_triggers(table: str, columns: str, remove: str, add: str) -> str:
+    return f"""
+    CREATE TRIGGER IF NOT EXISTS {table}_stats_add AFTER INSERT ON {table}
+    BEGIN {add} END;
+    CREATE TRIGGER IF NOT EXISTS {table}_stats_remove AFTER DELETE ON {table}
+    BEGIN {remove} END;
+    CREATE TRIGGER IF NOT EXISTS {table}_stats_change AFTER UPDATE OF {columns} ON {table}
+    BEGIN {remove} {add} END;
+    """
+
+
+def _quality_delta(row: str, sign: str) -> str:
+    return f"""
+    UPDATE facet_quality_counts SET
+        caution_cnt = caution_cnt {sign} ({row}.quality_level IS 'caution'),
+        low_cnt = low_cnt {sign} ({row}.quality_level IS 'low'),
+        unaudited_cnt = unaudited_cnt {sign} ({row}.quality_level IS NULL
+            AND {row}.status IN ('completed', 'degraded') AND COALESCE({row}.quality_override, 0) = 0)
+    WHERE id = 1 AND {row}.is_archived = 0;
+    """
+
+
+SCHEMA_SQL += _summary_triggers(
+    "items", "category, is_archived, quality_level, status, quality_override, signal_score, source_type",
+    _quality_delta("OLD", "-") + """
+    UPDATE platform_counts SET total = total - 1,
+        high_c = high_c - (OLD.quality_level IS 'high'), normal_c = normal_c - (OLD.quality_level IS 'normal'),
+        low_c = low_c - (OLD.quality_level IS 'low'), caution_c = caution_c - (OLD.quality_level IS 'caution'),
+        score_sum = score_sum - COALESCE(OLD.signal_score, 0), score_n = score_n - (OLD.signal_score IS NOT NULL)
+    WHERE st = COALESCE(NULLIF(OLD.source_type,''),'web') AND OLD.is_archived = 0;
+    DELETE FROM platform_counts WHERE st = COALESCE(NULLIF(OLD.source_type,''),'web') AND total = 0;
+    UPDATE facet_category_counts SET cnt = cnt - 1
+    WHERE category = COALESCE(NULLIF(TRIM(OLD.category), ''), '未分类') AND OLD.is_archived = 0;
+    DELETE FROM facet_category_counts
+    WHERE category = COALESCE(NULLIF(TRIM(OLD.category), ''), '未分类') AND cnt = 0;
+    """,
+    _quality_delta("NEW", "+") + """
+    INSERT INTO platform_counts SELECT COALESCE(NULLIF(NEW.source_type,''),'web'), 1,
+        NEW.quality_level IS 'high', NEW.quality_level IS 'normal',
+        NEW.quality_level IS 'low', NEW.quality_level IS 'caution',
+        COALESCE(NEW.signal_score, 0), NEW.signal_score IS NOT NULL
+    WHERE NEW.is_archived = 0 ON CONFLICT(st) DO UPDATE SET total = total + 1,
+        high_c = high_c + excluded.high_c, normal_c = normal_c + excluded.normal_c,
+        low_c = low_c + excluded.low_c, caution_c = caution_c + excluded.caution_c,
+        score_sum = score_sum + excluded.score_sum, score_n = score_n + excluded.score_n;
+    INSERT INTO facet_category_counts SELECT COALESCE(NULLIF(TRIM(NEW.category), ''), '未分类'), 1
+    WHERE NEW.is_archived = 0 ON CONFLICT(category) DO UPDATE SET cnt = cnt + 1;
+    """,
+)
+SCHEMA_SQL += _summary_triggers(
+    "item_tags", "tag, is_archived",
+    """
+    UPDATE facet_tag_counts SET cnt = cnt - 1 WHERE tag_name = TRIM(OLD.tag) AND OLD.is_archived = 0;
+    DELETE FROM facet_tag_counts WHERE tag_name = TRIM(OLD.tag) AND cnt = 0;
+    """,
+    """
+    INSERT INTO facet_tag_counts SELECT TRIM(NEW.tag), 1
+    WHERE NEW.is_archived = 0 AND TRIM(NEW.tag) != ''
+    ON CONFLICT(tag_name) DO UPDATE SET cnt = cnt + 1;
+    """,
+)
+# The covering index selects the same representative as GROUP BY entity_key,
+# including when a spelling/type changes or the first item is removed.
+SCHEMA_SQL += _summary_triggers(
+    "item_entities", "entity_key, entity_name, entity_type, item_id",
+    """
+    DELETE FROM entity_rank WHERE item_id = OLD.item_id AND entity_key = OLD.entity_key;
+    DELETE FROM entity_stats WHERE entity_key = OLD.entity_key AND item_count = 1;
+    UPDATE entity_stats SET item_count = item_count - 1,
+        (entity_name, entity_type) = (SELECT entity_name, entity_type FROM item_entities
+            WHERE entity_key = OLD.entity_key ORDER BY item_id LIMIT 1)
+    WHERE entity_key = OLD.entity_key;
+    """,
+    """
+    INSERT INTO entity_rank SELECT NEW.entity_key, COALESCE(signal_score,3), created_at, id
+        FROM items WHERE id = NEW.item_id AND is_archived = 0;
+    INSERT INTO entity_stats SELECT entity_key, entity_name, entity_type, 1 FROM item_entities
+    WHERE entity_key = NEW.entity_key ORDER BY item_id LIMIT 1
+    ON CONFLICT(entity_key) DO UPDATE SET item_count = item_count + 1,
+        entity_name = excluded.entity_name, entity_type = excluded.entity_type;
+    """,
+)
+
+
+async def _rebuild_summaries(conn: aiosqlite.Connection) -> None:
+    for table in ("facet_quality_counts", "facet_category_counts", "facet_tag_counts", "platform_counts", "entity_rank", "entity_stats"):
+        await conn.execute(f"DELETE FROM {table}")
+    await conn.execute("""
+        INSERT INTO facet_quality_counts SELECT 1,
+            COUNT(*) FILTER (WHERE quality_level = 'caution'),
+            COUNT(*) FILTER (WHERE quality_level = 'low'),
+            COUNT(*) FILTER (WHERE quality_level IS NULL AND status IN ('completed','degraded')
+                                   AND COALESCE(quality_override, 0) = 0)
+        FROM items WHERE is_archived = 0
+    """)
+    await conn.execute("""
+        INSERT INTO facet_category_counts SELECT COALESCE(NULLIF(TRIM(category), ''), '未分类'), COUNT(*)
+        FROM items WHERE is_archived = 0 GROUP BY 1
+    """)
+    await conn.execute("""
+        INSERT INTO facet_tag_counts SELECT TRIM(tag), COUNT(*) FROM item_tags
+        WHERE is_archived = 0 AND TRIM(tag) != '' GROUP BY 1
+    """)
+    await conn.execute("""
+        INSERT INTO entity_rank SELECT ie.entity_key, COALESCE(i.signal_score,3), i.created_at, i.id
+        FROM items i JOIN item_entities ie ON ie.item_id = i.id WHERE i.is_archived = 0
+    """)
+    await conn.execute("""
+        INSERT INTO platform_counts SELECT COALESCE(NULLIF(source_type,''),'web'), COUNT(*),
+            SUM(quality_level IS 'high'), SUM(quality_level IS 'normal'),
+            SUM(quality_level IS 'low'), SUM(quality_level IS 'caution'),
+            COALESCE(SUM(signal_score), 0), COUNT(signal_score)
+        FROM items WHERE is_archived = 0 GROUP BY 1
+    """)
+    await conn.execute("""
+        INSERT INTO entity_stats SELECT entity_key, entity_name, entity_type, COUNT(*)
+        FROM item_entities INDEXED BY idx_item_entities_covering GROUP BY entity_key
+    """)
+    await conn.execute("UPDATE feed_state SET facets_indexed = 1 WHERE id = 1")
+
 
 _CLEAN_RE = re.compile(r"(?:[^\w\u4e00-\u9fff]|_)+", re.UNICODE)
 
@@ -392,28 +569,23 @@ _SEARCH_STOPWORDS = frozenset(
 )
 
 
-@lru_cache(maxsize=2048)
-def _segment_short_cached(text: str) -> str:
+def _segment(text: str) -> str:
     tokens: list[str] = []
     for tok in jieba.cut_for_search(text):
-        cleaned = _CLEAN_RE.sub("", tok).strip().lower()
+        cleaned = (tok if tok.isalnum() else _CLEAN_RE.sub("", tok)).lower()
         if cleaned:
             tokens.append(cleaned)
     return " ".join(tokens)
+
+
+_segment_short_cached = lru_cache(maxsize=2048)(_segment)
 
 
 def segment_for_fts(text: str | None) -> str:
     """Tokenize Chinese/English text using jieba for SQLite FTS5 unicode61."""
     if not text:
         return ""
-    if len(text) <= 512:
-        return _segment_short_cached(text)
-    tokens: list[str] = []
-    for tok in jieba.cut_for_search(text):
-        cleaned = _CLEAN_RE.sub("", tok).strip().lower()
-        if cleaned:
-            tokens.append(cleaned)
-    return " ".join(tokens)
+    return _segment_short_cached(text) if len(text) <= 512 else _segment(text)
 
 
 def extract_search_terms(query: str) -> list[str]:
@@ -489,23 +661,24 @@ class Database:
         self._pool_loop: asyncio.AbstractEventLoop | None = None
         self._pool_enabled: bool = False
         self.data_version: int = 1
-        self._observer: aiosqlite.Connection | None = None
-        self._observer_lock: asyncio.Lock | None = None
+        self._observer: sqlite3.Connection | None = None
+        self._observer_lock = threading.Lock()
         self.read_cache: dict[str, OrderedDict[tuple, bytes]] = {}
+        self.response_cache = ResponseCache()
+        self.device_cache: OrderedDict[tuple, int] = OrderedDict()
 
     async def read_stamp(self) -> tuple[int, ...] | None:
-        # PRAGMA data_version is comparable only on the SAME connection.
-        # This connection never writes or holds an open read transaction.
-        lock = self._observer_lock
-        if self._observer is None or lock is None:
-            return None
-        async with lock:
+        return self.read_stamp_sync()
+
+    def read_stamp_sync(self) -> tuple[int, ...] | None:
+        # data_version is comparable only on this connection. Never cache it.
+        with self._observer_lock:
             if self._observer is None:
                 return None
-            rows = await self._observer.execute_fetchall(
+            row = self._observer.execute(
                 "SELECT revision, data_version FROM feed_state, pragma_data_version WHERE id = 1"
-            )
-            return (*rows[0], self.data_version)
+            ).fetchone()
+            return (*row, self.data_version) if row else None
 
     def bump_version(self) -> int:
         """Increment monotonic mutation version to invalidate derived read caches & weak ETags."""
@@ -534,9 +707,16 @@ class Database:
         async with self.connect() as conn:
             await conn.execute("PRAGMA journal_mode = WAL;")
             await conn.execute("PRAGMA wal_autocheckpoint = 1000;")
-            await conn.executescript(SCHEMA_SQL)
-            # Serialize migrations and roll back all new columns/indexes together.
-            await conn.execute("BEGIN IMMEDIATE")
+            # executescript commits any prior transaction. Capture missing tables
+            # under the same write lock as schema creation and the rebuild.
+            await conn.executescript("""
+                BEGIN IMMEDIATE;
+                CREATE TEMP TABLE prior_tables AS SELECT name FROM sqlite_master WHERE type='table';
+            """ + SCHEMA_SQL)
+            prior = {r[0] for r in await conn.execute_fetchall("SELECT name FROM prior_tables")}
+            await conn.execute("DROP TABLE temp.prior_tables")
+            if "facets_indexed" not in {r[1] for r in await conn.execute_fetchall("PRAGMA table_info(feed_state)")}:
+                await conn.execute("ALTER TABLE feed_state ADD COLUMN facets_indexed INTEGER NOT NULL DEFAULT 0")
             # Safe additive migrations for pre-existing databases
             cur = await conn.execute("PRAGMA table_info(todos)")
             todo_cols = {r["name"] for r in await cur.fetchall()}
@@ -605,9 +785,15 @@ class Database:
                 "CREATE INDEX IF NOT EXISTS idx_usage_summary "
                 "ON token_usage(operation, model, created_at, prompt_tokens, completion_tokens, total_tokens)"
             )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_items_high_time ON items(created_at) WHERE quality_level='high'"
+            )
             # The index and its migration marker must commit together, including on retry.
-            marker = await conn.execute("SELECT tags_indexed FROM feed_state WHERE id = 1")
-            if not (await marker.fetchone())[0]:
+            indexed, facets = (await conn.execute_fetchall(
+                "SELECT tags_indexed, facets_indexed FROM feed_state WHERE id = 1"
+            ))[0]
+            repair_tags = not indexed or "item_tags" not in prior
+            if repair_tags:
                 await conn.execute("""
                     INSERT OR IGNORE INTO item_tags (item_id, tag, is_archived, created_at)
                     SELECT i.id, j.value, i.is_archived, i.created_at
@@ -615,6 +801,12 @@ class Database:
                     WHERE j.type = 'text' AND j.value != ''
                 """)
                 await conn.execute("UPDATE feed_state SET tags_indexed = 1 WHERE id = 1")
+
+            required = {"facet_quality_counts", "facet_category_counts", "facet_tag_counts",
+                        "item_entities", "platform_counts", "entity_rank", "entity_stats"}
+            if (repair_tags or not facets or not required <= prior
+                    or not await conn.execute_fetchall("SELECT 1 FROM facet_quality_counts WHERE id=1")):
+                await _rebuild_summaries(conn)
 
             # Backfill completed_at for existing completed/degraded rows so poll_events tracks true completions
             await conn.execute(
@@ -658,7 +850,6 @@ class Database:
                     item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE
                 ) WITHOUT ROWID
             """)
-            await conn.execute("CREATE INDEX IF NOT EXISTS idx_receipts_item ON ingest_receipts(item_id)")
             # Historical duplicates, forced copies and uploaded media are legitimate.
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_receipts_item ON ingest_receipts(item_id)")
             # Designate only one existing row per URL, never delete or merge old data.
@@ -706,9 +897,15 @@ class Database:
             await conn.commit()
 
         if self._pool_enabled and self._observer is None:
-            self._observer_lock = asyncio.Lock()
-            self._observer = await self._open_tuned_connection()
-            await self._observer.execute("PRAGMA query_only = ON")
+            observer = sqlite3.connect(self.db_path.resolve().as_uri() + "?mode=ro",
+                                       uri=True, check_same_thread=False)
+            try:
+                observer.execute("PRAGMA query_only = ON")
+                observer.execute("PRAGMA busy_timeout = 8000")
+            except Exception:
+                observer.close()
+                raise
+            self._observer = observer
 
     async def optimize_db(self) -> dict[str, int | str]:
         """Run PRAGMA optimize + WAL checkpoint(TRUNCATE) and return compact DB diagnostics."""
@@ -755,17 +952,13 @@ class Database:
         """Optimize query planner stats and close all pooled SQLite connections cleanly."""
         self._pool_enabled = False
         conns = list(self._pool)
-        if self._observer is not None:
-            lock = self._observer_lock
-            if lock is not None:
-                async with lock:
-                    if self._observer is not None:
-                        await self._observer.close()
-                        self._observer = None
-            else:
-                await self._observer.close()
+        with self._observer_lock:
+            if self._observer is not None:
+                self._observer.close()
                 self._observer = None
-        self._observer_lock = None
+            self.bump_version()
+        self.response_cache.clear()
+        self.device_cache.clear()
         self.read_cache.clear()
         self._pool.clear()
         self._pool_loop = None

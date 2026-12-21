@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import struct
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -25,6 +27,24 @@ from app.parsers.bilibili_parser import parse_bilibili_cookie_input
 from app.services.kf_gate import KfGate
 from app.services.pair_gate import DevicePairGate
 from app.services.prompt_defaults import DEFAULT_PROMPTS
+
+
+def _sanitize_error_detail(exc: Exception | str) -> str:
+    # Strip request URLs and common credential formats before truncating.
+    prefix = f"{type(exc).__name__} " if isinstance(exc, Exception) else ""
+    text = re.sub(r"(?i)\bhttps?://[^\s]+", "[URL]", str(exc))
+    text = re.sub(r"(?i)\b(?:bearer\s+|sk-)[^\s]+", "[redacted]", text)
+    text = re.sub(r"(?i)\b(?:api[_-]?key|token|cookie|authorization)['\"]?\s*[:=].*",
+                  "[redacted]", text, flags=re.S)
+    return (prefix + " ".join(text.split()))[:160]
+
+
+def _validate_base_url(value: str) -> None:
+    parsed = urlsplit(value)
+    _ = parsed.port
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None
+            or "\\" in value or re.search(r"[\s\x00-\x1f\x7f-\x9f]", value) or "%" in parsed.netloc):
+        raise ValueError("模型服务地址无效")
 
 
 class SettingsService:
@@ -190,6 +210,9 @@ class SettingsService:
         }
 
     async def update_llm(self, payload: LlmSettingsUpdate) -> dict[str, Any]:
+        for slot in (payload.text, payload.vision, payload.asr):
+            if slot and slot.base_url:
+                _validate_base_url(slot.base_url)
         stored_raw = await self._get_raw("llm") or {}
         stored_had_vision = isinstance(stored_raw.get("vision"), dict) and bool(stored_raw["vision"])
         had_explicit_vision = stored_had_vision
@@ -338,10 +361,10 @@ class SettingsService:
                 return TestConnectionResponse(
                     ok=True,
                     target=target,
-                    message=f"连接成功（模型 {cfg['model']} 返回: {reply[:40]}）",
+                    message=f"连接成功（模型 {cfg['model']} 返回: {_sanitize_error_detail(reply)[:40]}）",
                 )
             except Exception as exc:
-                return TestConnectionResponse(ok=False, target=target, message=f"调用失败: {exc}")
+                return TestConnectionResponse(ok=False, target=target, message=f"调用失败: {_sanitize_error_detail(exc)}")
 
         if target == "cookie_bilibili":
             cookies = await self.get_cookies()
@@ -375,7 +398,7 @@ class SettingsService:
                     message="B站 Cookie 已失效，请重新粘贴 SESSDATA",
                 )
             except Exception as exc:
-                return TestConnectionResponse(ok=False, target=target, message=f"检测异常: {exc}")
+                return TestConnectionResponse(ok=False, target=target, message=f"检测异常: {_sanitize_error_detail(exc)}")
 
         if target == "cookie_heybox":
             cookies = await self.get_cookies()
@@ -464,10 +487,10 @@ class SettingsService:
                 return TestConnectionResponse(
                     ok=False,
                     target=target,
-                    message=f"小黑盒 Cookie 已失效{f'（{msg}）' if msg else ''}，请重新登录同步",
+                    message=f"小黑盒 Cookie 已失效{f'（{_sanitize_error_detail(msg)}）' if msg else ''}，请重新登录同步",
                 )
             except Exception as exc:
-                return TestConnectionResponse(ok=False, target=target, message=f"小黑盒登录态检测异常: {exc}")
+                return TestConnectionResponse(ok=False, target=target, message=f"小黑盒登录态检测异常: {_sanitize_error_detail(exc)}")
 
         if target == "cookie_douyin":
             cookies = await self.get_cookies()
@@ -577,42 +600,42 @@ class SettingsService:
                         files={"file": ("probe.wav", silent_wav, "audio/wav")},
                         timeout=20.0,
                     )
-                if resp.status_code == 200:
-                    return TestConnectionResponse(
-                        ok=True,
-                        target=target,
-                        message=f"ASR 真实鉴权与模型探测通过（{model}）",
-                    )
-                err_msg = _extract_err(resp)
-                if resp.status_code in (401, 403):
-                    return TestConnectionResponse(
-                        ok=False,
-                        target=target,
-                        message=f"ASR 鉴权失败 (HTTP {resp.status_code})：API Key 无效或已过期{f'（{err_msg}）' if err_msg else ''}",
-                    )
-                # Some providers reject silent/ultra-short probe audio with 400 even when auth is valid:
-                # confirm auth via GET /models before concluding
-                err_low = err_msg.lower()
-                if resp.status_code in (400, 422) and any(
-                    k in err_low for k in ("short", "empty", "silent", "duration", "no speech", "speech")
-                ) and not any(k in err_low for k in ("model", "token", "key", "auth")):
-                    m_resp = await client.get(
-                        f"{base_url}/models",
-                        headers={"Authorization": f"Bearer {api_key}"},
-                        timeout=15.0,
-                    )
-                    if m_resp.status_code == 200:
+                    if resp.status_code == 200:
                         return TestConnectionResponse(
                             ok=True,
                             target=target,
-                            message=f"ASR 鉴权通过（{model} @ {base_url}）",
+                            message=f"ASR 真实鉴权与模型探测通过（{model}）",
                         )
-                return TestConnectionResponse(
-                    ok=False,
-                    target=target,
-                    message=f"ASR 接口返回异常 (HTTP {resp.status_code})：{err_msg or '请检查 Base URL、模型名与余额'}",
-                )
+                    err_msg = _sanitize_error_detail(_extract_err(resp).replace(api_key, "[redacted]"))
+                    if resp.status_code in (401, 403):
+                        return TestConnectionResponse(
+                            ok=False,
+                            target=target,
+                            message=f"ASR 鉴权失败 (HTTP {resp.status_code})：API Key 无效或已过期{f'（{err_msg}）' if err_msg else ''}",
+                        )
+                    # Some providers reject silent/ultra-short probe audio with 400 even when auth is valid:
+                    # confirm auth via GET /models before concluding
+                    err_low = err_msg.lower()
+                    if resp.status_code in (400, 422) and any(
+                        k in err_low for k in ("short", "empty", "silent", "duration", "no speech", "speech")
+                    ) and not any(k in err_low for k in ("model", "token", "key", "auth")):
+                        m_resp = await client.get(
+                            f"{base_url}/models",
+                            headers={"Authorization": f"Bearer {api_key}"},
+                            timeout=15.0,
+                        )
+                        if m_resp.status_code == 200:
+                            return TestConnectionResponse(
+                                ok=True,
+                                target=target,
+                                message=f"ASR 鉴权通过（{model}）",
+                            )
+                    return TestConnectionResponse(
+                        ok=False,
+                        target=target,
+                        message=f"ASR 接口返回异常 (HTTP {resp.status_code})：{err_msg or '请检查 Base URL、模型名与余额'}",
+                    )
             except Exception as exc:
-                return TestConnectionResponse(ok=False, target=target, message=f"ASR 连接失败: {exc}")
+                return TestConnectionResponse(ok=False, target=target, message=f"ASR 连接失败: {_sanitize_error_detail(exc)}")
 
         return TestConnectionResponse(ok=False, target=target, message="未知测试目标")

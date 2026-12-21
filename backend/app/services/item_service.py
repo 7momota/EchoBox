@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 import random
-import re
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -21,6 +21,7 @@ from app.core.db import (
     build_fts_or_query_from_terms,
     build_fts_relaxed_query,
     extract_search_terms,
+    segment_for_fts,
 )
 from app.core.events import EventBus
 from app.core.tz import get_local_tz
@@ -44,7 +45,6 @@ from app.models.schemas import (
     KbCitedItem,
     PollEventItem,
     PollEventsResponse,
-    QualityAuditOutput,
     ReviewResponse,
     SemanticSearchHit,
     SemanticSearchResponse,
@@ -56,6 +56,20 @@ from app.parsers.registry import ParserRegistry, extract_first_url
 from app.parsers.snapshot_utils import load_offline_snapshot_sync
 from app.services.llm_service import LLMService, summary_to_search_text
 from app.services.queue_worker import QueueWorker
+from app.services.settings_service import _sanitize_error_detail
+
+from app.services.item_helpers import (
+    _escape_like as _escape_like,
+    _stage_uploaded_bytes_sync as _stage_uploaded_bytes_sync,
+    _item_search_text as _item_search_text,
+    _item_tags as _item_tags,
+    _parse_quality_audit as _parse_quality_audit,
+    _apply_quality_scope_filter as _apply_quality_scope_filter,
+    _LIST_ITEM_COLS as _LIST_ITEM_COLS,
+    _BM25_WEIGHTED as _BM25_WEIGHTED,
+    _parse_audit_summary_fast as _parse_audit_summary_fast,
+    _row_to_list_item as _row_to_list_item,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -70,137 +84,6 @@ _IMAGE_MIME_BY_EXT: dict[str, str] = {
     ".gif": "image/gif",
     ".bmp": "image/bmp",
 }
-
-
-def _escape_like(term: str) -> str:
-    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-
-
-def _stage_uploaded_bytes_sync(media_root: Path, item_id: str, raw_bytes: bytes, filename: str | None) -> str:
-    now = datetime.now(timezone.utc)
-    ext = re.sub(r"[^a-z0-9.]", "", Path(filename or "upload.bin").suffix.lower())[:12]
-    if not ext or not ext.startswith(".") or ext == ".":
-        ext = ".bin"
-    rel = f"{now.year:04d}/{now.month:02d}/{item_id}_raw{ext}"
-    out = media_root / rel
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(raw_bytes)
-    return rel
-
-
-def _item_search_text(row: Any, user_note: str | None) -> str:
-    text = row["summary_tldr"] or row["raw_text"] or ""
-    if row["summary_blocks_json"]:
-        try:
-            summary = SummaryOutput.model_validate_json(row["summary_blocks_json"])
-            text = summary_to_search_text(summary)
-        except ValueError:
-            pass
-    return f"{text}\n{user_note}".strip() if user_note else text
-
-
-def _item_tags(raw: str | None) -> list[str]:
-    # A malformed legacy value should not prevent opening the whole feed or detail.
-    try:
-        tags = json.loads(raw or "[]")
-    except (ValueError, TypeError):
-        return []
-    return [tag for tag in tags if isinstance(tag, str)] if isinstance(tags, list) else []
-
-
-def _parse_quality_audit(raw_json: str | None) -> QualityAuditOutput | None:
-    if not raw_json:
-        return None
-    try:
-        return QualityAuditOutput.model_validate_json(raw_json)
-    except Exception:
-        return None
-
-
-def _apply_quality_scope_filter(where: list[str], params: list[Any], quality_scope: str | None) -> None:
-    scope = (quality_scope or "").strip().lower()
-    if not scope or scope == "all":
-        return
-    if scope == "trusted":
-        where.append("(i.quality_level IS NULL OR i.quality_level NOT IN ('low', 'caution'))")
-    elif scope == "quarantine":
-        where.append("i.quality_level IN ('low', 'caution')")
-    elif scope in ("high", "normal", "low", "caution"):
-        where.append("i.quality_level = ?")
-        params.append(scope)
-
-
-_LIST_ITEM_COLS = """
-    i.id, i.connector, i.source_type, i.status, i.degraded_reason, i.error_message,
-    i.raw_url, i.canonical_url, i.user_note, i.thumb_path, i.parsed_title,
-    i.summary_tldr, i.category, i.tags_json, i.is_read, i.is_starred, i.is_archived,
-    i.remind_at, i.last_reviewed_at, i.review_count, i.has_snapshot,
-    i.quality_level, i.signal_score, CASE WHEN i.quality_level IN ('low','caution')
-        THEN i.quality_audit_json END AS quality_audit_json, i.quality_override,
-    i.created_at, i.updated_at
-""".strip()
-
-_BM25_WEIGHTED = "bm25(items_fts, 0.0, 5.0, 1.5, 3.0)"
-
-
-def _parse_audit_summary_fast(raw_json: str | None) -> tuple[str | None, list[str]]:
-    """Extract only verdict_reason & red_flags via lightweight json.loads (skips full Pydantic validation per card)."""
-    if not raw_json:
-        return None, []
-    try:
-        obj = json.loads(raw_json)
-        if not isinstance(obj, dict):
-            return None, []
-        vr = obj.get("verdict_reason")
-        rf = obj.get("red_flags")
-        flags = [str(x) for x in rf[:6]] if isinstance(rf, list) else []
-        return (str(vr) if vr else None), flags
-    except Exception:
-        return None, []
-
-
-def _row_to_list_item(row: Any) -> ItemListItem:
-    keys = row.keys() if hasattr(row, "keys") else ()
-    has_snap = bool(row["has_snapshot"]) if "has_snapshot" in keys else False
-    if not has_snap and "parsed_meta_json" in keys and row["parsed_meta_json"]:
-        try:
-            meta_obj = json.loads(row["parsed_meta_json"])
-            has_snap = bool(isinstance(meta_obj, dict) and meta_obj.get("snapshot_path"))
-        except Exception:
-            has_snap = False
-    verdict_reason, red_flags = _parse_audit_summary_fast(
-        row["quality_audit_json"] if "quality_audit_json" in keys else None
-    )
-    return ItemListItem(
-        id=row["id"],
-        connector=row["connector"],
-        source_type=row["source_type"],
-        status=row["status"],
-        degraded_reason=row["degraded_reason"],
-        error_message=row["error_message"],
-        raw_url=row["raw_url"],
-        canonical_url=row["canonical_url"] if "canonical_url" in keys else None,
-        user_note=row["user_note"],
-        thumb_path=row["thumb_path"],
-        parsed_title=row["parsed_title"],
-        summary_tldr=row["summary_tldr"],
-        category=row["category"] or "未分类",
-        tags=_item_tags(row["tags_json"]),
-        is_read=bool(row["is_read"]),
-        is_starred=bool(row["is_starred"]),
-        is_archived=bool(row["is_archived"]),
-        remind_at=row["remind_at"] if "remind_at" in keys else None,
-        last_reviewed_at=row["last_reviewed_at"] if "last_reviewed_at" in keys else None,
-        review_count=int(row["review_count"] or 0) if "review_count" in keys else 0,
-        has_snapshot=has_snap,
-        quality_level=row["quality_level"] if "quality_level" in keys else None,
-        signal_score=row["signal_score"] if "signal_score" in keys else None,
-        verdict_reason=verdict_reason,
-        red_flags=red_flags,
-        quality_override=bool(row["quality_override"]) if "quality_override" in keys else False,
-        created_at=row["created_at"],
-        updated_at=row["updated_at"],
-    )
 
 
 class ItemService:
@@ -221,10 +104,13 @@ class ItemService:
         self.queue_worker = queue_worker
         self.llm_service = llm_service or queue_worker.llm_service
         self.event_bus = event_bus or getattr(queue_worker, "event_bus", None)
+        self._page_cursors: OrderedDict[tuple, tuple[str, str]] = OrderedDict()
         self._inbox_total: tuple[int, int] | None = None
         self._entity_sync_hook: Any = None
+        self._batch_entity_sync_hook: Any = None
 
-    def set_entity_sync_hook(self, hook: Any) -> None:
+    def set_entity_sync_hook(self, hook: Any, batch_hook: Any = None) -> None:
+        self._batch_entity_sync_hook = batch_hook
         self._entity_sync_hook = hook
 
     async def _merge_duplicate(self, conn: aiosqlite.Connection, payload: IngestPayload, canonical_url: str,
@@ -420,7 +306,7 @@ class ItemService:
             )
         return IngestResponse(item_id=item_id, status=ItemStatus.PENDING, source_type=source_type)
 
-    @cached_read(48)
+    @cached_read(48, http_route="list_items")
     async def list_items(
         self,
         page: int = 1,
@@ -509,17 +395,24 @@ class ItemService:
             else:
                 count_cur = await conn.execute(f"SELECT COUNT(*) {from_join} {where_sql}", params)
                 total = (await count_cur.fetchone())[0]
-            rows_cur = await conn.execute(
-                f"""
-                SELECT {_LIST_ITEM_COLS}
-                {from_join}
-                {where_sql}
-                ORDER BY {order_by}
-                LIMIT ? OFFSET ?
-                """,
-                [*params, page_size, offset],
+            stamp = self.db.read_stamp_sync() if not clean_tag else None
+            scope = (stamp, where_sql, tuple(params), page_size)
+            seek = self._page_cursors.get((scope, page - 1)) if stamp else None
+            if seek:
+                where_sql += (" AND " if where_sql else "WHERE ") + "(i.created_at, i.id) < (?, ?)"
+                params.extend(seek)
+            rows = await conn.execute_fetchall(
+                f"SELECT {_LIST_ITEM_COLS} {from_join} {where_sql} ORDER BY {order_by} LIMIT ?"
+                + ("" if seek else " OFFSET ?"),
+                [*params, page_size] if seek else [*params, page_size, offset],
             )
-            rows = await rows_cur.fetchall()
+            if (stamp and len(rows) == page_size and stamp == self.db.read_stamp_sync()
+                    and len(str(scope)) <= 2048):
+                key = (scope, page)
+                self._page_cursors[key] = (rows[-1]["created_at"], rows[-1]["id"])
+                self._page_cursors.move_to_end(key)
+                if len(self._page_cursors) > 256:
+                    self._page_cursors.popitem(last=False)
 
         return ItemListResponse(
             items=[_row_to_list_item(r) for r in rows], total=total, page=page, page_size=page_size
@@ -785,7 +678,7 @@ class ItemService:
                 top_k=limit,
             )
         except Exception as exc:
-            logger.warning("AI semantic search failed (%s), falling back to local generalized search", exc)
+            logger.warning("AI semantic search failed (%s), falling back to local generalized search", type(exc).__name__)
             local = await self.list_items(
                 page=1,
                 page_size=limit,
@@ -807,7 +700,7 @@ class ItemService:
                     SemanticSearchHit(item=it, score=60, reason="本地泛化关键词命中")
                     for it in local.items
                 ],
-                fallback_note=f"AI 语义搜暂不可用，已自动回退为本地泛化搜索（{exc}）",
+                fallback_note=f"AI 语义搜暂不可用，已自动回退为本地泛化搜索（{_sanitize_error_detail(exc)}）",
             )
 
         matched_ids = [
@@ -892,7 +785,7 @@ class ItemService:
             cards = {row["id"]: _row_to_list_item(row) for row in await cursor.fetchall()}
         return [cards[iid] for iid in ids if iid in cards]
 
-    @cached_read(24)
+    @cached_read(24, http_route="get_item")
     async def get_detail(self, item_id: str) -> ItemDetail | None:
         async with self.db.connect() as conn:
             cur = await conn.execute("SELECT * FROM items WHERE id = ?", (item_id,))
@@ -1482,50 +1375,27 @@ class ItemService:
 
         return await self.get_detail(item_id)
 
-    @cached_read(1)
+    @cached_read(1, http_route="get_item_facets")
     async def get_facets(self) -> ItemFacetsResponse:
         """Aggregate active categories, tags, and quarantine/audit counts in SQL with version cache."""
         async with self.db.connect() as conn:
-            q_cur = await conn.execute(
-                """
-                SELECT
-                    SUM(CASE WHEN quality_level = 'caution' THEN 1 ELSE 0 END) AS caution_cnt,
-                    SUM(CASE WHEN quality_level = 'low' THEN 1 ELSE 0 END) AS low_cnt,
-                    SUM(CASE WHEN quality_level IS NULL
-                              AND status IN ('completed', 'degraded')
-                              AND COALESCE(quality_override, 0) = 0 THEN 1 ELSE 0 END) AS unaudited_cnt
-                FROM items
-                WHERE is_archived = 0
-                """
-            )
-            q_row = await q_cur.fetchone()
-            caution_count = int((q_row["caution_cnt"] if q_row else 0) or 0)
-            low_count = int((q_row["low_cnt"] if q_row else 0) or 0)
-            unaudited_count = int((q_row["unaudited_cnt"] if q_row else 0) or 0)
-
-            c_cur = await conn.execute(
-                """
-                SELECT COALESCE(NULLIF(TRIM(category), ''), '未分类') AS cat, COUNT(*) AS cnt
-                FROM items
-                WHERE is_archived = 0
-                GROUP BY cat
-                ORDER BY cnt DESC, cat ASC
-                LIMIT 24
-                """
-            )
-            cats = [FacetEntry(name=r["cat"], count=int(r["cnt"])) for r in await c_cur.fetchall()]
-
-            t_cur = await conn.execute(
-                """
-                SELECT TRIM(tag) AS tag_name, COUNT(*) AS cnt
-                FROM item_tags
-                WHERE is_archived = 0 AND TRIM(tag) != ''
-                GROUP BY tag_name
-                ORDER BY cnt DESC, tag_name ASC
-                LIMIT 40
-                """
-            )
-            tags = [FacetEntry(name=r["tag_name"], count=int(r["cnt"])) for r in await t_cur.fetchall()]
+            # One snapshot and one round trip for the three ranked sets.
+            rows = await conn.execute_fetchall("""
+                SELECT 0 AS kind, NULL AS name, caution_cnt, low_cnt, unaudited_cnt
+                FROM facet_quality_counts WHERE id=1
+                UNION ALL
+                SELECT 1, category, cnt, 0, 0 FROM (
+                    SELECT category, cnt FROM facet_category_counts ORDER BY cnt DESC, category LIMIT 24
+                )
+                UNION ALL
+                SELECT 2, tag_name, cnt, 0, 0 FROM (
+                    SELECT tag_name, cnt FROM facet_tag_counts ORDER BY cnt DESC, tag_name LIMIT 40
+                )
+            """)
+            _, _, caution_count, low_count, unaudited_count = rows[0]
+            cats, tags = [], []
+            for kind, name, count, _, _ in rows[1:]:
+                (cats if kind == 1 else tags).append(FacetEntry(name=name, count=count))
 
         res = ItemFacetsResponse(
             categories=cats,
@@ -1537,7 +1407,7 @@ class ItemService:
         )
         return res
 
-    @cached_read(6, clock=lambda s: datetime.now(timezone.utc).strftime("%Y%m%d%H%M"),
+    @cached_read(6, http_route="get_review_items", clock=lambda s: datetime.now(timezone.utc).strftime("%Y%m%d%H%M"),
                  bypass=lambda limit=3, refresh=False: refresh)
     async def get_review_data(self, limit: int = 3, refresh: bool = False) -> ReviewResponse:
         """Anti-dust daily review + due/upcoming 'remind me later' items."""
@@ -1866,6 +1736,44 @@ class ItemService:
             self.db.bump_version()
             return int(cur.rowcount or 0)
 
+    async def _batch_add_tag(self, conn, ids: list[str], tag: str, now: str) -> list[str]:
+        ph = ",".join("?" for _ in ids)
+        sql = f"""SELECT rowid, id, parsed_title, summary_tldr, raw_text, summary_blocks_json,
+                        user_note, category, tags_json FROM items WHERE id IN ({ph}) ORDER BY id"""
+
+        def prepare(rows):
+            updates, documents = [], []
+            for row in rows:
+                tags = _item_tags(row["tags_json"])
+                if tag in tags or len(tags) >= 16:
+                    continue
+                tags.append(tag)
+                updates.append((json.dumps(tags, ensure_ascii=False), now, row["id"]))
+                documents.append((
+                    row["rowid"], row["id"], segment_for_fts(row["parsed_title"]),
+                    segment_for_fts(_item_search_text(row, row["user_note"])),
+                    segment_for_fts(" ".join([row["category"] or "", *tags])),
+                ))
+            return updates, documents
+
+        # Check only the affected inputs under the lock. Background writes to
+        # unrelated items must not starve the batch.
+        while True:
+            rows = await conn.execute_fetchall(sql, ids)
+            updates, documents = await asyncio.to_thread(prepare, rows)
+            if not updates:
+                return []
+            await conn.execute("BEGIN IMMEDIATE")
+            if rows == await conn.execute_fetchall(sql, ids):
+                break
+            await conn.rollback()
+        await conn.executemany("UPDATE items SET tags_json=?, updated_at=? WHERE id=?", updates)
+        await conn.executemany("DELETE FROM items_fts WHERE rowid=?", [(r[0],) for r in documents])
+        await conn.executemany(
+            "INSERT INTO items_fts(rowid,item_id,title_seg,summary_seg,tags_seg) VALUES(?,?,?,?,?)", documents
+        )
+        return [r[1] for r in documents]
+
     async def batch_items(self, req: BatchItemsRequest) -> BatchItemsResponse:
         """Atomic batch operations for multi-selected feed items."""
         ids = list(dict.fromkeys(x.strip() for x in req.item_ids if x and x.strip()))[:100]
@@ -1925,33 +1833,8 @@ class ItemService:
                 clean_tag = (req.tag or "").strip().lstrip("#")[:32]
                 if not clean_tag:
                     raise ValueError("请填写要批量添加的标签名")
-                await conn.execute("BEGIN IMMEDIATE")
-                rcur = await conn.execute(
-                    f"""
-                    SELECT id, parsed_title, summary_tldr, raw_text, summary_blocks_json,
-                           user_note, category, tags_json
-                    FROM items WHERE id IN ({ph})
-                    """,
-                    ids,
-                )
-                rows = list(await rcur.fetchall())
-                for r in rows:
-                    tags = _item_tags(r["tags_json"])
-                    if clean_tag not in tags and len(tags) < 16:
-                        merged = [*tags, clean_tag]
-                        await conn.execute(
-                            "UPDATE items SET tags_json = ?, updated_at = ? WHERE id = ?",
-                            (json.dumps(merged, ensure_ascii=False), now, r["id"]),
-                        )
-                        await self.db.sync_item_fts(
-                            conn,
-                            item_id=r["id"],
-                            title=r["parsed_title"] or "",
-                            summary_text=_item_search_text(r, r["user_note"]),
-                            tags_text=" ".join([r["category"] or "", *merged]),
-                        )
-                        tag_synced_ids.append(r["id"])
-                        affected += 1
+                tag_synced_ids = await self._batch_add_tag(conn, ids, clean_tag, now)
+                affected = len(tag_synced_ids)
             elif req.action == "set_quality":
                 if not req.quality_level:
                     raise ValueError("请指定目标鉴真等级")
@@ -1967,6 +1850,12 @@ class ItemService:
                     )
             await conn.commit()
 
+        if tag_synced_ids and self._batch_entity_sync_hook is not None:
+            try:
+                await self._batch_entity_sync_hook(tag_synced_ids)
+                tag_synced_ids = []
+            except Exception as exc:
+                logger.warning("Batch entity sync failed (%s), retrying individually", type(exc).__name__)
         if tag_synced_ids and self._entity_sync_hook is not None:
             for iid in tag_synced_ids:
                 try:
