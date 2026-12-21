@@ -109,7 +109,7 @@ def validate_url_syntax(url: str) -> tuple[str, str]:
             except OSError as exc:
                 raise UnsafeUrlError("无效的数字 IP 地址") from exc
             if not _is_public_ip(literal):
-                raise UnsafeUrlError("禁止访问内网/保留 IP 地址")
+                raise UnsafeUrlError("禁止访问内网/保留 IP 地址") from None
     else:
         if not _is_public_ip(host):
             raise UnsafeUrlError(f"禁止访问内网/保留 IP 地址: {host}")
