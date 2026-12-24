@@ -77,3 +77,7 @@ branch = true
 [tool.coverage.report]
 show_missing = false
 precision = 2
+
+[tool.uv.audit]
+# EchoBox never imports or uses PIL.ImageMath; re-alerts automatically once upstream Pillow publishes a fix.
+ignore-until-fixed = ["GHSA-rr9w-vmjp-9cg9"]
