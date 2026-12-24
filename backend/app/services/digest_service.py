@@ -22,6 +22,7 @@ from app.models.schemas import (
     DigestDetail,
     DigestListItem,
     DigestStats,
+    DigestTodoHighlight,
 )
 from app.services.llm_service import LLMService
 from app.services.settings_service import SettingsService
@@ -214,7 +215,8 @@ class DigestService:
             return
         try:
             info = await self.backup_service.create_backup(keep_last=7)
-            logger.info("Scheduled SQLite backup created: %s (%d bytes)", info["filename"], info["size_bytes"])
+            logger.info("Scheduled SQLite backup created: %s (%d bytes)",
+                        info["filename"], info["size_bytes"])
         except Exception as exc:
             logger.exception("Scheduled SQLite backup failed: %s", exc)
 
@@ -225,11 +227,14 @@ class DigestService:
             results = await self.radar_service.poll_due_feeds(force_all=False)
             ingested = sum(r.ingested_count for r in results)
             if ingested:
-                logger.info("Scheduled Signal Radar patrol ingested %d new items across %d feeds", ingested, len(results))
+                logger.info("Scheduled Signal Radar patrol ingested %d new items across %d feeds",
+                            ingested, len(results))
         except Exception as exc:
             logger.warning("Scheduled Signal Radar patrol failed: %s", exc)
 
-    async def push_digest_to_wecom(self, digest: DigestDetail, custom_url: str | None = None) -> dict[str, Any]:
+    async def push_digest_to_wecom(
+        self, digest: DigestDetail, custom_url: str | None = None,
+    ) -> dict[str, Any]:
         if self.wecom_connector is None or not self.wecom_connector.is_enabled():
             raise RuntimeError("企业微信自建应用尚未启用，无法推送日报卡片")
         schedule = await self.settings_service.get_digest_schedule()
@@ -270,11 +275,12 @@ class DigestService:
     async def _scheduled_run(self, digest_type: str) -> None:
         try:
             # Check whether newer items arrived since the last digest for this period
-            pkey, start_utc, end_utc, _ = compute_period_bounds(digest_type=digest_type, tz_name=self.settings.tz)
+            pkey, start_utc, end_utc, _ = compute_period_bounds(digest_type, self.settings.tz)
             force_regen = False
             async with self.db.connect() as conn:
                 d_cur = await conn.execute(
-                    "SELECT updated_at FROM digests WHERE digest_type = ? AND period_key = ? AND status = 'completed'",
+                    "SELECT updated_at FROM digests WHERE digest_type = ? AND period_key = ?"
+                    " AND status = 'completed'",
                     (digest_type, pkey),
                 )
                 d_row = await d_cur.fetchone()
@@ -298,7 +304,8 @@ class DigestService:
             else:
                 logger.info("Scheduled %s digest generated: %s", digest_type, result.period_key)
                 schedule = await self.settings_service.get_digest_schedule()
-                if schedule.get("wecom_push_enabled") and self.wecom_connector and self.wecom_connector.is_enabled():
+                if (schedule.get("wecom_push_enabled") and self.wecom_connector
+                        and self.wecom_connector.is_enabled()):
                     try:
                         await self.push_digest_to_wecom(result)
                         logger.info("Pushed scheduled %s digest card to WeCom", digest_type)
@@ -306,6 +313,38 @@ class DigestService:
                         logger.warning("Failed to push %s digest to WeCom: %s", digest_type, push_exc)
         except Exception as exc:
             logger.exception("Scheduled %s digest failed: %s", digest_type, exc)
+
+    @staticmethod
+    async def _hydrate_todos(conn, blocks: DigestBlocks, candidates: list) -> None:
+        # Resolve only references sent to the model. A title alone must be unambiguous.
+        ids = {row["id"] for row in candidates}
+        titles = {}
+        for row in candidates:
+            title = row["title"].strip()
+            titles[title] = row["id"] if title not in titles else None
+        selected = []
+        for highlight in blocks.todo_highlights:
+            key = highlight.todo_id or titles.get(highlight.title.strip())
+            if key in ids and key not in selected:
+                selected.append(key)
+        blocks.todo_highlights = []
+        if not selected:
+            return
+        # Titles, due dates and completion may have changed during generation.
+        rows = await conn.execute_fetchall(
+            """SELECT t.id, t.title, t.due_hint, t.due_date, t.is_completed
+               FROM todos t LEFT JOIN items i ON i.id = t.item_id
+               WHERE t.id IN (SELECT value FROM json_each(?))
+                 AND COALESCE(i.quality_level, '') NOT IN ('low', 'caution')""",
+            (json.dumps(selected),),
+        )
+        current = {r["id"]: r for r in rows}
+        for key in selected:
+            if row := current.get(key):
+                blocks.todo_highlights.append(DigestTodoHighlight(
+                    todo_id=key, title=row["title"], due_hint=row["due_hint"] or row["due_date"],
+                    is_completed=bool(row["is_completed"]),
+                ))
 
     async def generate(
         self,
@@ -324,18 +363,23 @@ class DigestService:
         if not force:
             async with self.db.connect() as conn:
                 cur = await conn.execute(
-                    "SELECT id FROM digests WHERE digest_type = ? AND period_key = ? AND status = 'completed'",
+                    "SELECT * FROM digests WHERE digest_type = ? AND period_key = ? AND status = 'completed'",
                     (digest_type, pkey),
                 )
                 existing = await cur.fetchone()
             if existing:
-                return await self.get_detail(existing["id"])
+                return self._detail(existing)
+
+        tz = get_tz(self.settings.tz)
+        start_day = datetime.fromisoformat(start_utc).astimezone(tz).date()
+        end_day = datetime.fromisoformat(end_utc).astimezone(tz).date()
+        upcoming_end = end_day + timedelta(days=7)
 
         async with self.db.connect() as conn:
             cur = await conn.execute(
                 """
                 SELECT id, source_type, parsed_title, summary_tldr, category, tags_json,
-                       user_note, quality_level, created_at
+                       user_note, quality_level, signal_score, created_at
                 FROM items
                 WHERE status IN (?, ?)
                   AND created_at >= ? AND created_at <= ?
@@ -343,20 +387,29 @@ class DigestService:
                 """,
                 (ItemStatus.COMPLETED, ItemStatus.DEGRADED, start_utc, end_utc),
             )
-            all_period_rows = await cur.fetchall()
+            all_period_rows = list(await cur.fetchall())
             quarantined_rows = [r for r in all_period_rows if r["quality_level"] in ("low", "caution")]
             item_rows = [r for r in all_period_rows if r["quality_level"] not in ("low", "caution")]
 
             todo_cur = await conn.execute(
                 """
-                SELECT id, title, due_hint, is_completed
-                FROM todos
-                WHERE is_completed = 0
-                ORDER BY created_at DESC
+                SELECT t.id, t.title, t.due_hint, t.due_date, t.priority, t.is_completed
+                FROM todos t LEFT JOIN items i ON i.id = t.item_id
+                WHERE t.is_completed = 0 AND COALESCE(i.quality_level, '') NOT IN ('low', 'caution')
+                  AND t.created_at <= :end
+                ORDER BY CASE
+                    WHEN t.due_date BETWEEN :first AND :last THEN 0
+                    WHEN t.due_date > :last AND t.due_date <= :upcoming THEN 1
+                    WHEN t.created_at >= :start OR i.created_at BETWEEN :start AND :end THEN 2
+                    WHEN t.due_date < :first THEN 3
+                    ELSE 4 END,
+                    t.due_date IS NULL, t.due_date, t.priority = 'high' DESC, t.created_at DESC, t.id
                 LIMIT 20
-                """
+                """,
+                {"start": start_utc, "end": end_utc, "first": start_day.isoformat(),
+                 "last": end_day.isoformat(), "upcoming": upcoming_end.isoformat()},
             )
-            open_todos = await todo_cur.fetchall()
+            open_todos = list(await todo_cur.fetchall())
 
         if not all_period_rows:
             if skip_if_empty:
@@ -364,7 +417,7 @@ class DigestService:
             raise ValueError(f"时间范围 {label} 内暂无已完成的情报条目，无法生成总结。")
 
         if not item_rows:
-            # All items in this period were quarantined as low/caution — produce a clean notice without recommending them
+            # Avoid recommending quarantined items when none are eligible.
             stats = DigestStats(total_items=0, by_source={}, by_category=[])
             blocks = DigestBlocks(
                 schema_version=1,
@@ -376,43 +429,7 @@ class DigestService:
                 theme_clusters=[],
                 todo_highlights=[],
             )
-            markdown_cache = render_digest_markdown(blocks)
-            item_ids = []
-            now = utc_now_iso()
-            digest_id = new_id()
-            async with self.db.connect() as conn:
-                await conn.execute(
-                    """
-                    INSERT INTO digests (
-                        id, digest_type, period_key, period_start, period_end,
-                        item_count, item_ids_json, title, blocks_json, markdown_cache,
-                        status, error_message, created_at, updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', NULL, ?, ?)
-                    ON CONFLICT(digest_type, period_key) DO UPDATE SET
-                        period_start = excluded.period_start,
-                        period_end = excluded.period_end,
-                        item_count = excluded.item_count,
-                        item_ids_json = excluded.item_ids_json,
-                        title = excluded.title,
-                        blocks_json = excluded.blocks_json,
-                        markdown_cache = excluded.markdown_cache,
-                        status = 'completed',
-                        error_message = NULL,
-                        updated_at = excluded.updated_at
-                    """,
-                    (
-                        digest_id, digest_type, pkey, start_utc, end_utc,
-                        0, "[]", blocks.title, blocks.model_dump_json(), markdown_cache, now, now,
-                    ),
-                )
-                await conn.commit()
-                id_cur = await conn.execute(
-                    "SELECT id FROM digests WHERE digest_type = ? AND period_key = ?",
-                    (digest_type, pkey),
-                )
-                saved = await id_cur.fetchone()
-            return await self.get_detail(saved["id"])
+            return await self._save(digest_type, pkey, start_utc, end_utc, blocks, [], [])
 
         # Deterministic statistics (never hallucinated by LLM)
         source_counter = Counter(r["source_type"] for r in item_rows)
@@ -440,6 +457,7 @@ class DigestService:
                 "tags": json.loads(r["tags_json"] or "[]"),
                 "tldr": r["summary_tldr"] or "",
                 "user_note": r["user_note"] or "",
+                "signal_score": r["signal_score"],
                 "created_at": r["created_at"],
             }
             for r in item_rows
@@ -449,6 +467,8 @@ class DigestService:
                 "todo_id": t["id"],
                 "title": t["title"],
                 "due_hint": t["due_hint"],
+                "due_date": t["due_date"],
+                "priority": t["priority"],
                 "is_completed": bool(t["is_completed"]),
             }
             for t in open_todos
@@ -467,13 +487,19 @@ class DigestService:
         if not blocks.title:
             blocks.title = f"{'今日情报日报' if digest_type == 'daily' else '本周情报周报'}（{label}）"
 
-        markdown_cache = render_digest_markdown(blocks)
         item_ids = [r["id"] for r in item_rows]
-        now = utc_now_iso()
-        digest_id = new_id()
+        return await self._save(digest_type, pkey, start_utc, end_utc, blocks, item_ids, open_todos)
 
+    async def _save(
+        self, digest_type: str, pkey: str, start_utc: str, end_utc: str, blocks: DigestBlocks,
+        item_ids: list[str], open_todos: list,
+    ) -> DigestDetail:
+        now = utc_now_iso()
         async with self.db.connect() as conn:
-            await conn.execute(
+            await conn.execute("BEGIN IMMEDIATE")
+            await self._hydrate_todos(conn, blocks, open_todos)
+            markdown_cache = render_digest_markdown(blocks)
+            cur = await conn.execute(
                 """
                 INSERT INTO digests (
                     id, digest_type, period_key, period_start, period_end,
@@ -492,14 +518,15 @@ class DigestService:
                     status = 'completed',
                     error_message = NULL,
                     updated_at = excluded.updated_at
+                RETURNING *
                 """,
                 (
-                    digest_id,
+                    new_id(),
                     digest_type,
                     pkey,
                     start_utc,
                     end_utc,
-                    total,
+                    len(item_ids),
                     json.dumps(item_ids),
                     blocks.title,
                     blocks.model_dump_json(),
@@ -508,16 +535,9 @@ class DigestService:
                     now,
                 ),
             )
-            id_cur = await conn.execute(
-                "SELECT id FROM digests WHERE digest_type = ? AND period_key = ?",
-                (digest_type, pkey),
-            )
-            saved_row = await id_cur.fetchone()
+            saved = await cur.fetchone()
             await conn.commit()
-            if saved_row:
-                digest_id = saved_row["id"]
-
-        return await self.get_detail(digest_id)
+        return self._detail(saved)
 
     @cached_read(8, http_route="list_digests")
     async def list_digests(self, digest_type: str | None = None, limit: int = 30) -> list[DigestListItem]:
@@ -564,6 +584,10 @@ class DigestService:
             r = await cur.fetchone()
         if not r:
             return None
+        return self._detail(r)
+
+    @staticmethod
+    def _detail(r) -> DigestDetail:
         blk = json.loads(r["blocks_json"] or "{}")
         return DigestDetail(
             id=r["id"],

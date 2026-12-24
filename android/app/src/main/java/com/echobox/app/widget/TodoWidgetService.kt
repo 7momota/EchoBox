@@ -22,7 +22,7 @@ private class TodoRemoteViewsFactory(private val context: Context) : RemoteViews
     override fun onCreate() {}
 
     override fun onDataSetChanged() {
-        val store = ServerConfigStore(context)
+        val store = ServerConfigStore.getInstance(context)
         items = emptyList()
         owner = ""
         if (!store.storageAvailable || store.biometricLockEnabled) return

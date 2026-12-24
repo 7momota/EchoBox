@@ -29,9 +29,9 @@ from app.core.crypto import CryptoManager
 from app.core.db import Database
 from app.core.events import EventBus
 from app.core.http_client import close_shared_http_client
-from app.core.devices import rate_limit
+from app.core.devices import rate_limit, rate_limit_state
 from app.core.security import authenticate
-from app.core.response_cache import accepts_gzip as _accepts_gzip
+from app.core.response_cache import ResponseCache, accepts_gzip as _accepts_gzip
 from app.parsers.heybox_parser import _pw_manager
 from app.parsers.registry import ParserRegistry
 from app.services.backup_service import BackupService
@@ -57,7 +57,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "4.4.3"
+APP_VERSION = "4.5.0"
 
 _GZIP_BYPASS_PREFIXES = (
     "/api/v1/media/",
@@ -76,22 +76,34 @@ def _compact_css(document: bytes) -> bytes:
     return before + b"<style>" + css + b"</style>" + after
 
 
+def _asgi_accept_encoding(scope: Scope) -> str:
+    values: list[bytes] = []
+    for k, v in scope.get("headers") or ():
+        if k == b"accept-encoding" or k.lower() == b"accept-encoding":
+            values.append(v)
+    if not values:
+        return ""
+    if len(values) == 1:
+        return values[0].decode("latin-1")
+    return b", ".join(values).decode("latin-1")
+
+
 class SmartGZipMiddleware:
     """Pure-ASGI GZip wrapper that bypasses SSE streams and already-compressed binaries (WebP/ZIP/APK/DB)."""
 
-    def __init__(self, app: ASGIApp, minimum_size: int = 1024) -> None:
+    def __init__(self, app: ASGIApp, minimum_size: int = 1024, compresslevel: int = 4) -> None:
         self.app = app
-        self.gzip_app = GZipMiddleware(app, minimum_size=minimum_size)
+        self.gzip_app = GZipMiddleware(app, minimum_size=minimum_size, compresslevel=compresslevel)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
             path = scope.get("path", "")
             if (
                 path == "/"
-                or not _accepts_gzip(Request(scope).headers.get("accept-encoding", ""))
                 or path.endswith("/events/stream")
                 or path.endswith("/export")
                 or path.startswith(_GZIP_BYPASS_PREFIXES)
+                or not _accepts_gzip(_asgi_accept_encoding(scope))
             ):
                 await self.app(scope, receive, send)
                 return
@@ -111,6 +123,7 @@ class TelemetryAndSecurityMiddleware:
         t0 = time.perf_counter()
         request_id = secrets.token_hex(12)
         scope.setdefault("state", {})["request_id"] = request_id
+        path = scope.get("path", "")
 
         async def send_with_headers(message: Message) -> None:
             if message.get("type") == "http.response.start":
@@ -128,20 +141,23 @@ class TelemetryAndSecurityMiddleware:
                     headers.append((b"x-frame-options", b"DENY"))
                 if b"permissions-policy" not in existing:
                     headers.append((b"permissions-policy", b"camera=(), geolocation=(), microphone=(self)"))
-                if b"cache-control" not in existing and scope["path"].startswith(("/api/", "/mcp", "/webhooks", "/health")):
+                if b"cache-control" not in existing and path.startswith(("/api/", "/mcp", "/webhooks", "/health")):
                     headers.append((b"cache-control", b"private, no-store"))
                 message = {**message, "headers": headers}
             await send(message)
 
-        if scope["path"].startswith(("/api/", "/mcp")):
-            request = Request(scope)
-            try:
-                rate_limit(request, "api", request.client.host if request.client else "", 1200)
-            except HTTPException as exc:
-                await JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)(
-                    scope, receive, send_with_headers
-                )
-                return
+        if path.startswith(("/api/", "/mcp")):
+            app_obj = scope.get("app")
+            if app_obj is not None:
+                client = scope.get("client")
+                host = client[0] if client else ""
+                try:
+                    rate_limit_state(app_obj.state, "api", host, 1200)
+                except HTTPException as exc:
+                    await JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)(
+                        scope, receive, send_with_headers
+                    )
+                    return
         await self.app(scope, receive, send_with_headers)
 
 
@@ -238,10 +254,72 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         raise RuntimeError("请先为线上服务配置独立的 ACCESS_TOKEN 和 APP_SECRET")
     container = build_container(settings)
 
+    # Ship one self-contained WebView document. Any CSS/JS change must also
+    # invalidate the soft-update hash, including when HTML is unchanged.
+    web_dir = Path(__file__).resolve().parent / "web"
+    ui_files = tuple(web_dir / name for name in (
+        "index.html", "study.css", "study.js", "inquiry.css", "inquiry.js", "privacy.js",
+        "session.js", "feed.js", "detail.js", "graph.js",
+    ))
+
+    @lru_cache(maxsize=1)
+    def _bundle(_stamp: tuple[int, ...]) -> tuple[bytes, bytes, str, str]:
+        html, style, script, inquiry_css, inquiry_js, privacy_js, *modules = (
+            file.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n") for file in ui_files
+        )
+        document = html.replace(b"/* ECHOBOX_STUDY_STYLE */", style + b"\n" + inquiry_css, 1).replace(
+            b"/* ECHOBOX_STUDY_SCRIPT */", b"\n".join((script, inquiry_js, privacy_js)), 1
+        )
+        for name, source in zip(("SESSION", "FEED", "DETAIL", "GRAPH"), modules, strict=True):
+            marker = f"/* ECHOBOX_{name}_SCRIPT */".encode("ascii")
+            if document.count(marker) != 1:
+                raise ValueError(f"Invalid {name} script marker")
+            document = document.replace(marker, source, 1)
+        document = _compact_css(document)
+        if settings.echobox_edge:
+            document = document.replace(b'data-ota-local="1"', b'data-ota-local="1" hidden', 1)
+        # Only the exact bundled script may run. No handlers, eval, remote scripts, frames or plugins.
+        if document.count(b"<script>") != 1 or document.count(b"</script>") != 1:
+            raise ValueError("Invalid EchoBox script bundle")
+        inline = document.split(b"<script>", 1)[1].split(b"</script>", 1)[0]
+        signature = base64.b64encode(hashlib.sha256(inline).digest()).decode("ascii")
+        policy = (
+            "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; "
+            "frame-src 'none'; form-action 'self'; connect-src 'self'; "
+            f"script-src 'sha256-{signature}'; script-src-attr 'none'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob: https:; media-src 'self' blob: data:; font-src 'self' data:"
+        )
+        return (
+            document,
+            gzip.compress(document, compresslevel=6, mtime=0),
+            hashlib.sha256(document).hexdigest()[:12],
+            policy,
+        )
+
+    _edge_ui_cache: tuple[bytes, bytes, str, str] | None = None
+
+    def _ui() -> tuple[bytes, bytes, str, str]:
+        nonlocal _edge_ui_cache
+        if settings.echobox_edge:
+            if _edge_ui_cache is None:
+                _edge_ui_cache = _bundle(tuple(file.stat().st_mtime_ns for file in ui_files))
+            return _edge_ui_cache
+        return _bundle(tuple(file.stat().st_mtime_ns for file in ui_files))
+
+    def _get_ui_hash() -> str:
+        try:
+            return _ui()[2]
+        except FileNotFoundError:
+            return ""
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         settings.media_path.mkdir(parents=True, exist_ok=True)
         settings.releases_path.mkdir(parents=True, exist_ok=True)
+        try:
+            await asyncio.to_thread(_ui)
+        except FileNotFoundError:
+            logger.debug("UI bundle prewarm skipped: web assets not found")
         container.db.enable_pool()
         await container.db.init()
         try:
@@ -278,6 +356,11 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             await container.queue_worker.stop()
             await _pw_manager.close()
             await container.llm_service.close()
+            from app.parsers import asr_utils
+
+            close_asr = getattr(asr_utils, "close_asr_http_client", None)
+            if callable(close_asr):
+                await close_asr()
             await close_shared_http_client()
             await container.db.close()
 
@@ -296,7 +379,7 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     )
     app.state.container = container
 
-    app.add_middleware(SmartGZipMiddleware, minimum_size=1024)
+    app.add_middleware(SmartGZipMiddleware, minimum_size=1024, compresslevel=4)
     app.add_middleware(TelemetryAndSecurityMiddleware)
 
     if settings.cors_origins_list:
@@ -313,52 +396,6 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     app.include_router(mcp_router)
     app.include_router(v1_router)
 
-    # Ship one self-contained WebView document. Any CSS/JS change must also
-    # invalidate the soft-update hash, including when HTML is unchanged.
-    web_dir = Path(__file__).resolve().parent / "web"
-    ui_files = tuple(web_dir / name for name in (
-        "index.html", "study.css", "study.js", "inquiry.css", "inquiry.js", "privacy.js",
-        "session.js", "feed.js", "detail.js", "graph.js",
-    ))
-
-    @lru_cache(maxsize=1)
-    def _bundle(_stamp: tuple[int, ...]) -> tuple[bytes, bytes, str, str]:
-        html, style, script, inquiry_css, inquiry_js, privacy_js, *modules = (
-            file.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n") for file in ui_files
-        )
-        document = html.replace(b"/* ECHOBOX_STUDY_STYLE */", style + b"\n" + inquiry_css, 1).replace(
-            b"/* ECHOBOX_STUDY_SCRIPT */", b"\n".join((script, inquiry_js, privacy_js)), 1
-        )
-        for name, source in zip(("SESSION", "FEED", "DETAIL", "GRAPH"), modules, strict=True):
-            marker = f"/* ECHOBOX_{name}_SCRIPT */".encode("ascii")
-            if document.count(marker) != 1:
-                raise ValueError(f"Invalid {name} script marker")
-            document = document.replace(marker, source, 1)
-        document = _compact_css(document)
-        if settings.echobox_edge:
-            document = document.replace(b'data-ota-local="1"', b'data-ota-local="1" hidden', 1)
-        # Only the exact bundled script may run. No handlers, eval, remote scripts, frames or plugins.
-        if document.count(b"<script>") != 1 or document.count(b"</script>") != 1:
-            raise ValueError("Invalid EchoBox script bundle")
-        inline = document.split(b"<script>", 1)[1].split(b"</script>", 1)[0]
-        signature = base64.b64encode(hashlib.sha256(inline).digest()).decode("ascii")
-        policy = (
-            "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; "
-            "frame-src 'none'; form-action 'self'; connect-src 'self'; "
-            f"script-src 'sha256-{signature}'; script-src-attr 'none'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data: blob: https:; media-src 'self' blob: data:; font-src 'self' data:"
-        )
-        return document, gzip.compress(document, compresslevel=6, mtime=0), hashlib.sha256(document).hexdigest()[:12], policy
-
-    def _ui() -> tuple[bytes, bytes, str, str]:
-        return _bundle(tuple(file.stat().st_mtime_ns for file in ui_files))
-
-    def _get_ui_hash() -> str:
-        try:
-            return _ui()[2]
-        except FileNotFoundError:
-            return ""
-
     @app.get("/", include_in_schema=False)
     async def web_console(request: Request):
         try:
@@ -366,8 +403,13 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         except FileNotFoundError:
             return HTMLResponse("<h1>EchoBox 正在运行，请访问 /docs</h1>", status_code=503)
         etag = f'"{digest}"'
-        headers = {"Vary": "Accept-Encoding", "Cache-Control": "no-cache, must-revalidate", "ETag": etag, "Content-Security-Policy": policy}
-        if request.headers.get("if-none-match") == etag:
+        headers = {
+            "Vary": "Accept-Encoding",
+            "Cache-Control": "no-cache, must-revalidate",
+            "ETag": etag,
+            "Content-Security-Policy": policy,
+        }
+        if ResponseCache.matches(request.headers.get("if-none-match"), etag):
             return Response(status_code=304, headers=headers)
         if _accepts_gzip(request.headers.get("accept-encoding", "")):
             headers["Content-Encoding"] = "gzip"

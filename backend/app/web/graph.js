@@ -1,5 +1,13 @@
     // ==================== V4.0 Intel Hub Controller ====================
+    let _neighborController = null;
+    function abortNeighborInspect() {
+      if (_neighborController) {
+        _neighborController.abort();
+        _neighborController = null;
+      }
+    }
     function pauseGraphSimulation() {
+      abortNeighborInspect();
       if (typeof _graphSim !== 'undefined' && _graphSim.rafId) {
         cancelAnimationFrame(_graphSim.rafId);
         _graphSim.rafId = null;
@@ -420,8 +428,14 @@
     }
 
     function _graphScreenToWorld(canvas, clientX, clientY) {
-      const rect = _graphSim.rect;
-      if (!rect) return {x: Infinity, y: Infinity};
+      let rect = _graphSim.rect;
+      if (!rect) {
+        rect = canvas.getBoundingClientRect();
+        if (rect.width < 10 || rect.height < 10) return {x: Infinity, y: Infinity};
+        _graphSim.rect = rect;
+        _graphSim.viewW = rect.width;
+        _graphSim.viewH = rect.height;
+      }
       const sx = clientX - rect.left;
       const sy = clientY - rect.top;
       return {
@@ -444,12 +458,17 @@
       const canvas = document.getElementById('intelGraphCanvas');
       if (!canvas) return;
       _graphSim.bound = true;
+      const isGraphActive = () => state.tab === 'intel' && state.intelSub === 'graph';
       const invalidateBounds = () => {
         _graphSim.rect = null;
-        scheduleGraphDraw();
+        if (isGraphActive()) scheduleGraphDraw();
+      };
+      const handleGraphWindowScroll = () => {
+        if (!isGraphActive()) return;
+        _graphSim.rect = null;
       };
       if (window.ResizeObserver) new ResizeObserver(invalidateBounds).observe(canvas);
-      window.addEventListener('scroll', invalidateBounds, {passive:true});
+      window.addEventListener('scroll', handleGraphWindowScroll, {passive:true});
       window.addEventListener('resize', invalidateBounds, {passive:true});
       document.getElementById('tab-intel').addEventListener('animationend', invalidateBounds);
       canvas.addEventListener('pointercancel', () => {
@@ -476,6 +495,7 @@
         }
       });
 
+      let hoverRaf = 0, hoverX = 0, hoverY = 0;
       canvas.addEventListener('pointermove', (e) => {
         if (_graphSim.draggingNode) {
           const w = _graphScreenToWorld(canvas, e.clientX, e.clientY);
@@ -490,13 +510,20 @@
           scheduleGraphDraw();
           return;
         }
-        const w = _graphScreenToWorld(canvas, e.clientX, e.clientY);
-        const hit = _findGraphNodeAt(w.x, w.y);
-        const nextHover = hit ? hit.id : null;
-        if (nextHover !== _graphSim.hoverId) {
-          _graphSim.hoverId = nextHover;
-          canvas.style.cursor = hit ? 'pointer' : 'grab';
-          scheduleGraphDraw();
+        hoverX = e.clientX; hoverY = e.clientY;
+        if (!hoverRaf) {
+          hoverRaf = requestAnimationFrame(() => {
+            hoverRaf = 0;
+            if (!isGraphActive() || _graphSim.draggingNode || _graphSim.panning) return;
+            const w = _graphScreenToWorld(canvas, hoverX, hoverY);
+            const hit = _findGraphNodeAt(w.x, w.y);
+            const nextHover = hit ? hit.id : null;
+            if (nextHover !== _graphSim.hoverId) {
+              _graphSim.hoverId = nextHover;
+              canvas.style.cursor = hit ? 'pointer' : 'grab';
+              scheduleGraphDraw();
+            }
+          });
         }
       });
 
@@ -524,6 +551,7 @@
     }
 
     async function inspectGraphNode(nd) {
+      abortNeighborInspect();
       const pane = document.getElementById('graphInspectorPane');
       if (!pane || !nd) return;
       if (nd.kind === 'item' && nd.item_id) {
@@ -551,11 +579,18 @@
         return;
       }
 
-      // Entity node: fetch rich 1-hop neighborhood from backend
+      // Entity node: fetch rich 1-hop neighborhood from backend (abort previous on rapid clicks)
+      const controller = new AbortController();
+      _neighborController = controller;
       pane.innerHTML = `<div class="card-title"><span>◆ ${esc(nd.label)}</span></div><div class="sub">⏳ 正在透视关联情报...</div>`;
       try {
-        const res = await tabRead('/api/v1/intelligence/graph/neighbors?q=' + encodeURIComponent(nd.label) + '&limit=10', 'graph');
-        if (state.graphSelectedId !== nd.id) return;
+        const res = await tabRead(
+          '/api/v1/intelligence/graph/neighbors?q=' + encodeURIComponent(nd.label) + '&limit=10',
+          'graph',
+          false,
+          controller.signal
+        );
+        if (controller.signal.aborted || state.graphSelectedId !== nd.id) return;
         const itemsHtml = (res.items || []).map(it => {
           const sm = SOURCE_MAP[it.source_type] || SOURCE_MAP.web;
           return `
@@ -583,8 +618,10 @@
           ${relEnts ? `<div style="margin-top:10px;padding-top:9px;border-top:1px dashed var(--border);"><div class="sub" style="margin-bottom:5px;">共现关联概念：</div><div class="row" style="gap:5px;">${relEnts}</div></div>` : ''}
         `;
       } catch (e) {
-        if (e.name === 'AbortError' || state.graphSelectedId !== nd.id) return;
+        if (e.name === 'AbortError' || controller.signal.aborted || state.graphSelectedId !== nd.id) return;
         pane.innerHTML = `<div class="sub">透视失败：${esc(e.message)}</div>`;
+      } finally {
+        if (_neighborController === controller) _neighborController = null;
       }
     }
 
@@ -651,6 +688,61 @@
         if (e.name === 'AbortError' || !state.token || signatures.has('Dossiers')) return;
 
         listEl.innerHTML = `<div class="card empty">加载研报列表失败：${esc(e.message)}</div>`;
+      }
+    }
+
+    async function runCrossItemDossier(itemIds, topic = '', mode = 'decision') {
+      const ids = [...new Set((itemIds || []).filter(Boolean))];
+      if (ids.length < 2) {
+        showToast('请至少选择 2 条情报以合成跨条研报');
+        return null;
+      }
+      if (ids.length > 12) {
+        showToast('跨条研报单次最多支持 12 条情报，请精简选择');
+        return null;
+      }
+      const validModes = ['decision', 'comparison', 'howto_guide', 'timeline'];
+      const effMode = validModes.includes(mode) ? mode : 'decision';
+      const firstObj = state.feedIndex?.get(ids[0])
+        || (state.loadedItems || []).find(it => it.id === ids[0])
+        || (state.currentDetailObj?.id === ids[0] ? state.currentDetailObj : null);
+      const baseTopic = (topic || '').trim()
+        || (firstObj && firstObj.parsed_title ? `${firstObj.parsed_title.slice(0, 22)} 等 ${ids.length} 条综合研报` : `跨源精选 ${ids.length} 条综合决策研报`);
+      const finalTopic = await openInputDialog({
+        title: `⚡ 用已选 ${ids.length} 条情报合成跨条研报`,
+        placeholder: '输入研报主题...',
+        defaultValue: baseTopic,
+        confirmText: '⚡ 开始合成',
+      });
+      if (!finalTopic || !finalTopic.trim()) return null;
+      showToast('⚡ AI 正在交叉比对多条情报，生成决策研报...');
+      const epoch = sessionEpoch;
+      try {
+        const detail = await apiFetch('/api/v1/intelligence/dossiers/generate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            topic: finalTopic.trim(),
+            item_ids: ids,
+            dossier_mode: effMode,
+            include_quarantined: true,
+            max_items: Math.min(20, Math.max(2, ids.length)),
+          }),
+        });
+        if (epoch !== sessionEpoch || !state.token) return null;
+        if (state.currentDetailId && typeof closeDetail === 'function') closeDetail();
+        if (state.batchMode && typeof toggleBatchMode === 'function') toggleBatchMode(false);
+        _lruSet(state.dossierCache, detail.id, detail, 12);
+        state.activeDossierId = detail.id;
+        showToast(`✅ 决策研报已合成（交叉比对 ${detail.item_count} 条，检出 ${detail.conflict_count} 项冲突）`);
+        switchTab('intel', { scrollTop: true });
+        switchIntelSub('dossiers', false);
+        await loadDossiers();
+        renderDossierDetail(detail, 0);
+        return detail;
+      } catch (e) {
+        if (epoch === sessionEpoch) showToast('❌ ' + e.message);
+        return null;
       }
     }
 

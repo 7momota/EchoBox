@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import urllib.parse
+import weakref
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,8 +23,23 @@ from app.parsers.image_parser import normalize_pil_mode
 logger = logging.getLogger(__name__)
 
 ARTICLE_IMG_LONG_EDGE = 1280
+LONG_SCREENSHOT_MAX_HEIGHT = 4096
 THUMB_LONG_EDGE = 480
 MAX_SINGLE_DOWNLOAD_BYTES = 12 * 1024 * 1024  # 12 MB
+_ARTICLE_DOWNLOAD_CONCURRENCY = 3
+
+_DOWNLOAD_SEMS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_download_sem() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _DOWNLOAD_SEMS.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(_ARTICLE_DOWNLOAD_CONCURRENCY)
+        _DOWNLOAD_SEMS[loop] = sem
+    return sem
 
 _SKIP_URL_RE = re.compile(
     r"(avatar|headimg|user_icon|emoji|emoticon|cube_|share_qrcode|qrcode|favicon|badge|medal|\.svg(\?|$))",
@@ -41,6 +57,7 @@ class ArticleImageCandidate:
     caption: str = ""
     width: int = 0
     height: int = 0
+    fallback_url: str = ""
 
 
 @dataclass
@@ -122,16 +139,22 @@ def _compress_to_webp(
     make_thumb: bool = False,
 ) -> tuple[bytes, bytes | None, int, int] | None:
     with Image.open(io.BytesIO(raw_bytes)) as img:
+        raw_w, raw_h = img.size
+        is_tall_raw = min(raw_w, raw_h) > 0 and (max(raw_w, raw_h) / min(raw_w, raw_h)) > 2.5
+        draft_cap = LONG_SCREENSHOT_MAX_HEIGHT if is_tall_raw else max_long_edge
+        if (img.format or "").upper() == "JPEG" and max(raw_w, raw_h) > draft_cap:
+            img.draft("RGB", (draft_cap, draft_cap))
         img = ImageOps.exif_transpose(img)
         orig_w, orig_h = img.size
         if is_tiny_dimensions(orig_w, orig_h):
             return None
         img = normalize_pil_mode(img)
 
+        max_h = LONG_SCREENSHOT_MAX_HEIGHT if (orig_w > 0 and (orig_h / orig_w) > 2.5) else max_long_edge
         # Thumbnail in-place without allocating a full-resolution copy
-        img.thumbnail((max_long_edge, max_long_edge), Image.Resampling.LANCZOS)
+        img.thumbnail((max_long_edge, max_h), Image.Resampling.LANCZOS)
         out_buf = io.BytesIO()
-        img.save(out_buf, format="WEBP", quality=82, method=4)
+        img.save(out_buf, format="WEBP", quality=82, method=2)
         webp_bytes = out_buf.getvalue()
         width, height = img.size
 
@@ -140,7 +163,7 @@ def _compress_to_webp(
             # Downscale in-place again since `webp_bytes` is already encoded
             img.thumbnail((THUMB_LONG_EDGE, THUMB_LONG_EDGE), Image.Resampling.LANCZOS)
             thumb_buf = io.BytesIO()
-            img.save(thumb_buf, format="WEBP", quality=78, method=4)
+            img.save(thumb_buf, format="WEBP", quality=78, method=1)
             thumb_bytes = thumb_buf.getvalue()
 
         return webp_bytes, thumb_bytes, width, height
@@ -188,7 +211,7 @@ def _make_thumb_from_file_sync(src_file: Path, thumb_file: Path) -> bool:
             img = normalize_pil_mode(img)
             img.thumbnail((THUMB_LONG_EDGE, THUMB_LONG_EDGE), Image.Resampling.LANCZOS)
             thumb_buf = io.BytesIO()
-            img.save(thumb_buf, format="WEBP", quality=78, method=4)
+            img.save(thumb_buf, format="WEBP", quality=78, method=1)
             thumb_bytes = thumb_buf.getvalue()
         _atomic_write_bytes(thumb_file, thumb_bytes)
         return True
@@ -228,6 +251,7 @@ async def download_and_store_article_images(
                 caption=cand.caption.strip()[:120],
                 width=cand.width,
                 height=cand.height,
+                fallback_url=normalize_image_url(cand.fallback_url) if cand.fallback_url else "",
             )
         )
         # Allow a small buffer in case a few candidates fail or turn out tiny
@@ -257,7 +281,23 @@ async def download_and_store_article_images(
     now = datetime.now(timezone.utc)
     subdir = f"{now.year:04d}/{now.month:02d}"
     thumb_rel_candidate = f"{subdir}/{item_id}_thumb.webp"
-    sem = asyncio.Semaphore(4)
+    sem = _get_download_sem()
+
+    async def _download_raw(target_url: str) -> bytes | None:
+        resp = await safe_http_get(
+            client,
+            target_url,
+            max_bytes=MAX_SINGLE_DOWNLOAD_BYTES,
+            headers=req_headers,
+            raise_on_too_large=False,
+            timeout=12.0,
+        )
+        if resp.status_code != 200 or not resp.content:
+            return None
+        ct = (resp.headers.get("content-type") or "").lower()
+        if "svg" in ct or "text/html" in ct:
+            return None
+        return resp.content
 
     async def _fetch_and_store_one(
         cand_idx: int,
@@ -266,21 +306,18 @@ async def download_and_store_article_images(
     ) -> tuple[StoredArticleImage, bool] | None:
         async with sem:
             try:
-                resp = await safe_http_get(
-                    client,
-                    cand.url,
-                    max_bytes=MAX_SINGLE_DOWNLOAD_BYTES,
-                    headers=req_headers,
-                    raise_on_too_large=False,
-                    timeout=12.0,
-                )
-                if resp.status_code != 200 or not resp.content:
+                raw_bytes: bytes | None = None
+                try:
+                    raw_bytes = await _download_raw(cand.url)
+                except Exception as exc:
+                    logger.debug("Primary article image fetch failed for %s: %s", cand.url, exc)
+                if raw_bytes is None and cand.fallback_url and cand.fallback_url != cand.url:
+                    try:
+                        raw_bytes = await _download_raw(cand.fallback_url)
+                    except Exception as exc:
+                        logger.debug("Fallback article image fetch failed for %s: %s", cand.fallback_url, exc)
+                if not raw_bytes:
                     return None
-                ct = (resp.headers.get("content-type") or "").lower()
-                if "svg" in ct or "text/html" in ct:
-                    return None
-                raw_bytes = resp.content
-                del resp
                 rel_path = f"{subdir}/{item_id}_img{cand_idx}.webp"
                 return await asyncio.to_thread(
                     _compress_and_persist_one_sync,
@@ -292,45 +329,75 @@ async def download_and_store_article_images(
                     try_thumb,
                     thumb_rel_candidate,
                 )
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 logger.debug("Article image download/compress failed for %s: %s", cand.url, exc)
                 return None
 
-    # Demand-driven waves: fetch only `need` candidates per wave, compress & discard raw bytes immediately,
-    # and stop as soon as `max_images` succeed while preserving original candidate order.
-    stored: list[StoredArticleImage] = []
-    thumb_written = False
+    # Bounded sliding-window pool: keeps global semaphore saturated without wave barriers and
+    # cancels remaining candidate tasks immediately once `max_images` valid images succeed.
+    completed: dict[int, StoredArticleImage] = {}
+    thumb_written_idx: int | None = None
+    in_flight: dict[asyncio.Task[tuple[StoredArticleImage, bool] | None], int] = {}
     cursor = 0
-    try:
-        while len(stored) < max_images and cursor < len(deduped):
-            need = max_images - len(stored)
-            batch = deduped[cursor : cursor + need]
-            base_idx = cursor
-            cursor += len(batch)
-            tasks = [
+    pool_limit = min(4, max(1, max_images))
+
+    def _spawn_more() -> None:
+        nonlocal cursor
+        remaining_needed = max_images - len(completed)
+        if remaining_needed <= 0:
+            return
+        target_active = min(pool_limit, remaining_needed)
+        while len(in_flight) < target_active and cursor < len(deduped):
+            orig_idx = cursor
+            cand = deduped[cursor]
+            cursor += 1
+            task = asyncio.create_task(
                 _fetch_and_store_one(
-                    base_idx + offset + 1,
+                    orig_idx + 1,
                     cand,
-                    try_thumb=(not thumb_written and len(stored) == 0 and offset == 0),
+                    try_thumb=(orig_idx == 0),
                 )
-                for offset, cand in enumerate(batch)
-            ]
-            results = await asyncio.gather(*tasks)
-            for res in results:
+            )
+            in_flight[task] = orig_idx
+
+    try:
+        _spawn_more()
+        while in_flight and len(completed) < max_images:
+            done, _ = await asyncio.wait(in_flight.keys(), return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                orig_idx = in_flight.pop(task)
+                try:
+                    res = task.result()
+                except asyncio.CancelledError:
+                    continue
+                except Exception as exc:
+                    logger.debug("Article image task failed for idx=%d: %s", orig_idx, exc)
+                    continue
                 if res is None:
                     continue
                 item, wrote_thumb = res
-                stored.append(item)
+                completed[orig_idx] = item
                 if wrote_thumb:
-                    thumb_written = True
+                    thumb_written_idx = orig_idx
+            if len(completed) < max_images:
+                _spawn_more()
     except Exception as exc:
         logger.warning("Article image batch download failed: %s", exc)
-        if not stored:
-            return [], None
+    finally:
+        if in_flight:
+            pending_tasks = list(in_flight.keys())
+            for task in pending_tasks:
+                task.cancel()
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+
+    ordered_keys = sorted(completed.keys())[:max_images]
+    stored = [completed[k] for k in ordered_keys]
 
     thumb_rel: str | None = None
     if stored:
-        if thumb_written:
+        if thumb_written_idx is not None and ordered_keys[0] == thumb_written_idx:
             thumb_rel = thumb_rel_candidate.replace("\\", "/")
         else:
             ok_thumb = await asyncio.to_thread(

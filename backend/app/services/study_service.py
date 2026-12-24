@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import unicodedata
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -14,7 +15,7 @@ from app.core.db import Database
 from app.core.tz import get_local_tz
 from app.models.domain import new_id
 from app.models.study import (
-    CoachRequest, CoachResponse, Evidence, PriorThought, ReviewRequest,
+    CoachRequest, CoachResponse, Evidence, PriorThought, Rating, ReviewRequest,
     StudyCard, StudyEntry, StudyPlan, StudySource,
 )
 from app.services.llm_service import LLMService
@@ -60,6 +61,43 @@ def _text(s: Any, limit: int) -> str:
     return clean[:limit - 1] + "…" if len(clean) > limit else clean
 
 
+# Normalize only for matching. Always return a single slice of the supplied passage.
+_QUOTE_PUNCT = str.maketrans({"。": ".", "“": '"', "”": '"', "‘": "'", "’": "'"})
+
+
+def _quote_key(value: str) -> str:
+    return "".join(unicodedata.normalize("NFKC", value).translate(_QUOTE_PUNCT).split())
+
+
+def _verified_quote(quote: Any, texts: list[str], limit: int = 120) -> str | None:
+    if not isinstance(quote, str) or not 5 <= len(quote.strip()) <= limit:
+        return None
+    quote = quote.strip()
+    if any(quote in text for text in texts):
+        return quote
+    key = _quote_key(quote)
+    if not key:
+        return None
+    # Decomposed offsets also handle expansions (e.g. ligatures) and combining accents.
+    needle = unicodedata.normalize("NFKD", key)
+    for text in texts:
+        chars, offsets = [], []
+        for i, ch in enumerate(text):
+            for unit in unicodedata.normalize("NFKD", ch).translate(_QUOTE_PUNCT):
+                if not unit.isspace():
+                    chars.append(unit)
+                    offsets.append(i)
+        normalized = "".join(chars)
+        start = normalized.find(needle)
+        while start >= 0:
+            original = text[offsets[start]:offsets[start + len(needle) - 1] + 1]
+            # A partial match inside a multi-character expansion is not a real quote.
+            if 5 <= len(original) <= limit and _quote_key(original) == key:
+                return original
+            start = normalized.find(needle, start + 1)
+    return None
+
+
 def _json(raw: str | None, default: Any) -> Any:
     try:
         value = json.loads(raw or "")
@@ -86,14 +124,15 @@ def _source(row: aiosqlite.Row) -> StudySource:
             continue
         items = block.get("items")
         for p in items if isinstance(items, list) else []:
-            line = _text(p.get("summary") if isinstance(p, dict) else p, 180)
+            value = p.get("summary") if isinstance(p, dict) else p
+            line = value.strip()[:180] if isinstance(value, str) else ""
             if line and line not in points:
                 points.append(line)
             if len(points) == 3:
                 break
         if len(points) == 3:
             break
-    body = _text(row["content"], 3000)
+    body = (row["content"] or "").strip()[:3000]
     # Quote a contiguous passage from the saved text. Keep summary and source separate.
     paragraphs = re.split(r"(?<=[。！？!?])\s*|(?<=\.)\s+", body)
     options = [s.strip() for s in paragraphs if len(s.strip()) >= 12 and not s.startswith("http")]
@@ -101,12 +140,12 @@ def _source(row: aiosqlite.Row) -> StudySource:
     return StudySource(
         id=row["id"], title=_text(row["parsed_title"], 124) or "未命名收藏",
         source_type=row["source_type"], created_at=row["created_at"],
-        summary=_text(row["summary"], 360), excerpt=_text(passage, 260),
+        summary=(row["summary"] or "").strip()[:360], excerpt=passage[:260],
         keywords=tags, points=points,
     )
 
 
-def _intervals(prev: aiosqlite.Row | None) -> dict[str, int]:
+def _intervals(prev: aiosqlite.Row | None) -> dict[Rating, int]:
     days = prev["interval_days"] if prev else 0
     return {"again": 1, "partial": min(21, max(2, (days * 3 + 2) // 4)),
             "clear": min(90, max(4, days * 2))}
@@ -219,7 +258,8 @@ class StudyService:
         if not choices:
             return None
         _, iid, note = max(choices, key=lambda match: match[0])
-        return iid, note["item_id"], PriorThought(created_at=note["created_at"], reflection=note["reflection"])
+        prior = PriorThought(created_at=note["created_at"], reflection=note["reflection"])
+        return iid, note["item_id"], prior
 
     async def _card(
         self, conn: aiosqlite.Connection, item_id: str, reason: str,
@@ -277,6 +317,7 @@ class StudyService:
                 if 0 <= offset <= 6:
                     week[6 - offset].add(r["item_id"])
             notes = await _one(conn, "SELECT COUNT(*) FROM study_reviews WHERE reflection != ''")
+            assert notes is not None
             due_rows = await _all(conn, f"""
                 SELECT r.item_id, r.rating, COUNT(*) OVER() AS total
                 FROM study_reviews r JOIN items i ON i.id = r.item_id
@@ -290,7 +331,8 @@ class StudyService:
                 for scope, order in [("AND i.is_starred=1", "DESC"), ("", "DESC"), ("", "ASC")]:
                     pool = await _all(conn, f"""
                         SELECT i.id, i.source_type, i.category, i.created_at, i.is_read, i.is_starred,
-                               i.tags_json, i.parsed_title, i.canonical_url, COALESCE(i.signal_score, 0) AS score
+                               i.tags_json, i.parsed_title, i.canonical_url,
+                               COALESCE(i.signal_score, 0) AS score
                         FROM items i WHERE {_ELIGIBLE} {scope}
                         AND NOT EXISTS (SELECT 1 FROM study_reviews r WHERE r.item_id = i.id)
                         ORDER BY i.created_at {order}, i.id {order} LIMIT 18
@@ -368,7 +410,8 @@ class StudyService:
             if req.action:
                 todo_id = new_id()
                 await conn.execute("""
-                    INSERT INTO todos (id, item_id, title, priority, is_completed, is_manual, created_at, updated_at)
+                    INSERT INTO todos (id, item_id, title, priority, is_completed, is_manual,
+                                       created_at, updated_at)
                     VALUES (?,?,?,'normal',0,1,?,?)
                 """, (todo_id, req.item_id, req.action, _stamp(now), _stamp(now)))
             await conn.execute("""
@@ -378,6 +421,7 @@ class StudyService:
             """, (req.id, req.item_id, req.peer_id, req.rating, interval, _stamp(due),
                   req.reflection, todo_id, _stamp(now)))
             row = await _one(conn, _ENTRY + " WHERE r.id = ?", (req.id,))
+            assert row is not None
             result = StudyEntry.model_validate(dict(row))
             await conn.commit()
         if todo_id:
@@ -425,7 +469,7 @@ class StudyService:
                 sources.append(_source(await self._row(conn, req.peer_id)))
         # Only send the short, displayed evidence to the user's configured model.
         # No URL, account metadata, unrelated notes or chat history.
-        passages = []
+        passages: list[dict[str, Any]] = []
         for src in sources:
             extracts = list(dict.fromkeys(x for x in [src.excerpt, src.summary, *src.points] if x))
             passages.append({"title": src.title, "texts": extracts})
@@ -435,12 +479,10 @@ class StudyService:
                     result = await self.llm.study_coach(req.reflection, passages)
                 evidence = []
                 for i, src in enumerate(sources):
-                    quote = result.get(f"quote_{i + 1}")
-                    if not isinstance(quote, str) or not 5 <= len(quote.strip()) <= 160:
-                        raise ValueError("missing evidence")
-                    if not any(quote.strip() in t for t in passages[i]["texts"]):
+                    quote = _verified_quote(result.get(f"quote_{i + 1}"), passages[i]["texts"], limit=160)
+                    if not quote:
                         raise ValueError("unverified quotation")
-                    evidence.append(Evidence(source_id=src.id, quote=quote.strip()))
+                    evidence.append(Evidence(source_id=src.id, quote=quote))
                 fields = [_text(result.get(key), 260) for key in ("feedback", "challenge", "action")]
                 if all(fields):
                     return CoachResponse(mode="ai", feedback=fields[0], challenge=fields[1],

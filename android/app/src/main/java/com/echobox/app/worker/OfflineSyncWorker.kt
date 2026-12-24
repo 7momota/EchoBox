@@ -1,123 +1,74 @@
 package com.echobox.app.worker
 
 import android.content.Context
+import androidx.core.app.NotificationCompat
+import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
+import androidx.work.ForegroundInfo
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
-import com.echobox.app.data.EchoBoxApiClient
+import com.echobox.app.R
 import com.echobox.app.data.ServerConfigStore
+import com.echobox.app.data.ShareUploadCoordinator
 import com.echobox.app.util.NotificationHelper
-import java.io.File
+import java.util.concurrent.TimeUnit
 
 class OfflineSyncWorker(
     appContext: Context,
     params: WorkerParameters,
 ) : CoroutineWorker(appContext, params) {
 
+    override suspend fun getForegroundInfo(): ForegroundInfo {
+        NotificationHelper.ensureChannels(applicationContext)
+        val notification = NotificationCompat.Builder(applicationContext, NotificationHelper.CH_SYNC)
+            .setSmallIcon(R.drawable.ic_tile_echobox)
+            .setContentTitle("EchoBox 正在同步收藏")
+            .setContentText("正在将暂存的内容极速同步到你的服务器…")
+            .setOngoing(true)
+            .setSilent(true)
+            .build()
+        return ForegroundInfo(FOREGROUND_NOTIFICATION_ID, notification)
+    }
+
     override suspend fun doWork(): Result {
-        val store = ServerConfigStore(applicationContext)
+        val store = ServerConfigStore.getInstance(applicationContext)
         if (!store.storageAvailable) return Result.retry()
-        store.pinExistingQueue()
-        val queue = store.getOfflineQueue()
-        if (queue.isEmpty()) return Result.success()
-
-        val servers = store.getServers().associateBy { it.id }
-        var syncedCount = 0
-        var retryNeeded = false
-
-        for (entry in queue) {
-            // Keep pending uploads assigned to their original server even after a profile change.
-            val server = servers[entry.serverId] ?: continue
-            if (server.accessToken.isBlank()) continue
-            val api = EchoBoxApiClient(store, server)
-            if (entry.kind in setOf("media", "voice") &&
-                File(entry.localFilePath).canonicalFile.parentFile != store.offlineQueueDir.canonicalFile) continue
-            val res = when (entry.kind) {
-                "voice" -> {
-                    val f = File(entry.localFilePath)
-                    if (f.isFile) {
-                        api.ingestVoiceFile(
-                            file = f,
-                            durationSec = entry.durationSec.coerceAtLeast(1.0),
-                            userNote = entry.userNote,
-                            collectionId = entry.collectionId,
-                            connector = "android_offline",
-                        )
-                    } else {
-                        store.removeOfflineEntry(entry.id)
-                        continue
-                    }
-                }
-                "media" -> {
-                    val f = File(entry.localFilePath)
-                    if (f.isFile) {
-                        api.ingestMediaFile(
-                            file = f,
-                            filename = entry.filename.ifBlank { f.name },
-                            mimeType = entry.mimeType,
-                            userNote = entry.userNote,
-                            collectionId = entry.collectionId,
-                            connector = "android_offline",
-                        )
-                    } else {
-                        store.removeOfflineEntry(entry.id)
-                        continue
-                    }
-                }
-                else -> api.ingestTextOrUrl(
-                    rawText = entry.rawText,
-                    userNote = entry.userNote,
-                    collectionId = entry.collectionId,
-                    connector = "android_offline",
-                )
-            }
-
-            if (res.ok) {
-                store.removeOfflineEntry(entry.id)
-                syncedCount++
-            } else {
-                retryNeeded = true
-            }
-        }
-
-        if (syncedCount > 0) {
-            NotificationHelper.notifyItem(
-                context = applicationContext,
-                channelId = NotificationHelper.CH_SYNC,
-                notificationId = 3001,
-                title = "EchoBox 离线续传完成",
-                text = "已自动将 $syncedCount 条断网暂存的内容同步给云端 AI 解析。",
-                tab = "feed",
-            )
-        }
-
-        return if (retryNeeded) Result.retry() else Result.success()
+        val outcome = ShareUploadCoordinator.drainAll(applicationContext, notifyOnSuccess = true)
+        ShareUploadCoordinator.pruneOrphanedStagedFiles(applicationContext)
+        return if (outcome.retryNeeded) Result.retry() else Result.success()
     }
 
     companion object {
+        private const val UNIQUE_WORK_NAME = "echobox_offline_sync"
+        private const val FOREGROUND_NOTIFICATION_ID = 3099
+
         fun scheduleIfNeeded(context: Context) {
-            val store = ServerConfigStore(context)
+            val appContext = context.applicationContext
+            val store = ServerConfigStore.getInstance(appContext)
             if (!store.storageAvailable) return
             store.pinExistingQueue()
-            if (store.getOfflineQueue().isEmpty()) return
-            scheduleNow(context)
+            if (store.getOfflineQueue().none { !it.pausedAuth }) return
+            scheduleNow(appContext, replace = false)
         }
 
-        fun scheduleNow(context: Context) {
+        fun scheduleNow(context: Context, replace: Boolean = true) {
+            val appContext = context.applicationContext
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build()
             val req = OneTimeWorkRequestBuilder<OfflineSyncWorker>()
                 .setConstraints(constraints)
+                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.SECONDS)
                 .build()
-            WorkManager.getInstance(context).enqueueUniqueWork(
-                "echobox_offline_sync",
-                // Never interrupt a request whose server may have already committed it.
-                ExistingWorkPolicy.APPEND_OR_REPLACE,
+            WorkManager.getInstance(appContext).enqueueUniqueWork(
+                UNIQUE_WORK_NAME,
+                if (replace) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
                 req,
             )
         }

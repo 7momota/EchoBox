@@ -146,24 +146,23 @@ def parse_wechat_chat_text(text: str) -> tuple[list[ExtractedUrlEntry], list[str
             skip_next = False
             continue
 
-        found_urls = [_clean_extracted_url(m.group(0)) for m in _URL_RE.finditer(line)]
-        if found_urls:
-            # Extract title text before first URL, stripping WeChat `·[链接]` marker
-            first_match = _URL_RE.search(line)
-            prefix = line[: first_match.start()].strip() if first_match else ""
-            cleaned_title = _LINK_PREFIX_RE.sub("", prefix).strip(" :-—·•\t")
-            for u in found_urls:
-                if not u:
-                    continue
-                norm = normalize_url(u) or u
-                if norm in seen_norm:
-                    continue
-                seen_norm.add(norm)
-                urls.append(ExtractedUrlEntry(url=u, title=cleaned_title[:120], raw_line=line))
-                if len(urls) >= MAX_EXTRACTED_URLS:
-                    break
-            if len(urls) >= MAX_EXTRACTED_URLS:
-                break
+        url_matches = list(_URL_RE.finditer(line))
+        if url_matches:
+            if len(urls) < MAX_EXTRACTED_URLS:
+                # Extract title text before first URL, stripping WeChat `·[链接]` marker
+                prefix = line[: url_matches[0].start()].strip()
+                cleaned_title = _LINK_PREFIX_RE.sub("", prefix).strip(" :-—·•\t")
+                for m in url_matches:
+                    u = _clean_extracted_url(m.group(0))
+                    if not u:
+                        continue
+                    norm = normalize_url(u) or u
+                    if norm in seen_norm:
+                        continue
+                    seen_norm.add(norm)
+                    urls.append(ExtractedUrlEntry(url=u, title=cleaned_title[:120], raw_line=line))
+                    if len(urls) >= MAX_EXTRACTED_URLS:
+                        break
             continue
 
         # Handle two-line WeChat format: `·[链接] 标题` followed by standalone URL on next line
@@ -208,15 +207,37 @@ def unpack_wechat_chat_zip(raw_bytes: bytes, filename: str = "") -> UnpackedWeCh
             return UnpackedWeChatZip()
 
 
+def _peek_zip_member_head(zf: zipfile.ZipFile, info: zipfile.ZipInfo, max_bytes: int = 16) -> bytes:
+    """Safely read at most `max_bytes` from a ZIP member for magic-byte sniffing without full decompression."""
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        return b""
+    try:
+        with zf.open(info) as stream:
+            return stream.read(max_bytes)
+    except Exception:
+        return b""
+
+
+def _classify_attachment_ext(base: str) -> str | None:
+    """Return preliminary kind from filename extension, '' for extensionless sniff, or None to skip."""
+    ext = Path(base).suffix.lower()
+    if ext in IMAGE_EXTENSIONS:
+        return "image"
+    # WeChat chat exports wrap videos as .mp4; exclude .mp4 from audio attachments so videos don't exhaust budget
+    if ext != ".mp4" and is_audio_filename(base):
+        return "audio"
+    if is_document_filename(base):
+        return "document"
+    if not ext:
+        return ""
+    return None
+
+
 def _unpack_members(zf: zipfile.ZipFile, filename: str) -> UnpackedWeChatZip:
     budget = [MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES]
     sample = None
     infos = [i for i in zf.infolist() if not i.is_dir()]
     if not infos or len(zf.infolist()) > MAX_ZIP_ENTRIES:
-        return UnpackedWeChatZip()
-
-    total_uncompressed = sum(max(0, i.file_size) for i in infos)
-    if total_uncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES:
         return UnpackedWeChatZip()
 
     decoded_entries: list[tuple[zipfile.ZipInfo, str, str]] = []
@@ -230,6 +251,15 @@ def _unpack_members(zf: zipfile.ZipFile, filename: str) -> UnpackedWeChatZip:
         decoded_entries.append((info, dec_name, base))
 
     if not decoded_entries:
+        return UnpackedWeChatZip()
+
+    # Pre-check declared uncompressed size across eligible entries only (skipping .mp4/.silk/.dat videos/blobs)
+    eligible_uncompressed = sum(
+        max(0, info.file_size)
+        for info, _, base in decoded_entries
+        if _classify_attachment_ext(base) is not None
+    )
+    if eligible_uncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES:
         return UnpackedWeChatZip()
 
     txt_entries = [e for e in decoded_entries if e[2].lower().endswith(".txt")]
@@ -263,7 +293,7 @@ def _unpack_members(zf: zipfile.ZipFile, filename: str) -> UnpackedWeChatZip:
     )
     urls, prose_lines, cleaned_full = parse_wechat_chat_text(raw_txt)
 
-    # Collect non-chat attachments inside the same ZIP
+    # Collect non-chat attachments inside the same ZIP (filter by extension / 16-byte magic BEFORE decompressing!)
     extracted_files: list[ExtractedFileEntry] = []
     for info, _, base in decoded_entries:
         if info is chat_info:
@@ -272,13 +302,21 @@ def _unpack_members(zf: zipfile.ZipFile, filename: str) -> UnpackedWeChatZip:
             continue
         if len(extracted_files) >= MAX_EXTRACTED_FILES:
             break
+        kind_hint = _classify_attachment_ext(base)
+        if kind_hint is None:
+            continue
+        if kind_hint == "":
+            head = _peek_zip_member_head(zf, info, 16)
+            if not _is_image_bytes(head):
+                continue
+            kind_hint = "image"
+
         data = _read_zip_member_bounded(zf, info, MAX_ATTACHMENT_BYTES, budget)
-        ext = Path(base).suffix.lower()
-        if ext in IMAGE_EXTENSIONS or _is_image_bytes(data):
+        if kind_hint == "image" or _is_image_bytes(data):
             extracted_files.append(ExtractedFileEntry(filename=base, data=data, kind="image"))
-        elif is_audio_filename(base):
+        elif kind_hint == "audio":
             extracted_files.append(ExtractedFileEntry(filename=base, data=data, kind="audio"))
-        elif is_document_filename(base):
+        elif kind_hint == "document":
             extracted_files.append(ExtractedFileEntry(filename=base, data=data, kind="document"))
 
     prose_chars = sum(len(ln) for ln in prose_lines)

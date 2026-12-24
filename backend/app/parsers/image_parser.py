@@ -18,8 +18,13 @@ from app.parsers.base import BaseParser, ParseInput, ParserContext
 logger = logging.getLogger(__name__)
 
 MAX_LONG_EDGE = 2048
+LONG_SCREENSHOT_MAX_HEIGHT = 4096
 THUMB_LONG_EDGE = 480
 MAX_IMAGE_DOWNLOAD_BYTES = 12 * 1024 * 1024
+
+
+def _read_file_if_exists_sync(path: Path) -> bytes | None:
+    return path.read_bytes() if path.exists() else None
 
 
 def normalize_pil_mode(img: Image.Image) -> Image.Image:
@@ -53,9 +58,7 @@ class ImageParser(BaseParser):
 
         # Case 1: Retrying or consuming a staged uploaded image on disk
         if raw_bytes is None and existing_rel:
-            full_path = ctx.media_root / existing_rel
-            if full_path.exists():
-                raw_bytes = await asyncio.to_thread(full_path.read_bytes)
+            raw_bytes = await asyncio.to_thread(_read_file_if_exists_sync, ctx.media_root / existing_rel)
 
         # Case 2: Deferred WeCom / WeCom KF image download via MediaId, with SSRF-safe PicUrl fallback
         if raw_bytes is None and extra.get("wecom_kf_media_id") and ctx.wecom_kf_connector:
@@ -92,7 +95,7 @@ class ImageParser(BaseParser):
             )
 
         try:
-            rel_media, rel_thumb, webp_bytes, width, height = await asyncio.to_thread(
+            rel_media, rel_thumb, img_b64, size_bytes, width, height = await asyncio.to_thread(
                 self._save_and_compress,
                 raw_bytes,
                 data.item_id,
@@ -108,7 +111,6 @@ class ImageParser(BaseParser):
                 degraded_reason="image_invalid",
             )
 
-        img_b64 = base64.b64encode(webp_bytes).decode("ascii")
         note_parts = []
         if data.user_note:
             note_parts.append(f"用户批注：{data.user_note}")
@@ -119,7 +121,7 @@ class ImageParser(BaseParser):
             source_type=self.source_type,
             title=data.user_note[:36] if data.user_note else "截图情报",
             content="\n".join(note_parts) if note_parts else "请识别并结构化总结这张截图中的所有关键信息。",
-            meta={"width": width, "height": height, "format": "webp", "size_bytes": len(webp_bytes)},
+            meta={"width": width, "height": height, "format": "webp", "size_bytes": size_bytes},
             media_path=rel_media,
             thumb_path=rel_thumb,
             image_base64=img_b64,
@@ -132,9 +134,11 @@ class ImageParser(BaseParser):
         item_id: str,
         media_root: Path,
         existing_rel: str | None = None,
-    ) -> tuple[str, str, bytes, int, int]:
+    ) -> tuple[str, str, str, int, int, int]:
         # Determine canonical target WebP paths (never write WebP bytes under a non-.webp staged filename)
-        reuse_existing_webp = bool(existing_rel and existing_rel.lower().endswith(".webp") and "_raw." not in existing_rel)
+        reuse_existing_webp = bool(
+            existing_rel and existing_rel.lower().endswith(".webp") and "_raw." not in existing_rel
+        )
         if reuse_existing_webp and existing_rel:
             rel_media = existing_rel
             stem = str(Path(existing_rel).with_suffix(""))
@@ -149,40 +153,69 @@ class ImageParser(BaseParser):
         thumb_file = media_root / rel_thumb
 
         with Image.open(io.BytesIO(raw_bytes)) as img:
+            raw_w, raw_h = img.size
+            max_h_allowed = (
+                LONG_SCREENSHOT_MAX_HEIGHT if (raw_w > 0 and (raw_h / raw_w) > 2.5) else MAX_LONG_EDGE
+            )
             is_already_compact_webp = (
                 reuse_existing_webp
                 and (img.format or "").upper() == "WEBP"
-                and max(img.size) <= MAX_LONG_EDGE
+                and raw_w <= MAX_LONG_EDGE
+                and raw_h <= max_h_allowed
                 and media_file.exists()
             )
             if is_already_compact_webp:
-                width, height = img.size
+                width, height = raw_w, raw_h
                 webp_bytes = raw_bytes
                 if not thumb_file.exists():
                     thumb = normalize_pil_mode(img)
                     thumb.thumbnail((THUMB_LONG_EDGE, THUMB_LONG_EDGE), Image.Resampling.LANCZOS)
                     thumb_buf = io.BytesIO()
-                    thumb.save(thumb_buf, format="WEBP", quality=78, method=4)
+                    thumb.save(thumb_buf, format="WEBP", quality=78, method=1)
                     _atomic_write_bytes(thumb_file, thumb_buf.getvalue())
-                return rel_media.replace("\\", "/"), rel_thumb.replace("\\", "/"), webp_bytes, width, height
+                img_b64 = base64.b64encode(webp_bytes).decode("ascii")
+                return (
+                    rel_media.replace("\\", "/"),
+                    rel_thumb.replace("\\", "/"),
+                    img_b64,
+                    len(webp_bytes),
+                    width,
+                    height,
+                )
+
+            is_tall_raw = min(raw_w, raw_h) > 0 and (max(raw_w, raw_h) / min(raw_w, raw_h)) > 2.5
+            draft_cap = LONG_SCREENSHOT_MAX_HEIGHT if is_tall_raw else MAX_LONG_EDGE
+            if (img.format or "").upper() == "JPEG" and max(raw_w, raw_h) > draft_cap:
+                img.draft("RGB", (draft_cap, draft_cap))
 
             img = ImageOps.exif_transpose(img)
             img = normalize_pil_mode(img)
 
-            # HD compressed copy (<= 2048px long edge) in-place (avoids full-res copy RAM spike)
-            img.thumbnail((MAX_LONG_EDGE, MAX_LONG_EDGE), Image.Resampling.LANCZOS)
+            # Preserve legibility on long vertical mobile screenshots (height/width > 2.5 -> up to 4096px)
+            orig_w, orig_h = img.size
+            max_h = LONG_SCREENSHOT_MAX_HEIGHT if (orig_w > 0 and (orig_h / orig_w) > 2.5) else MAX_LONG_EDGE
+            # HD compressed copy in-place (avoids full-res copy RAM spike)
+            img.thumbnail((MAX_LONG_EDGE, max_h), Image.Resampling.LANCZOS)
             hd_buf = io.BytesIO()
-            img.save(hd_buf, format="WEBP", quality=85, method=4)
+            img.save(hd_buf, format="WEBP", quality=85, method=2)
             webp_bytes = hd_buf.getvalue()
             width, height = img.size
 
             # Thumbnail derived in-place from downscaled `img` (already encoded above)
             img.thumbnail((THUMB_LONG_EDGE, THUMB_LONG_EDGE), Image.Resampling.LANCZOS)
             thumb_buf = io.BytesIO()
-            img.save(thumb_buf, format="WEBP", quality=78, method=4)
+            img.save(thumb_buf, format="WEBP", quality=78, method=1)
             thumb_bytes = thumb_buf.getvalue()
 
         _atomic_write_bytes(media_file, webp_bytes)
         _atomic_write_bytes(thumb_file, thumb_bytes)
+        img_b64 = base64.b64encode(webp_bytes).decode("ascii")
 
-        return rel_media.replace("\\", "/"), rel_thumb.replace("\\", "/"), webp_bytes, width, height
+        return (
+            rel_media.replace("\\", "/"),
+            rel_thumb.replace("\\", "/"),
+            img_b64,
+            len(webp_bytes),
+            width,
+            height,
+        )

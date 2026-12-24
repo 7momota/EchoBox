@@ -7,7 +7,7 @@ import re
 import urllib.parse
 from typing import Any
 
-from bs4 import BeautifulSoup
+import lxml.html
 
 from app.core.http_client import get_shared_http_client
 from app.core.net_guard import safe_http_get
@@ -66,15 +66,24 @@ def parse_github_url(url: str) -> dict[str, str] | None:
 
 
 def _parse_gh_html_fallback_sync(html_text: str) -> tuple[str, int | None]:
-    soup = BeautifulSoup(html_text, "lxml")
+    if not html_text or not html_text.strip():
+        return "", None
+    raw = html_text.encode("utf-8", errors="replace")
+    parser = lxml.html.HTMLParser(encoding="utf-8", recover=True, remove_comments=True)
+    try:
+        doc = lxml.html.fromstring(raw, parser=parser)
+    except Exception:
+        return "", None
+    if not isinstance(doc, lxml.html.HtmlElement):
+        return "", None
     desc = ""
     stars: int | None = None
-    og = soup.find("meta", attrs={"property": "og:description"})
-    if og and og.get("content"):
-        desc = str(og["content"]).strip()
-    star_node = soup.select_one("#repo-stars-counter-star")
-    if star_node and star_node.get("title"):
-        raw_s = re.sub(r"[^\d]", "", str(star_node["title"]))
+    og_vals = doc.xpath(".//meta[@property='og:description']/@content")
+    if og_vals and str(og_vals[0]).strip():
+        desc = str(og_vals[0]).strip()
+    star_vals = doc.xpath(".//*[@id='repo-stars-counter-star']/@title")
+    if star_vals:
+        raw_s = re.sub(r"[^\d]", "", str(star_vals[0]))
         if raw_s.isdigit():
             stars = int(raw_s)
     return desc, stars
@@ -193,8 +202,10 @@ class GitHubParser(BaseParser):
                             headers=raw_headers,
                             timeout=15.0,
                         )
-                        if rr.status_code == 200 and len(rr.text.strip()) >= 30:
-                            return rr.text.strip()
+                        if rr.status_code == 200:
+                            readme_txt = rr.text.strip()
+                            if len(readme_txt) >= 30:
+                                return readme_txt
                     except Exception:
                         pass
                     return ""

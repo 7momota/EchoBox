@@ -10,11 +10,16 @@ const Inquiry = (() => {
   const date = v => new Date(v).toLocaleDateString('zh-CN', {year:'numeric', month:'short', day:'numeric'});
   const uri = v => encodeURIComponent(v);
   let board = null, screen = 'list', pane = 'sources', session = 0, ticket = 0, refreshTimer = null;
-  let returningTo, fromItem, feedback, busy = false, homeTicket = 0;
-  let form = {};
-  const call = (path, method, data) => apiFetch(base + path, method ? {
-    method, headers:{'Content-Type':'application/json'}, body: data ? JSON.stringify(data) : undefined
-  } : {});
+  let returningTo = null, fromItem = null, feedback = null, busy = false, homeTicket = 0;
+  let form = {}, readController = null;
+  const call = (path, method, data, signal) => apiFetch(base + path, method ? {
+    method, headers:{'Content-Type':'application/json'}, body: data ? JSON.stringify(data) : undefined, signal
+  } : (signal ? {signal} : {}));
+  function nextReadSignal() {
+    readController?.abort();
+    readController = new AbortController();
+    return readController.signal;
+  }
   const btn = (action, text, cls='', attrs='') =>
     `<button type="button" class="btn ${cls}" data-iq="${action}" ${attrs}>${text}</button>`;
   const attr = value => `data-id="${esc(value)}"`;
@@ -22,7 +27,20 @@ const Inquiry = (() => {
   const path = () => '/' + uri(board.id);
   const selected = () => ({revision: board.revision, fingerprint: board.fingerprint});
   function draft() {
-    if (!drafts.has(board.id)) drafts.set(board.id,{judgment:'',reversal:'',action:'',days:7});
+    if (!drafts.has(board.id)) {
+      drafts.set(board.id, {judgment:'',reversal:'',action:'',days:7});
+      while (drafts.size > 30) {
+        let evictKey = null;
+        for (const [k, v] of drafts) {
+          if (k !== board.id && !v.judgment && !v.reversal && !v.action) { evictKey = k; break; }
+        }
+        drafts.delete(evictKey ?? drafts.keys().next().value);
+      }
+    } else {
+      const existing = drafts.get(board.id);
+      drafts.delete(board.id);
+      drafts.set(board.id, existing);
+    }
     return drafts.get(board.id);
   }
   function orbit() {
@@ -67,20 +85,25 @@ const Inquiry = (() => {
     el('iqRefresh').hidden = !refresh;
     foot.replaceChildren();
   }
-  function close() {
+  function close(silent = false) {
     const active = isOpen();
     ++session; ++ticket; busy = false;
+    readController?.abort(); readController = null;
     modal.removeAttribute('aria-busy');
     modal.classList.remove('open');
     body.replaceChildren(); foot.replaceChildren();
     board = fromItem = feedback = null; picked.clear();
+    const prevFocus = returningTo;
+    returningTo = null;
     if (!active) return;
     document.body.style.overflow = '';
-    if (returningTo?.isConnected) returningTo.focus({preventScroll:true});
-    refreshHome();
+    if (!silent) {
+      if (prevFocus?.isConnected) prevFocus.focus({preventScroll:true});
+      refreshHome();
+    }
   }
   function reset() {
-    close(); drafts.clear(); form = {};
+    close(true); drafts.clear(); form = {}; returningTo = null;
     clearTimeout(refreshTimer); ++homeTicket; setAlert([]);
   }
   function back() {
@@ -126,8 +149,9 @@ const Inquiry = (() => {
     body.innerHTML = '<p class="iq-note">正在整理问题…</p>';
     focusTop();
     try {
-      const items = await call('');
-      if (current !== session) return;
+      const signal = nextReadSignal();
+      const items = await call('', undefined, undefined, signal);
+      if (current !== session || signal.aborted) return;
       setAlert(items);
       if (!items.length) return newQuestion(true);
       body.innerHTML = `<div class="iq-intro"><div>
@@ -141,7 +165,8 @@ const Inquiry = (() => {
         </button>`).join('')}</div>`;
       foot.innerHTML = btn('new',ebIcon('plus')+'新建问题','btn-primary');
     } catch (e) {
-      if (current === session) body.innerHTML = `<div class="iq-empty">${esc(e.message)}<br>${btn('refresh','重试')}</div>`;
+      if (e?.name === 'AbortError' || current !== session) return;
+      body.innerHTML = `<div class="iq-empty">${esc(e.message)}<br>${btn('refresh','重试')}</div>`;
     }
   }
   function newQuestion(first=false) {
@@ -183,8 +208,9 @@ const Inquiry = (() => {
       body.innerHTML='<p class="iq-note">正在匹配收藏…</p>';
     }
     try {
-      const data = await call('/'+uri(key));
-      if (req !== session) return;
+      const signal = nextReadSignal();
+      const data = await call('/'+uri(key), undefined, undefined, signal);
+      if (req !== session || signal.aborted) return;
       if (fromItem && !data.paused) {
         const item = fromItem;
         if (!data.marked.some(s=>s.id===item.id)) {
@@ -202,7 +228,7 @@ const Inquiry = (() => {
       render(scroll);
       if (!keep) focusTop();
     } catch (e) {
-      if (req !== session) return;
+      if (e?.name === 'AbortError' || req !== session) return;
       if (!board) {
         heading('未能打开问题',true,false);
         body.innerHTML=`<div class="iq-empty">${esc(e.message)}<br>${btn('back','返回列表')}</div>`;
@@ -312,26 +338,49 @@ const Inquiry = (() => {
       <p>${esc(feedback.test)}</p>
       ${btn('adopt','填入下一步验证','iq-text')}</div>`;
   }
-  function timeline() {
-    return board.history.length ? `<div class="iq-history">${board.history.map((record,i) => `<article class="iq-entry">
+  function timelineEntry(record, i) {
+    return `<article class="iq-entry">
         <div class="iq-line"><small>${date(record.created_at)} · ${i?'历史判断':'最近判断'}</small>
         ${btn('copy',ebIcon('copy')+'复制','iq-text',attr(i))}</div>
         <h4>${esc(record.judgment)}</h4><b>改变想法的条件</b><p>${esc(record.reversal)}</p>
         ${record.action?`<p class="iq-task">${ebIcon('check')} ${record.action_done===null?'已移出待办':record.action_done?'已完成':'待验证'} · ${esc(record.action)}</p>`:''}
         <details class="iq-record-sources"><summary>当时的依据 · ${record.sources.length} 条</summary>
         ${record.sources.map(s=>`<p><small>${label[s.side]}　</small>${s.title?sourceText(s,s.title):'已移除或不可用'}</p>`).join('')}</details>
-      </article>`).join('')}</div>
+      </article>`;
+  }
+  function timeline() {
+    return board.history.length ? `<div class="iq-history">${board.history.map((record,i) => timelineEntry(record,i)).join('')}</div>
       ${board.history.length%10===0&&!board.end?btn('more','更早的判断','iq-text'):''}`
       : '<div class="iq-empty">还没有记录。<p>写下第一次判断，回访时就能对照。</p></div>';
   }
   async function mark(item,side) {
     if (board.marked.some(s=>s.id===item && s.side===side)) return;
-    return run(async valid=>{
+    const card = body.querySelector(`.iq-card[data-source="${CSS.escape(item)}"]`);
+    const buttons = card ? Array.from(card.querySelectorAll('[data-iq="mark"][data-side]')) : [];
+    const prevPressed = new Map(buttons.map(b => [b, b.getAttribute('aria-pressed')]));
+    if (card) {
+      card.classList.add('iq-pending-save');
+      for (const b of buttons) {
+        if (b.dataset.side === 'support' || b.dataset.side === 'against' || b.dataset.side === 'pending') {
+          b.setAttribute('aria-pressed', String(b.dataset.side === side));
+        }
+      }
+    }
+    let succeeded = false;
+    await run(async valid=>{
       await call(path()+'/sources/'+uri(item),'PUT',{revision:board.revision,side});
       if (!valid()) return;
+      succeeded = true;
       showToast(label[side] ? '已标为'+label[side] : side==='dismissed'?'已忽略，可在页面底部恢复':'已移出分类');
       await load(board.id,'sources',true);
     });
+    if (!succeeded && card?.isConnected) {
+      card.classList.remove('iq-pending-save');
+      for (const [b, val] of prevPressed) {
+        if (val === null) b.removeAttribute('aria-pressed');
+        else b.setAttribute('aria-pressed', val);
+      }
+    }
   }
   async function save() {
     const d = draft();
@@ -460,10 +509,20 @@ const Inquiry = (() => {
       case 'copy': return copyRecord(board.history[Number(key)]);
       case 'more':
         return run(async valid=>{
-          const older=await call(path()+'/judgments?before='+board.history[board.history.length-1].seq);
+          const startIdx = board.history.length;
+          const older=await call(path()+'/judgments?before='+board.history[startIdx-1].seq);
           if (!valid()) return;
           board.history.push(...older); board.end=older.length<10;
-          render(body.scrollTop);
+          const histEl = body.querySelector('.iq-history');
+          const moreBtn = body.querySelector('[data-iq="more"]');
+          if (histEl) {
+            if (older.length) {
+              histEl.insertAdjacentHTML('beforeend', older.map((rec, offset) => timelineEntry(rec, startIdx + offset)).join(''));
+            }
+            if (moreBtn && (board.end || board.history.length % 10 !== 0)) moreBtn.remove();
+          } else {
+            render(body.scrollTop);
+          }
         });
     }
   });

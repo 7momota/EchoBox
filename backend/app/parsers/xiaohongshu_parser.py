@@ -4,9 +4,11 @@ import asyncio
 import json
 import logging
 import re
+import urllib.parse
 from typing import Any
 
-from bs4 import BeautifulSoup
+import httpx
+import lxml.html
 
 from app.core.http_client import get_shared_http_client
 from app.core.net_guard import (
@@ -15,6 +17,7 @@ from app.core.net_guard import (
     host_matches_domain,
     safe_http_get,
     sanitize_header_value,
+    validate_public_url,
 )
 from app.models.domain import ParsedContent, SourceType
 from app.parsers.base import BaseParser, ParseInput, ParserContext
@@ -39,6 +42,47 @@ _XHS_HEADERS = {
     "Accept-Language": "zh-CN,zh;q=0.9",
     "Referer": "https://www.xiaohongshu.com/",
 }
+
+
+def _parse_lxml_html(html_text: str) -> lxml.html.HtmlElement | None:
+    if not html_text or not html_text.strip():
+        return None
+    raw = html_text.encode("utf-8", errors="replace")
+    parser = lxml.html.HTMLParser(encoding="utf-8", recover=True, remove_comments=True)
+    try:
+        doc = lxml.html.fromstring(raw, parser=parser)
+    except Exception:
+        return None
+    return doc if isinstance(doc, lxml.html.HtmlElement) else None
+
+
+async def _resolve_xhs_short_link(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+    max_hops: int = 5,
+) -> str:
+    """Resolve xhslink.com short-link redirects without downloading full target HTML twice."""
+    current = await validate_public_url(url)
+    for _ in range(max_hops):
+        if host_matches_domain(current, "xiaohongshu.com"):
+            return current
+        async with client.stream(
+            "GET",
+            current,
+            headers=headers,
+            follow_redirects=False,
+            timeout=12.0,
+        ) as resp:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("location")
+                if not loc:
+                    return str(resp.url) or current
+                next_url = urllib.parse.urljoin(str(resp.url), loc.strip())
+                current = await validate_public_url(next_url)
+                continue
+            return str(resp.url) or current
+    return current
 
 
 def extract_xhs_note_id(url: str) -> str | None:
@@ -131,32 +175,32 @@ def extract_xhs_note_from_html(
 
     # Fallback to meta / og tags only when __INITIAL_STATE__ left fields missing
     if not title or not body or not images:
-        soup = BeautifulSoup(html_text or "", "lxml")
-        if not title:
-            og_t = soup.find("meta", attrs={"name": "og:title"}) or soup.find("meta", attrs={"property": "og:title"})
-            if og_t and og_t.get("content"):
-                title = str(og_t["content"]).replace(" - 小红书", "").strip()
-            elif soup.title and soup.title.string:
-                title = soup.title.string.replace(" - 小红书", "").strip()
-        if not body:
-            meta_d = (
-                soup.find("meta", attrs={"name": "description"})
-                or soup.find("meta", attrs={"property": "og:description"})
-            )
-            if meta_d and meta_d.get("content"):
-                body = str(meta_d["content"]).strip()
-        if not images:
-            for meta_img in soup.find_all("meta", attrs={"name": "og:image"}) + soup.find_all(
-                "meta", attrs={"property": "og:image"}
-            ):
-                u = normalize_image_url(str(meta_img.get("content") or ""), base_url=final_url)
-                if u:
-                    images.append(ArticleImageCandidate(url=u))
+        doc = _parse_lxml_html(html_text or "")
+        if doc is not None:
+            if not title:
+                og_vals = doc.xpath(".//meta[@name='og:title' or @property='og:title']/@content")
+                if og_vals and str(og_vals[0]).strip():
+                    title = str(og_vals[0]).replace(" - 小红书", "").strip()
+                else:
+                    t_vals = doc.xpath(".//title/text()")
+                    if t_vals and str(t_vals[0]).strip():
+                        title = str(t_vals[0]).replace(" - 小红书", "").strip()
+            if not body:
+                desc_vals = doc.xpath(".//meta[@name='description' or @property='og:description']/@content")
+                if desc_vals and str(desc_vals[0]).strip():
+                    body = str(desc_vals[0]).strip()
+            if not images:
+                for raw_img in doc.xpath(".//meta[@name='og:image' or @property='og:image']/@content"):
+                    u = normalize_image_url(str(raw_img or ""), base_url=final_url)
+                    if u:
+                        images.append(ArticleImageCandidate(url=u))
 
-        if not body and not images:
-            vis = soup.get_text(" ", strip=True)
-            if any(k in vis for k in ("登录后查看", "扫码登录", "安全限制", "当前笔记暂时无法浏览", "验证码")):
-                hit_login_wall = True
+            if not body and not images:
+                for noisy in doc.xpath(".//script | .//style | .//noscript"):
+                    noisy.drop_tree()
+                vis = " ".join(t.strip() for t in doc.itertext() if t and t.strip())
+                if any(k in vis for k in ("登录后查看", "扫码登录", "安全限制", "当前笔记暂时无法浏览", "验证码")):
+                    hit_login_wall = True
 
     return title, body, author, tags[:10], images, comments, hit_login_wall
 
@@ -194,16 +238,24 @@ class XiaohongshuParser(BaseParser):
         if url:
             try:
                 client = get_shared_http_client()
+                fetch_url = url
+                # When cookie is configured on an xhslink.com short link, resolve redirect headers
+                # first so we never download the unauthenticated target HTML body twice.
+                if cookie_header and not req_headers.get("Cookie") and host_matches_domain(url, "xhslink.com"):
+                    fetch_url = await _resolve_xhs_short_link(client, url, req_headers)
+                    if host_matches_domain(fetch_url, "xiaohongshu.com"):
+                        req_headers["Cookie"] = cookie_header
+
                 resp = await safe_http_get(
                     client,
-                    url,
+                    fetch_url,
                     max_bytes=_MAX_XHS_BYTES,
                     headers=req_headers,
                     drop_auth_on_cross_host=True,
                     timeout=18.0,
                 )
-                final_url = resp.url or url
-                # If short link redirected to xiaohongshu.com and we have a cookie, re-fetch with cookie
+                final_url = resp.url or fetch_url
+                # Safety fallback if an unexpected redirect landed on xiaohongshu.com without cookie
                 if (
                     cookie_header
                     and not req_headers.get("Cookie")

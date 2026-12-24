@@ -73,12 +73,68 @@
                 android:orientation="horizontal" />
         </HorizontalScrollView>
 
+        <HorizontalScrollView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:scrollbars="none">
+
+            <com.google.android.material.chip.ChipGroup
+                xmlns:app="http://schemas.android.com/apk/res-auto"
+                android:id="@+id/shareDirectiveChips"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                app:chipSpacingHorizontal="6dp"
+                app:singleLine="true">
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipDirectiveDeep"
+                    style="@style/Widget.MaterialComponents.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="#深度"
+                    android:textSize="12.5sp"
+                    app:chipMinHeight="32dp"
+                    app:ensureMinTouchTargetSize="false" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipDirectiveTodo"
+                    style="@style/Widget.MaterialComponents.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="#待办"
+                    android:textSize="12.5sp"
+                    app:chipMinHeight="32dp"
+                    app:ensureMinTouchTargetSize="false" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipDirectiveCritique"
+                    style="@style/Widget.MaterialComponents.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="#批判"
+                    android:textSize="12.5sp"
+                    app:chipMinHeight="32dp"
+                    app:ensureMinTouchTargetSize="false" />
+
+                <com.google.android.material.chip.Chip
+                    android:id="@+id/chipDirectiveTldr"
+                    style="@style/Widget.MaterialComponents.Chip.Filter"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="#省流"
+                    android:textSize="12.5sp"
+                    app:chipMinHeight="32dp"
+                    app:ensureMinTouchTargetSize="false" />
+            </com.google.android.material.chip.ChipGroup>
+        </HorizontalScrollView>
+
         <EditText
             android:id="@+id/etShareNote"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:hint="顺手补一句备注（选填，例如：周末照这个试一下）"
+            android:layout_marginTop="6dp"
+            android:hint="顺手补一句备注或点上方 #指令（选填）"
             android:inputType="textCapSentences|textMultiLine"
             android:maxLines="3"
             android:minHeight="44dp"

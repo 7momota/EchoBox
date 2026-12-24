@@ -181,7 +181,7 @@ details[open] > .composer-summary [data-icon=chevron] {transform:rotate(180deg)}
 #studyBody p.study-link {color:var(--ai);font-size:13px}
 .study-pair {display:grid;gap:12px}
 .study-pair.paired {grid-template-columns:repeat(2,minmax(0,1fr))}
-.study-source, .study-entry {padding:17px 18px;border:1px solid var(--border);border-radius:20px;background:var(--paper)}
+.study-source, .study-entry {padding:17px 18px;border:1px solid var(--border);border-radius:20px;background:var(--paper);contain:layout style}
 .study-open {border:0; padding:5px 0;background:none;color:var(--primary);font-weight:550;line-height:1.5;font-size:16px;text-align:left;word-break:break-word;cursor:pointer}
 .study-open:hover {text-decoration:underline;text-underline-offset:3px}
 .study-source .study-open, .study-entry .study-open {padding-top:9px}
@@ -317,7 +317,7 @@ details[open] > .composer-summary [data-icon=chevron] {transform:rotate(180deg)}
   .search-field #btnSemanticSearch .eb-svg {display:none}
   .search-field #searchInput {font-size:14px}
   #studyBody {padding:10px}
-  #studyModal .study-schedule .btn {font-size:13px}
+  #studyModal .study-schedule .btn {font-size:13px;min-height:44px}
   .study-week {padding:12px}
 }
 @media (prefers-reduced-motion:reduce) {

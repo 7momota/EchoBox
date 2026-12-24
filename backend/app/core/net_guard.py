@@ -6,7 +6,7 @@ import re
 import socket
 import time
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -29,6 +29,10 @@ _BLOCKED_HOSTNAMES = frozenset(
 )
 _BLOCKED_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_META_CHARSET_RE = re.compile(
+    rb"""<meta[^>]+charset\s*=\s*["']?\s*([a-zA-Z0-9._-]+)""",
+    re.IGNORECASE,
+)
 
 
 class UnsafeUrlError(ValueError):
@@ -39,25 +43,45 @@ class ResponseTooLargeError(ValueError):
     """Raised when a streamed HTTP response exceeds the configured byte limit."""
 
 
+def _decode_response_bytes(content: bytes, content_type: str) -> str:
+    ct_lower = content_type.lower()
+    if "charset=" in ct_lower:
+        part = ct_lower.split("charset=", 1)[1].split(";", 1)[0].strip().strip('"\'')
+        if part:
+            try:
+                return content.decode(part, errors="replace")
+            except LookupError:
+                return content.decode("utf-8", errors="replace")
+    try:
+        return content.decode("utf-8")
+    except UnicodeDecodeError:
+        m = _META_CHARSET_RE.search(content[:4096])
+        if m:
+            meta_enc = m.group(1).decode("ascii", errors="ignore").strip()
+            if meta_enc:
+                try:
+                    return content.decode(meta_enc, errors="replace")
+                except LookupError:
+                    pass
+        try:
+            return content.decode("gb18030")
+        except UnicodeDecodeError:
+            return content.decode("utf-8", errors="replace")
+
+
 @dataclass
 class SafeHttpResponse:
     status_code: int
     url: str
     headers: httpx.Headers
     content: bytes
+    _text_cache: str | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def text(self) -> str:
-        encoding = "utf-8"
-        ct = self.headers.get("content-type", "")
-        if "charset=" in ct.lower():
-            part = ct.lower().split("charset=", 1)[1].split(";", 1)[0].strip().strip('"\'')
-            if part:
-                encoding = part
-        try:
-            return self.content.decode(encoding, errors="replace")
-        except LookupError:
-            return self.content.decode("utf-8", errors="replace")
+        if self._text_cache is None:
+            self._text_cache = _decode_response_bytes(self.content, self.headers.get("content-type", ""))
+        return self._text_cache
 
 
 def _is_public_ip(ip_str: str) -> bool:
@@ -116,15 +140,24 @@ def validate_url_syntax(url: str) -> tuple[str, str]:
     return raw, host
 
 
+async def _resolve_host_infos(host: str) -> list[Any]:
+    loop = asyncio.get_running_loop()
+    ai_flags = int(getattr(socket, "AI_ADDRCONFIG", 0))
+    if ai_flags:
+        try:
+            return await loop.getaddrinfo(host, None, type=socket.SOCK_STREAM, flags=ai_flags)
+        except OSError:
+            pass
+    return await loop.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+
+
 async def public_addresses(host: str) -> list[str]:
     """Never use cached DNS results for a new socket."""
     try:
         ipaddress.ip_address(host)
     except ValueError:
         try:
-            infos = await asyncio.wait_for(
-                asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM), 3.0
-            )
+            infos = await asyncio.wait_for(_resolve_host_infos(host), 3.0)
         except (OSError, TimeoutError, UnicodeError) as exc:
             raise UnsafeUrlError("无法验证目标域名") from exc
         addresses = list(dict.fromkeys(str(info[4][0]) for info in infos))
@@ -133,6 +166,8 @@ async def public_addresses(host: str) -> list[str]:
     if not addresses or any("%" in addr or not _is_public_ip(addr) for addr in addresses):
         _public_host_dns_cache.pop(host, None)
         raise UnsafeUrlError("目标域名未解析到安全的公网地址")
+    # Prefer IPv4 ahead of IPv6 (stable sort) to avoid IPv6 blackhole stalls on IPv4-only hosts.
+    addresses.sort(key=lambda addr: 1 if ":" in addr else 0)
     return addresses
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response, status
 
@@ -8,6 +9,8 @@ from app.api.conditional import ConditionalRoute
 from app.api.deps import AppContainer, get_container
 from app.core.security import require_access_token
 from app.models.schemas import (
+    AiActionRequest,
+    AiActionResponse,
     AuditBackfillResponse,
     BatchArchiveQuarantineRequest,
     BatchItemsRequest,
@@ -17,16 +20,36 @@ from app.models.schemas import (
     ItemChatResponse,
     ItemDetail,
     ItemFacetsResponse,
-    ItemListResponse,
     ItemListItem,
+    ItemListResponse,
     ItemUpdateRequest,
+    PerspectiveListResponse,
+    PerspectiveRequest,
+    PerspectiveResponse,
     RetryRequest,
     ReviewMarkRequest,
     ReviewResponse,
     SemanticSearchResponse,
+    SummaryLens,
 )
+from app.services.llm_service import MissingModelKey
 
 logger = logging.getLogger(__name__)
+
+
+def _get_perspective_service(container: AppContainer) -> Any:
+    svc = getattr(container, "perspective_service", None)
+    if svc is None:
+        from app.services.perspective_service import PerspectiveService
+
+        svc = PerspectiveService(
+            db=container.db,
+            settings_service=container.settings_service,
+            llm_service=container.llm_service,
+            event_bus=container.event_bus,
+        )
+        setattr(container, "perspective_service", svc)
+    return svc
 
 router = APIRouter(
     route_class=ConditionalRoute,
@@ -182,9 +205,10 @@ async def refresh_cards(
 @router.get("/{item_id}", response_model=ItemDetail, summary="查看单条情报的完整分块总结")
 async def get_item(
     item_id: str,
+    include_content: bool = Query(default=True, description="是否返回完整原文与原始文本"),
     container: AppContainer = Depends(get_container),
 ) -> ItemDetail:
-    detail = await container.item_service.get_detail(item_id)
+    detail = await container.item_service.get_detail(item_id, include_content=include_content)
     if not detail:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到该条情报")
     return detail
@@ -312,6 +336,134 @@ async def clear_item_chat(
     if not ok:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到该条情报")
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get(
+    "/{item_id}/perspectives",
+    response_model=PerspectiveListResponse,
+    summary="查看某条情报已缓存的多视角总结与 AI 加工结果",
+)
+async def list_item_perspectives(
+    item_id: str,
+    container: AppContainer = Depends(get_container),
+) -> PerspectiveListResponse:
+    svc = _get_perspective_service(container)
+    try:
+        res = await svc.list_perspectives(item_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到该条情报") from exc
+    if res is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到该条情报")
+    return res
+
+
+@router.get(
+    "/{item_id}/perspectives/{lens}",
+    response_model=PerspectiveResponse,
+    summary="获取某条情报指定阅读视角的已缓存结果",
+)
+async def get_item_perspective(
+    item_id: str,
+    lens: SummaryLens,
+    container: AppContainer = Depends(get_container),
+) -> PerspectiveResponse:
+    svc = _get_perspective_service(container)
+    try:
+        res = await svc.get_perspective(item_id, lens)
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到该条情报") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    if res is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="尚未生成该视角总结")
+    return res
+
+
+@router.post(
+    "/{item_id}/perspectives/{lens}",
+    response_model=PerspectiveResponse,
+    summary="为单条情报按指定阅读视角生成或刷新总结（带内容哈希缓存）",
+)
+async def generate_item_perspective(
+    item_id: str,
+    lens: SummaryLens,
+    body: PerspectiveRequest | None = None,
+    container: AppContainer = Depends(get_container),
+) -> PerspectiveResponse:
+    svc = _get_perspective_service(container)
+    req = body or PerspectiveRequest()
+    try:
+        res = await svc.generate_perspective(
+            item_id,
+            lens,
+            force=req.force,
+            instruction=req.instruction,
+            include_images=req.include_images,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到该条情报") from exc
+    except (ValueError, MissingModelKey) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.warning("Generate perspective %s failed for %s: %s", lens, item_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="视角总结生成失败，请检查模型配置或稍后重试",
+        ) from exc
+    if not res.cached:
+        container.db.bump_version()
+    return res
+
+
+@router.delete(
+    "/{item_id}/perspectives/{lens}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="删除单条情报指定视角的缓存结果",
+)
+async def delete_item_perspective(
+    item_id: str,
+    lens: SummaryLens,
+    container: AppContainer = Depends(get_container),
+) -> Response:
+    svc = _get_perspective_service(container)
+    try:
+        ok = await svc.delete_perspective(item_id, lens)
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到该条情报") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    if not ok:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到该视角缓存")
+    container.db.bump_version()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/{item_id}/ai-actions",
+    response_model=AiActionResponse,
+    summary="对单条情报执行一键 AI 加工动作（行动清单 / 复习闪卡 / 批判追问）",
+)
+async def run_item_ai_action(
+    item_id: str,
+    body: AiActionRequest,
+    container: AppContainer = Depends(get_container),
+) -> AiActionResponse:
+    svc = _get_perspective_service(container)
+    try:
+        res = await svc.run_ai_action(item_id, body)
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到该条情报") from exc
+    except (ValueError, MissingModelKey) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.warning("AI action %s failed for %s: %s", body.action, item_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="AI 加工执行失败，请检查模型配置或稍后重试",
+        ) from exc
+    if not res.cached:
+        container.db.bump_version()
+    return res
 
 
 @router.delete("/{item_id}", status_code=status.HTTP_204_NO_CONTENT, summary="删除情报（同时清理本地截图）")

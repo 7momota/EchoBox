@@ -1,11 +1,81 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
 import httpx
 
 logger = logging.getLogger(__name__)
+
+_ASR_LIMITS = httpx.Limits(max_connections=8, max_keepalive_connections=4, keepalive_expiry=30.0)
+_ASR_TIMEOUT = httpx.Timeout(180.0, connect=15.0)
+_TRANSIENT_ASR_STATUSES = frozenset({429, 502, 503})
+_NO_VERBOSE_CACHE_MAX = 128
+
+_asr_client: httpx.AsyncClient | None = None
+_asr_loop: asyncio.AbstractEventLoop | None = None
+_no_verbose_json_models: set[tuple[str, str]] = set()
+
+
+def _get_asr_http_client() -> httpx.AsyncClient:
+    """Return a loop-aware pooled httpx.AsyncClient for owner-configured ASR endpoints.
+
+    Owner-configured transcription endpoints may be local; never use this client for untrusted article URLs.
+    """
+    global _asr_client, _asr_loop
+    loop = asyncio.get_running_loop()
+    if _asr_client is not None and not _asr_client.is_closed and _asr_loop is loop:
+        return _asr_client
+
+    _asr_client = httpx.AsyncClient(
+        limits=_ASR_LIMITS,
+        timeout=_ASR_TIMEOUT,
+        follow_redirects=False,
+    )
+    _asr_loop = loop
+    return _asr_client
+
+
+async def close_asr_http_client() -> None:
+    """Close the pooled ASR HTTP client cleanly during application shutdown."""
+    global _asr_client, _asr_loop
+    client = _asr_client
+    _asr_client = None
+    _asr_loop = None
+    if client is not None and not client.is_closed:
+        try:
+            await client.aclose()
+        except Exception as exc:
+            logger.debug("Ignoring error closing ASR HTTP client: %s", type(exc).__name__)
+
+
+async def _post_asr_with_retry(
+    client: httpx.AsyncClient,
+    endpoint: str,
+    *,
+    api_key: str,
+    form_data: dict[str, str],
+    filename: str,
+    audio_bytes: bytes,
+    content_type: str,
+) -> httpx.Response:
+    headers = {"Authorization": f"Bearer {api_key}"}
+    resp = await client.post(
+        endpoint,
+        headers=headers,
+        data=form_data,
+        files={"file": (filename, audio_bytes, content_type)},
+    )
+    if resp.status_code in _TRANSIENT_ASR_STATUSES:
+        await asyncio.sleep(0.4)
+        resp = await client.post(
+            endpoint,
+            headers=headers,
+            data=form_data,
+            files={"file": (filename, audio_bytes, content_type)},
+        )
+    return resp
 
 
 def _format_ts(seconds: float) -> str:
@@ -65,33 +135,44 @@ async def transcribe_audio_bytes(
         return "", "voice_audio_empty"
 
     asr_endpoint = f"{base_url}/audio/transcriptions"
+    cache_key = (base_url, model)
     try:
         # Owner-configured transcription endpoints may be local. Never use this client for article URLs.
-        async with httpx.AsyncClient(follow_redirects=False) as client:
-            if include_timestamps:
-                resp = await client.post(
+        client = _get_asr_http_client()
+        if include_timestamps and cache_key not in _no_verbose_json_models:
+            resp = await _post_asr_with_retry(
+                client,
+                asr_endpoint,
+                api_key=api_key,
+                form_data={"model": model, "response_format": "verbose_json"},
+                filename=filename,
+                audio_bytes=audio_bytes,
+                content_type=content_type,
+            )
+            if resp.status_code >= 400 and resp.status_code not in (401, 403):
+                if 400 <= resp.status_code < 500 and resp.status_code != 429:
+                    if len(_no_verbose_json_models) >= _NO_VERBOSE_CACHE_MAX:
+                        _no_verbose_json_models.clear()
+                    _no_verbose_json_models.add(cache_key)
+                resp = await _post_asr_with_retry(
+                    client,
                     asr_endpoint,
-                    headers={"Authorization": f"Bearer {api_key}"},
-                    data={"model": model, "response_format": "verbose_json"},
-                    files={"file": (filename, audio_bytes, content_type)},
-                    timeout=180.0,
+                    api_key=api_key,
+                    form_data={"model": model},
+                    filename=filename,
+                    audio_bytes=audio_bytes,
+                    content_type=content_type,
                 )
-                if resp.status_code >= 400:
-                    resp = await client.post(
-                        asr_endpoint,
-                        headers={"Authorization": f"Bearer {api_key}"},
-                        data={"model": model},
-                        files={"file": (filename, audio_bytes, content_type)},
-                        timeout=180.0,
-                    )
-            else:
-                resp = await client.post(
-                    asr_endpoint,
-                    headers={"Authorization": f"Bearer {api_key}"},
-                    data={"model": model},
-                    files={"file": (filename, audio_bytes, content_type)},
-                    timeout=180.0,
-                )
+        else:
+            resp = await _post_asr_with_retry(
+                client,
+                asr_endpoint,
+                api_key=api_key,
+                form_data={"model": model},
+                filename=filename,
+                audio_bytes=audio_bytes,
+                content_type=content_type,
+            )
 
         if resp.status_code != 200:
             logger.warning("ASR transcription HTTP %d", resp.status_code)
@@ -119,5 +200,5 @@ async def transcribe_audio_bytes(
                     return joined, None
         return "", "voice_asr_empty"
     except Exception as exc:
-        logger.warning("ASR transcription exception: %s", exc)
+        logger.warning("ASR transcription exception: %s", type(exc).__name__)
         return "", "voice_asr_failed"

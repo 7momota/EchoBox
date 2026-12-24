@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import json
 import logging
 import time
@@ -8,6 +9,9 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
 
 logger = logging.getLogger(__name__)
+
+_MAX_STAGES = 256
+_REPLAY_CAPACITY = 128
 
 
 @dataclass
@@ -25,14 +29,16 @@ class SubscriberLimitError(RuntimeError):
 class EventBus:
     """Lightweight in-process pub/sub bus for real-time SSE streaming & pipeline telemetry.
 
-    Memory-bounded by per-subscriber queue size so slow/disconnected clients never leak RAM.
+    Memory-bounded by per-subscriber queue size and replay ring buffer so slow/disconnected
+    clients never leak RAM while reconnects seamlessly catch up via Last-Event-ID.
     """
 
     def __init__(self, max_queue_size: int = 64, max_subscribers: int = 64) -> None:
         self.max_subscribers = max_subscribers
         self._max_queue_size = max_queue_size
-        self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._subscribers: set[asyncio.Queue[tuple[str, str]]] = set()
         self._stages: dict[str, PipelineStageState] = {}
+        self._replay: deque[tuple[int, str, str | None, str]] = deque(maxlen=_REPLAY_CAPACITY)
         self._seq: int = 0
         self.latest_apk_code = 0
 
@@ -61,52 +67,108 @@ class EventBus:
         if stage in ("completed", "degraded", "failed"):
             self._stages.pop(item_id, None)
         else:
+            self._stages.pop(item_id, None)
             self._stages[item_id] = PipelineStageState(item_id=item_id, stage=stage, detail=detail)
+            while len(self._stages) > _MAX_STAGES:
+                self._stages.pop(next(iter(self._stages)), None)
         self.publish(
             "item_stage",
             {"item_id": item_id, "stage": stage, "detail": detail},
         )
 
+    @staticmethod
+    def _enqueue_bounded(q: asyncio.Queue[tuple[str, str]], item: tuple[str, str]) -> None:
+        if not q.full():
+            q.put_nowait(item)
+            return
+        queued: list[tuple[str, str]] = []
+        while True:
+            try:
+                queued.append(q.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+        # Preferentially evict the oldest intermediate item_stage frame instead of
+        # critical terminal/update events (item_completed, item_created, app_update_available).
+        drop_idx = next((idx for idx, (ev, _) in enumerate(queued) if ev == "item_stage"), None)
+        if drop_idx is not None:
+            del queued[drop_idx]
+            queued.append(item)
+        elif item[0] != "item_stage":
+            if queued:
+                del queued[0]
+            queued.append(item)
+        for entry in queued:
+            q.put_nowait(entry)
+
     def publish(self, event: str, data: dict[str, Any]) -> None:
         self._seq += 1
-        envelope = {
-            "id": self._seq,
-            "event": event,
-            "ts": int(time.time() * 1000),
-            "data": data,
-        }
-        dead: list[asyncio.Queue[dict[str, Any]]] = []
+        seq = self._seq
+        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        frame = f"id: {seq}\nevent: {event}\ndata: {payload}\n\n"
+        item_id = str(data.get("item_id") or "") or None if event == "item_stage" else None
+        self._replay.append((seq, event, item_id, frame))
+
+        item = (event, frame)
+        dead: list[asyncio.Queue[tuple[str, str]]] = []
         for q in list(self._subscribers):
             try:
-                if q.full():
-                    try:
-                        q.get_nowait()
-                    except asyncio.QueueEmpty:
-                        pass
-                q.put_nowait(envelope)
+                self._enqueue_bounded(q, item)
             except Exception:
                 dead.append(q)
         for q in dead:
             self._subscribers.discard(q)
 
-    async def subscribe(self, heartbeat_sec: float = 20.0, *, latest_apk_code: int = 0) -> AsyncIterator[str]:
-        """Yield SSE-formatted event frames with periodic keep-alive comments."""
+    def _collect_replay_frames(self, last_event_id: str | None) -> list[str]:
+        if last_event_id is None:
+            return []
+        try:
+            last_id = int(str(last_event_id).strip())
+        except (ValueError, TypeError):
+            return []
+        if last_id < 0:
+            return []
+        missed = [entry for entry in self._replay if entry[0] > last_id]
+        if not missed:
+            return []
+        latest_stage_seq: dict[str, int] = {}
+        for seq, ev, iid, _ in missed:
+            if ev == "item_stage" and iid:
+                latest_stage_seq[iid] = seq
+        frames: list[str] = []
+        for seq, ev, iid, frame in missed:
+            if ev == "item_stage" and iid and latest_stage_seq.get(iid) != seq:
+                continue
+            frames.append(frame)
+        return frames
+
+    async def subscribe(
+        self,
+        heartbeat_sec: float = 20.0,
+        *,
+        latest_apk_code: int = 0,
+        last_event_id: str | None = None,
+    ) -> AsyncIterator[str]:
+        """Yield SSE-formatted event frames with optional Last-Event-ID replay and keep-alive comments."""
         if self.subscriber_count >= self.max_subscribers:
             raise SubscriberLimitError
-        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=self._max_queue_size)
+        q: asyncio.Queue[tuple[str, str]] = asyncio.Queue(maxsize=self._max_queue_size)
         self._subscribers.add(q)
+        # Snapshot replay frames synchronously right after registering q so no event is missed or duplicated.
+        replay_frames = self._collect_replay_frames(last_event_id)
         try:
             # Initial handshake frame carrying any currently active pipeline jobs
             hello = json.dumps(
                 {"connected": True, "active_stages": self.get_active_stages(), "latest_apk_code": latest_apk_code},
                 ensure_ascii=False,
+                separators=(",", ":"),
             )
             yield f"event: hello\ndata: {hello}\n\n"
+            for frame in replay_frames:
+                yield frame
             while True:
                 try:
-                    msg = await asyncio.wait_for(q.get(), timeout=heartbeat_sec)
-                    payload = json.dumps(msg["data"], ensure_ascii=False)
-                    yield f"id: {msg['id']}\nevent: {msg['event']}\ndata: {payload}\n\n"
+                    _, frame = await asyncio.wait_for(q.get(), timeout=heartbeat_sec)
+                    yield frame
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
         except asyncio.CancelledError:

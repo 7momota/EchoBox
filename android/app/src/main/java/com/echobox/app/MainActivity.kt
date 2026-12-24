@@ -18,6 +18,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
 import android.webkit.PermissionRequest
@@ -47,6 +48,7 @@ import com.echobox.app.data.OfflineQueueEntry
 import com.echobox.app.data.OtaReleaseInfo
 import com.echobox.app.data.ServerConfigStore
 import com.echobox.app.data.ServerTrust
+import com.echobox.app.data.ShareUploadCoordinator
 import android.webkit.WebResourceResponse
 import com.echobox.app.media.RecentScreenshotsHelper
 import com.echobox.app.media.SummaryReader
@@ -59,6 +61,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 import java.util.UUID
 
 class MainActivity : AppCompatActivity() {
@@ -95,6 +98,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingItemId: String? = null
     @Volatile private var activeServerUrl: String = ""
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val activeDialogs = mutableListOf<AlertDialog>()
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -147,7 +151,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        store = ServerConfigStore(this)
+        store = ServerConfigStore.getInstance(this)
         api = EchoBoxApiClient(store)
         voiceRecorder = VoiceRecorderManager(this)
 
@@ -167,7 +171,10 @@ class MainActivity : AppCompatActivity() {
         }
         store.pinExistingQueue()
         store.pinLegacyCache()
-        lifecycleScope.launch(Dispatchers.IO) { store.migrateLegacyCache() }
+        lifecycleScope.launch(Dispatchers.IO) {
+            store.migrateLegacyCache()
+            pruneOtaCache()
+        }
         captureIntentExtras(intent)
         setupWebView()
         setupBackNavigation()
@@ -218,6 +225,13 @@ class MainActivity : AppCompatActivity() {
         if (isUnlocked && !initialLoad) checkAutoOtaThrottled()
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (canUseNativeBridge()) {
+            evalWebJs("window.EchoBoxWeb && window.EchoBoxWeb.onNativeForeground && window.EchoBoxWeb.onNativeForeground()")
+        }
+    }
+
     fun canUseNativeBridge(): Boolean =
         pageReady && isUnlocked && ServerTrust.valid(activeServerUrl) &&
             store.getActiveServer() == activeProfile
@@ -226,14 +240,20 @@ class MainActivity : AppCompatActivity() {
         if (!canUseNativeBridge()) return
         val owner = activeProfile ?: return
         if (!store.updateActiveToken(owner, token)) return
-        activeProfile = owner.copy(accessToken = token.trim())
+        val updated = owner.copy(accessToken = token.trim())
+        activeProfile = updated
         recentShots = "[]"
-        if (token.isBlank()) {
+        if (updated.accessToken.isBlank()) {
             androidx.core.app.NotificationManagerCompat.from(this).cancelAll()
             webView.post {
-                webView.clearCache(true)
-                webView.clearHistory()
+                if (!isDestroyed) {
+                    webView.clearCache(true)
+                    webView.clearHistory()
+                }
             }
+        } else {
+            store.resumeAuthorized(updated)
+            ShareUploadCoordinator.kick(applicationContext)
         }
         com.echobox.app.widget.EchoBoxWidgetProvider.requestRefresh(applicationContext)
     }
@@ -283,12 +303,26 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        activeDialogs.toList().forEach { runCatching { it.dismiss() } }
+        activeDialogs.clear()
         summaryReader.close()
         voiceRecorder.cancel()
         networkCallback?.let { cb ->
             runCatching {
                 val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
                 cm.unregisterNetworkCallback(cb)
+            }
+        }
+        networkCallback = null
+        if (::webView.isInitialized) {
+            runCatching {
+                webView.removeJavascriptInterface("EchoBoxNative")
+                webView.stopLoading()
+                webView.webChromeClient = null
+                webView.webViewClient = WebViewClient()
+                (webView.parent as? ViewGroup)?.removeView(webView)
+                webView.removeAllViews()
+                webView.destroy()
             }
         }
         super.onDestroy()
@@ -493,14 +527,15 @@ class MainActivity : AppCompatActivity() {
         val tab = pendingTab
         pendingItemId = null
         pendingTab = null
-        if (!iid.isNullOrBlank()) {
-            webView.postDelayed({
-                evalWebJs("window.EchoBoxWeb && window.EchoBoxWeb.openItemDetail(${JSONObject.quote(iid)})")
-            }, 350)
-        } else if (!tab.isNullOrBlank()) {
-            webView.postDelayed({
-                evalWebJs("window.EchoBoxWeb && window.EchoBoxWeb.openTab(${JSONObject.quote(tab)})")
-            }, 350)
+        val js = when {
+            !iid.isNullOrBlank() -> "window.EchoBoxWeb && window.EchoBoxWeb.openItemDetail(${JSONObject.quote(iid)})"
+            !tab.isNullOrBlank() -> "window.EchoBoxWeb && window.EchoBoxWeb.openTab(${JSONObject.quote(tab)})"
+            else -> return
+        }
+        if (pageReady) {
+            evalWebJs(js)
+        } else {
+            webView.postDelayed({ evalWebJs(js) }, 30L)
         }
     }
 
@@ -580,12 +615,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun peekFreshClipboardUrl(): String {
-        if (!canUseNativeBridge() || !store.clipboardHints || activeProfile?.accessToken.isNullOrBlank()) return ""
+        if (!canUseNativeBridge() || !store.clipboardHintsEnabled || activeProfile?.accessToken.isNullOrBlank()) return ""
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         val clip = runCatching { cm.primaryClip }.getOrNull() ?: return ""
         if (clip.itemCount <= 0) return ""
         val txt = clip.getItemAt(0).text?.toString()?.take(16384)?.trim().orEmpty()
-        val m = Regex("https?://[^\\s<>\"'\\]）【】《》「」，。！？；、\\u4e00-\\u9fff]+", RegexOption.IGNORE_CASE).find(txt)
+        val m = CLIPBOARD_URL_REGEX.find(txt)
         val found = m?.value?.trimEnd('.', ',', ';', '!', '?').orEmpty()
         if (found.isBlank() || found == store.lastSeenClipboardUrl) return ""
         val srvHost = runCatching { Uri.parse(activeServerUrl).host.orEmpty() }.getOrDefault("")
@@ -595,12 +630,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun currentScreenshotHints(): String =
-        if (canUseNativeBridge() && store.screenshotHints && RecentScreenshotsHelper.hasMediaPermission(this)) recentShots else "[]"
+        if (canUseNativeBridge() && store.screenshotHintsEnabled && RecentScreenshotsHelper.hasMediaPermission(this)) recentShots else "[]"
 
     private fun refreshHintSettings() {
         if (!canUseNativeBridge()) return
-        if (!store.clipboardHints) evalWebJs("window.EchoBoxWeb?.clearClipboardHint?.()")
-        if (!store.screenshotHints || !RecentScreenshotsHelper.hasMediaPermission(this)) {
+        if (!store.clipboardHintsEnabled) evalWebJs("window.EchoBoxWeb?.clearClipboardHint?.()")
+        if (!store.screenshotHintsEnabled || !RecentScreenshotsHelper.hasMediaPermission(this)) {
             recentShots = "[]"
             evalWebJs("window.EchoBoxWeb?.onRecentScreenshotsLoaded?.([])")
         } else pushRecentScreenshotsAsync()
@@ -609,14 +644,14 @@ class MainActivity : AppCompatActivity() {
     private fun pushRecentScreenshotsAsync() {
         val owner = activeProfile ?: return
         if (!canUseNativeBridge() || owner.accessToken.isBlank() || refreshingShots ||
-            !store.screenshotHints || !RecentScreenshotsHelper.hasMediaPermission(this)) return
+            !store.screenshotHintsEnabled || !RecentScreenshotsHelper.hasMediaPermission(this)) return
         refreshingShots = true
         lifecycleScope.launch {
             try {
                 val json = withContext(Dispatchers.IO) {
                     RecentScreenshotsHelper.queryRecentScreenshotsJson(this@MainActivity, limit = 3)
                 }
-                if (!canUseNativeBridge() || owner != activeProfile || !store.screenshotHints) return@launch
+                if (!canUseNativeBridge() || owner != activeProfile || !store.screenshotHintsEnabled) return@launch
                 recentShots = json
                 evalWebJs("window.EchoBoxWeb && window.EchoBoxWeb.onRecentScreenshotsLoaded(${JSONObject.quote(json)})")
             } finally {
@@ -639,16 +674,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun stopAndUploadNativeVoice() {
-        val rec = voiceRecorder.stop()
-        if (rec == null) {
-            val err = JSONObject().put("ok", false).put("error", "录音太短，已取消").toString()
-            evalWebJs("window.EchoBoxWeb && window.EchoBoxWeb.onVoiceRecordResult(${JSONObject.quote(err)})")
-            return
-        }
-        val (file, durSec) = rec
         val owner = store.getActiveServer()
         lifecycleScope.launch(Dispatchers.IO) {
-            val res = EchoBoxApiClient(store, owner).ingestVoiceFile(file, durSec)
+            val rec = voiceRecorder.stop()
+            if (rec == null) {
+                val err = JSONObject().put("ok", false).put("error", "录音太短，已取消").toString()
+                withContext(Dispatchers.Main) {
+                    evalWebJs("window.EchoBoxWeb && window.EchoBoxWeb.onVoiceRecordResult(${JSONObject.quote(err)})")
+                }
+                return@launch
+            }
+            val (file, durSec) = rec
+            val entryId = UUID.randomUUID().toString()
+            val res = EchoBoxApiClient(store, owner).ingestVoiceFile(
+                file = file,
+                durationSec = durSec,
+                externalMsgId = "android_share:$entryId",
+            )
             if (res.ok) {
                 runCatching { file.delete() }
                 val okJson = JSONObject().put("ok", true).put("item_id", res.itemId).toString()
@@ -656,26 +698,47 @@ class MainActivity : AppCompatActivity() {
                     evalWebJs("window.EchoBoxWeb && window.EchoBoxWeb.onVoiceRecordResult(${JSONObject.quote(okJson)})")
                 }
             } else {
-                // Save voice memo into offline queue for WorkManager auto-sync
+                // Save voice memo into offline queue only after verifying staged file copy succeeded
                 val queuedFile = File(store.offlineQueueDir, file.name)
-                runCatching { file.copyTo(queuedFile, overwrite = true); file.delete() }
-                store.enqueueOffline(
-                    OfflineQueueEntry(
-                        id = UUID.randomUUID().toString(),
-                        kind = "voice",
-                        rawText = "",
-                        userNote = "",
-                        collectionId = "",
-                        serverId = owner.id,
-                        localFilePath = queuedFile.absolutePath,
-                        filename = queuedFile.name,
-                        mimeType = "audio/mp4",
-                        durationSec = durSec,
-                        createdAtMs = System.currentTimeMillis(),
-                    )
-                )
-                OfflineSyncWorker.scheduleNow(applicationContext)
-                val qJson = JSONObject().put("ok", false).put("error", "网络异常，录音已加入离线续传队列").toString()
+                val copied = runCatching {
+                    file.copyTo(queuedFile, overwrite = true)
+                    queuedFile.isFile && queuedFile.length() > 0L
+                }.getOrDefault(false)
+                val enqueued = if (copied) {
+                    runCatching { file.delete() }
+                    runCatching {
+                        if (owner == store.getActiveServer()) {
+                            store.enqueueAll(
+                                listOf(
+                                    OfflineQueueEntry(
+                                        id = entryId,
+                                        kind = "voice",
+                                        rawText = "",
+                                        userNote = "",
+                                        collectionId = "",
+                                        serverId = owner.id,
+                                        localFilePath = queuedFile.absolutePath,
+                                        filename = queuedFile.name,
+                                        mimeType = "audio/mp4",
+                                        durationSec = durSec,
+                                        createdAtMs = System.currentTimeMillis(),
+                                    )
+                                ),
+                                owner,
+                            )
+                            true
+                        } else false
+                    }.getOrDefault(false)
+                } else {
+                    false
+                }
+                if (enqueued) {
+                    OfflineSyncWorker.scheduleNow(applicationContext, replace = true)
+                } else {
+                    runCatching { queuedFile.delete() }
+                }
+                val errText = if (enqueued) "网络异常，录音已加入离线续传队列" else "网络异常，录音暂存失败，请重试"
+                val qJson = JSONObject().put("ok", false).put("error", errText).toString()
                 withContext(Dispatchers.Main) {
                     evalWebJs("window.EchoBoxWeb && window.EchoBoxWeb.onVoiceRecordResult(${JSONObject.quote(qJson)})")
                 }
@@ -692,14 +755,16 @@ class MainActivity : AppCompatActivity() {
         val owner = activeProfile ?: return
         val list = runCatching { JSONArray(currentScreenshotHints()) }.getOrNull() ?: return
         if ((0 until list.length()).none { list.optJSONObject(it)?.optString("uri") == uriStr }) return
-        AlertDialog.Builder(this)
-            .setTitle("发送选中的截图？")
-            .setMessage("截图和备注将上传到 ${owner.baseUrl}，并由该服务器配置的模型处理。")
-            .setNegativeButton("取消", null)
-            .setPositiveButton("发送") { _, _ ->
-                if (canUseNativeBridge() && activeProfile == owner && store.screenshotHints)
-                    uploadNativeImageUri(uriStr, userNote, owner)
-            }.show()
+        showTrackedDialog(
+            AlertDialog.Builder(this)
+                .setTitle("发送选中的截图？")
+                .setMessage("截图和备注将上传到 ${owner.baseUrl}，并由该服务器配置的模型处理。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("发送") { _, _ ->
+                    if (canUseNativeBridge() && activeProfile == owner && store.screenshotHintsEnabled)
+                        uploadNativeImageUri(uriStr, userNote, owner)
+                }
+        )
     }
 
     private fun uploadNativeImageUri(uriStr: String, userNote: String, owner: com.echobox.app.data.ServerProfile) {
@@ -839,23 +904,27 @@ class MainActivity : AppCompatActivity() {
         if (!isUnlocked || isFinishing || isDestroyed || info.serverId != store.getActiveServer().id) return
         lastPromptedOtaCode = maxOf(lastPromptedOtaCode, info.versionCode)
         otaDialogShowing = true
-        val sizeMb = String.format("%.1f MB", info.sizeBytes / 1048576.0)
+        val sizeMb = String.format(Locale.US, "%.1f MB", info.sizeBytes / 1048576.0)
         val msg = "发现新版 EchoBox v${info.versionName}（$sizeMb）\n\n${info.changelog.ifBlank { "包含最新稳定性与功能优化。" }}"
-        AlertDialog.Builder(this)
-            .setTitle("🚀 发现新版本")
-            .setMessage(msg)
-            .setCancelable(!info.forceUpdate)
-            .setOnDismissListener { otaDialogShowing = false }
-            .setPositiveButton("立即下载安装") { _, _ -> downloadAndInstallOta(info) }
-            .apply { if (!info.forceUpdate) setNegativeButton("稍后再说", null) }
-            .show()
+        showTrackedDialog(
+            AlertDialog.Builder(this)
+                .setTitle("🚀 发现新版本")
+                .setMessage(msg)
+                .setCancelable(!info.forceUpdate)
+                .setPositiveButton("立即下载安装") { _, _ -> downloadAndInstallOta(info) }
+                .apply { if (!info.forceUpdate) setNegativeButton("稍后再说", null) },
+            onDismiss = { otaDialogShowing = false },
+        )
     }
 
     private fun downloadAndInstallOta(info: OtaReleaseInfo) {
         Toast.makeText(this, "正在从你的服务器下载新版 APK...", Toast.LENGTH_LONG).show()
         lifecycleScope.launch(Dispatchers.IO) {
-            val apkFile = File(File(cacheDir, "ota"), "echobox_v${info.versionCode}.apk")
+            val otaDir = File(cacheDir, "ota")
+            val apkFile = File(otaDir, "echobox_v${info.versionCode}.apk")
+            pruneOtaCache(keepFileName = apkFile.name)
             val ok = api.downloadOtaApk(this@MainActivity, info, apkFile)
+            pruneOtaCache(keepFileName = if (ok) apkFile.name else null)
             withContext(Dispatchers.Main) {
                 if (!isUnlocked || info.serverId != store.getActiveServer().id) return@withContext
                 if (!ok) {
@@ -871,6 +940,27 @@ class MainActivity : AppCompatActivity() {
                     .onFailure { Toast.makeText(this@MainActivity, "无法调起安装器：${it.message}", Toast.LENGTH_LONG).show() }
             }
         }
+    }
+
+    private fun pruneOtaCache(keepFileName: String? = null) {
+        val otaDir = File(cacheDir, "ota")
+        if (!otaDir.isDirectory) return
+        otaDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name != keepFileName && f.name.endsWith(".apk", ignoreCase = true)) {
+                runCatching { f.delete() }
+            }
+        }
+    }
+
+    private fun showTrackedDialog(builder: AlertDialog.Builder, onDismiss: (() -> Unit)? = null) {
+        if (isFinishing || isDestroyed) return
+        val dialog = builder.create()
+        activeDialogs.add(dialog)
+        dialog.setOnDismissListener {
+            activeDialogs.remove(dialog)
+            onDismiss?.invoke()
+        }
+        dialog.show()
     }
 
     private fun showEmbeddedOfflineReader() {
@@ -895,6 +985,7 @@ class MainActivity : AppCompatActivity() {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                ShareUploadCoordinator.kick(applicationContext)
                 OfflineSyncWorker.scheduleIfNeeded(applicationContext)
                 runOnUiThread {
                     if (pageReady) evalWebJs("window.EchoBoxWeb && window.EchoBoxWeb.onNetworkStateChanged(true)")
@@ -939,5 +1030,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_TAB = "extra_tab"
         const val EXTRA_ITEM_ID = "extra_item_id"
+        private val CLIPBOARD_URL_REGEX =
+            Regex("https?://[^\\s<>\"'\\]）【】《》「」，。！？；、\\u4e00-\\u9fff]+", RegexOption.IGNORE_CASE)
     }
 }

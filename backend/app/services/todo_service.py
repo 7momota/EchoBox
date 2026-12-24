@@ -42,8 +42,10 @@ async def reconcile_suggestions(
                 and (name not in protected or key in active_keys)):
             pending.setdefault(key, task)
 
-    hidden = False
-    retained = set()
+    retained: set[tuple[str, str | None, str | None]] = set()
+    priority_updates: list[tuple[str, str, str]] = []
+    replacements_to_insert: list[tuple[Any, ...]] = []
+    todos_to_delete: list[tuple[str]] = []
     for row in rows:
         if row["is_manual"] or row["is_completed"]:
             continue
@@ -52,33 +54,73 @@ async def reconcile_suggestions(
         if match is not None:
             retained.add(key)
             if row["priority"] != match.priority:
-                await conn.execute("UPDATE todos SET priority=?,updated_at=? WHERE id=?",
-                                   (match.priority, now, row["id"]))
+                priority_updates.append((match.priority, now, row["id"]))
             continue
         if key not in completed and key not in manual_keys and key not in retained:
-            await conn.execute("""
-                INSERT INTO todo_replacements(id,item_id,title,due_hint,due_date,priority,created_at,replaced_at)
-                VALUES (?,?,?,?,?,?,?,?)
-            """, (row["id"], item_id, row["title"], row["due_hint"], row["due_date"],
-                  row["priority"], row["created_at"], now))
-            hidden = True
-        await conn.execute("DELETE FROM todos WHERE id=?", (row["id"],))
-    if hidden:
-        await conn.execute("""DELETE FROM todo_replacements WHERE id IN (
-            SELECT id FROM todo_replacements ORDER BY replaced_at DESC, id DESC LIMIT -1 OFFSET 100)""")
+            replacements_to_insert.append(
+                (
+                    row["id"],
+                    item_id,
+                    row["title"],
+                    row["due_hint"],
+                    row["due_date"],
+                    row["priority"],
+                    row["created_at"],
+                    now,
+                )
+            )
+        todos_to_delete.append((row["id"],))
+    if priority_updates:
+        await conn.executemany(
+            "UPDATE todos SET priority=?, updated_at=? WHERE id=?",
+            priority_updates,
+        )
+    if replacements_to_insert:
+        await conn.executemany(
+            """
+            INSERT INTO todo_replacements(
+                id, item_id, title, due_hint, due_date, priority, created_at, replaced_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            replacements_to_insert,
+        )
+    if todos_to_delete:
+        await conn.executemany("DELETE FROM todos WHERE id=?", todos_to_delete)
+    if replacements_to_insert:
+        await conn.execute(
+            """
+            DELETE FROM todo_replacements WHERE id IN (
+                SELECT id FROM todo_replacements
+                ORDER BY replaced_at DESC, id DESC LIMIT -1 OFFSET 100
+            )
+            """
+        )
     if pending:
-        await conn.executemany("""
-            INSERT INTO todos(id,item_id,title,due_hint,due_date,priority,is_completed,is_manual,created_at,updated_at)
-            VALUES (?,?,?,?,?,?,0,0,?,?)
-        """, [(new_id(), item_id, td.title.strip(), td.due_hint, td.due_date, td.priority, now, now)
-              for td in pending.values()])
+        await conn.executemany(
+            """
+            INSERT INTO todos(
+                id, item_id, title, due_hint, due_date, priority,
+                is_completed, is_manual, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+            """,
+            [
+                (new_id(), item_id, td.title.strip(), td.due_hint, td.due_date, td.priority, now, now)
+                for td in pending.values()
+            ],
+        )
     if pending or retained:
         # A suggestion that came back naturally no longer needs a restore button.
         current = set(pending) | retained
-        past = await (await conn.execute("SELECT * FROM todo_replacements WHERE item_id=?", (item_id,))).fetchall()
-        for old in past:
-            if (_normalized(old["title"]), old["due_date"], old["due_hint"]) in current:
-                await conn.execute("DELETE FROM todo_replacements WHERE id=?", (old["id"],))
+        past = await (
+            await conn.execute("SELECT * FROM todo_replacements WHERE item_id=?", (item_id,))
+        ).fetchall()
+        stale_rep_ids = [
+            (old["id"],)
+            for old in past
+            if (_normalized(old["title"]), old["due_date"], old["due_hint"]) in current
+        ]
+        if stale_rep_ids:
+            await conn.executemany("DELETE FROM todo_replacements WHERE id=?", stale_rep_ids)
 
 
 def _row_to_todo(row: Any) -> TodoResponse:

@@ -54,7 +54,7 @@ object NotificationHelper {
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val locked = com.echobox.app.data.ServerConfigStore(context).biometricLockEnabled
+        val locked = com.echobox.app.data.ServerConfigStore.getInstance(context).biometricLockEnabled
         val visibleText = if (locked) "解锁后查看详情" else text
         val notif = NotificationCompat.Builder(context, channelId)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)

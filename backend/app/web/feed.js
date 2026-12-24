@@ -1,3 +1,107 @@
+    // Coordinates stay stable across prepends. Only a real reorder resets the origin.
+    state.feedIndex ||= new Map();
+    state.cardNodes ||= new Map();
+    state.pendingNewCount ??= 0;
+    const feedPositions = new Map(), pendingArrivalIds = new Set();
+    let feedOrigin = 0;
+    // Append incoming items to the back of a dense array. Expose newest-first
+    // indices without shifting N entries per event. Materialize only for a
+    // structural edit (splice/append), never for a card read or replacement.
+    let arrivalView = null, arrivalBuffer = null;
+    function prependFeedItem(item) {
+      if (state.loadedItems !== arrivalView) {
+        const buffer = state.loadedItems;
+        arrivalBuffer = buffer;
+        const split = buffer.length;
+        function position(key) {
+          if (typeof key !== 'string' || !/^\d+$/.test(key)) return key;
+          const i = Number(key), count = buffer.length - split;
+          if (i >= buffer.length) return key;
+          return i < count ? buffer.length - 1 - i : i - count;
+        }
+        arrivalView = state.loadedItems = new Proxy(buffer, {
+          get: (rows, key) => rows[position(key)],
+          set(rows, key, value) { rows[position(key)] = value; return true; },
+          getOwnPropertyDescriptor: (rows, key) => Reflect.getOwnPropertyDescriptor(rows, position(key)),
+        });
+      }
+      arrivalBuffer.push(item);
+    }
+
+    function mutableFeedItems() {
+      if (state.loadedItems === arrivalView) state.loadedItems = state.loadedItems.slice();
+      arrivalView = arrivalBuffer = null;
+      return state.loadedItems;
+    }
+
+    let feedWriteTimer = null, lastFeedSnapshot = null, coldFeedChecked = false;
+    let hoverTimer = null, lastScrollY = 0, lastScrollTime = 0, scrollingUntil = 0;
+    const feedListEl = document.getElementById('feedList');
+
+    function clearFeedIndex() {
+      state.feedIndex.clear();
+      state.cardNodes.clear();
+      feedPositions.clear();
+      feedOrigin = 0;
+      if (arrivalView !== state.loadedItems) arrivalView = arrivalBuffer = null;
+    }
+
+    function resetFeedSession() {
+      clearTimeout(feedWriteTimer);
+      clearTimeout(hoverTimer);
+      arrivalView = arrivalBuffer = null;
+      cardVersions = new WeakMap();
+      feedWriteTimer = hoverTimer = lastFeedSnapshot = null;
+      coldFeedChecked = false;
+      lastScrollY = lastScrollTime = scrollingUntil = 0;
+      clearFeedIndex();
+      clearNewArrivals();
+      feedListEl.classList.remove('batch-mode');
+    }
+
+    function indexCard(node, item, index, flags = cardFlags(item)) {
+      state.feedIndex.set(item.id, item);
+      state.cardNodes.set(item.id, node);
+      feedPositions.set(item.id, feedOrigin + index);
+      cardVersions.set(node, {item, flags});
+    }
+
+    function feedPosition(id) {
+      const pos = feedPositions.get(id);
+      return pos === undefined ? -1 : pos - feedOrigin;
+    }
+
+    window.addEventListener('scroll', () => {
+      const now = performance.now(), y = window.scrollY;
+      if (Math.abs(y - lastScrollY) > Math.max(48, Math.min(100, now - lastScrollTime))) {
+        scrollingUntil = now + 150;
+        clearTimeout(hoverTimer);
+      }
+      lastScrollTime = now;
+      lastScrollY = y;
+    }, {passive:true});
+
+    function prefetchCard(event) {
+      if (state.batchMode || navigator.connection?.saveData || performance.now() < scrollingUntil) return;
+      const card = event.target.closest('[data-action]');
+      if (card?.dataset.action !== 'open-detail') return;
+      const id = card.dataset.id;
+      if (event.type === 'pointerenter' && (event.target !== card || !matchMedia('(pointer:fine)').matches)) return;
+      clearTimeout(hoverTimer);
+      if (event.type === 'pointerdown') {
+        if (event.button === 0) prefetchDetail(id);
+      } else {
+        hoverTimer = setTimeout(() => {
+          if (state.cardNodes.get(id) === card && !state.batchMode && performance.now() >= scrollingUntil) prefetchDetail(id);
+        }, 90);
+      }
+    }
+    feedListEl.addEventListener('pointerdown', prefetchCard, {passive:true});
+    feedListEl.addEventListener('pointerenter', prefetchCard, true);
+    feedListEl.addEventListener('pointerleave', e => {
+      if (e.target.matches('[data-action="open-detail"]')) clearTimeout(hoverTimer);
+    }, true);
+
     // ==================== Collections (专题合集) ====================
     async function loadCollections() {
       try {
@@ -126,7 +230,7 @@
       `;
     }
 
-    function setViewFilter(vf) {
+    function setViewFilter(vf, options) {
       closeMobileSidebar();
       if (state.tab !== 'feed') applyTabUi('feed');
       state.viewFilter = vf;
@@ -145,7 +249,7 @@
       renderCollectionsNav();
       renderQuarantineBanner();
       renderReviewCard();
-      loadFeed(false);
+      return loadFeed(false, options);
     }
 
     function selectCollection(cid) {
@@ -403,7 +507,7 @@
       const inQView = state.viewFilter === 'quarantine' && !state.collectionId;
       const isExpanded = state.expandedCollapsedIds && state.expandedCollapsedIds.has(it.id);
       const isSel = Boolean(state.batchMode && state.selectedBatchIds.has(it.id));
-      const batchChk = state.batchMode ? '<span class="batch-check" aria-hidden="true">✓</span>' : '';
+      const batchChk = '<span class="batch-check-wrap" aria-hidden="true"><span class="batch-check">✓</span></span>';
 
       // Compact single-row collapsed strip on main feed for flagged low/caution items
       if (isQ && !inQView && !semanticHit && !isExpanded) {
@@ -490,30 +594,34 @@
 
     // Cards are immutable between renders. A live event or an edit replaces the
     // affected item, while paging keeps the original object references.
-    const cardVersions = new WeakMap();
+    let cardVersions = new WeakMap();
 
     function cardFlags(item) {
-      if (!state.batchMode && !state.expandedCollapsedIds.size && !state.liveStages[item.id]
-          && state.viewFilter !== 'quarantine') return '';
+      if (!state.expandedCollapsedIds.has(item.id) && !state.liveStages[item.id]
+          && state.viewFilter !== 'quarantine' && !state.semanticResult) return '';
       return [
-        state.batchMode, state.selectedBatchIds.has(item.id),
         state.expandedCollapsedIds.has(item.id), state.liveStages[item.id]?.detail || state.liveStages[item.id]?.stage,
-        state.viewFilter === 'quarantine' && !state.collectionId,
+        state.viewFilter === 'quarantine' && !state.collectionId, Boolean(state.semanticResult),
       ].join('|');
     }
 
     function renderFeedItemsList() {
       const box = document.getElementById('feedList');
       const notice = document.getElementById('feedNotice');
-      notice.replaceChildren();
       const items = state.loadedItems;
       const semantic = state.semanticResult;
-      if (!items.length) {
+      box.classList.toggle('batch-mode', state.batchMode);
+      if (!items.length || !state.total) {
+        clearFeedIndex();
         if (box.firstChild) box.replaceChildren();
         return;
       }
+      if (notice.firstChild) notice.replaceChildren();
       if (semantic) {
+        clearFeedIndex();
         box.innerHTML = semantic.banner + items.map(it => renderFeedCard(it, semantic.hits.get(it.id))).join('');
+        let node = box.lastElementChild;
+        for (let i = items.length - 1; i >= 0; i--, node = node.previousElementSibling) indexCard(node, items[i], i);
         return;
       }
       patchOrderedFeed(box, items);
@@ -524,7 +632,8 @@
     function sameFeedItem(before, after, ignoreText = false) {
       if (before === after) return true;
       for (const key in before) {
-        if (ignoreText && (key === 'parsed_title' || key === 'summary_tldr' || key === 'error_message')) continue;
+        if (ignoreText && (key === 'parsed_title' || key === 'summary_tldr' || key === 'error_message' ||
+            key === 'updated_at' || key === 'user_note')) continue;
         const a = before[key], b = after[key];
         if (a === b) continue;
         if (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => x === b[i])) continue;
@@ -536,24 +645,97 @@
 
     function patchCardText(node, before, after) {
       if (before === after) return true;
-      if (!sameFeedItem(before, after, true)) return false;
-      if (before.parsed_title === after.parsed_title && before.summary_tldr === after.summary_tldr &&
-          before.error_message === after.error_message) return true;
-      if (!node.classList.contains('feed-card')) return false;
-      const title = node.querySelector('.feed-title'), summary = node.querySelector('.feed-tldr');
-      if (!title || !summary) return false;
-      if (before.parsed_title !== after.parsed_title) title.textContent = after.parsed_title || '正在解析...';
-      if (before.summary_tldr !== after.summary_tldr || before.error_message !== after.error_message) {
-        summary.textContent = after.summary_tldr || after.error_message || '等待 AI 生成省流摘要...';
+      if (!node.classList.contains('feed-card')) return sameFeedItem(before, after);
+      if (before.parsed_title !== after.parsed_title) {
+        node.querySelector('.feed-title').textContent = after.parsed_title || '正在解析...';
       }
-      return true;
+      if (before.summary_tldr !== after.summary_tldr || before.error_message !== after.error_message) {
+        node.querySelector('.feed-tldr').textContent = after.summary_tldr || after.error_message || '等待 AI 生成省流摘要...';
+      }
+      return sameFeedItem(before, after, true);
+    }
+
+    // Preserve the article, focused controls and text nodes when the badge row or cover changes.
+    function patchIndexedCard(node, before, item) {
+      const flags = cardFlags(item);
+      const old = cardVersions.get(node);
+      if (old?.flags === flags && patchCardText(node, before, item)) {
+        old.item = item;
+        return;
+      }
+      const template = document.createElement('template');
+      template.innerHTML = renderFeedCard(item, state.semanticResult?.hits.get(item.id)).trim();
+      const fresh = template.content.firstElementChild;
+      const focus = document.activeElement;
+      const restore = node.contains(focus);
+      if (node.classList.contains('feed-card') && fresh.classList.contains('feed-card')) {
+        if (old?.flags !== flags) patchCardText(node, before, item);
+        if (!state.semanticResult) node.querySelector('.semantic-reason')?.remove();
+        const nextTags = fresh.querySelector('.feed-tags');
+        // Only move the reading nodes when a cover appears or disappears.
+        const main = node.querySelector('.feed-main'), nextMain = fresh.querySelector('.feed-main');
+        if (Boolean(main) !== Boolean(nextMain)) {
+          const reading = node.querySelectorAll('.feed-title, .feed-tldr, .semantic-reason, .feed-tags');
+          if (nextMain) {
+            nextMain.querySelector('.feed-body').replaceChildren(...reading);
+            node.querySelector('.feed-heading').after(nextMain);
+          } else main.replaceWith(...reading);
+        } else if (main && item.thumb_path !== before.thumb_path) {
+          main.querySelector('.feed-thumb').replaceWith(fresh.querySelector('.feed-thumb'));
+        }
+        const heading = node.querySelector('.feed-heading'), nextHeading = fresh.querySelector('.feed-heading');
+        if (!heading.isEqualNode(nextHeading)) heading.replaceWith(nextHeading);
+        const tags = node.querySelector('.feed-tags');
+        if (tags && !nextTags) tags.remove();
+        else if (nextTags && !tags) (node.querySelector('.feed-body') || node).append(nextTags);
+        else if (nextTags && !tags.isEqualNode(nextTags)) tags.replaceWith(nextTags);
+        const foot = node.querySelector('.q-card-foot');
+        const replacement = fresh.querySelector('.q-card-foot');
+        if (foot?.previousElementSibling?.matches('.sub')) foot.previousElementSibling.remove();
+        foot?.remove();
+        if (replacement?.previousElementSibling?.matches('.sub')) node.append(replacement.previousElementSibling);
+        if (replacement) node.append(replacement);
+      } else {
+        node.replaceWith(fresh);
+        node = fresh;
+        state.cardNodes.set(item.id, node);
+      }
+      cardVersions.set(node, {item, flags});
+      if (restore && document.activeElement !== focus) {
+        const action = focus.dataset.action;
+        const target = action && node.querySelector('[data-action="' + CSS.escape(action) + '"]');
+        (target || node).focus({preventScroll:true});
+      }
+    }
+
+    function patchFeedCardsIndexed(cards) {
+      let changed = false, firstPage = false;
+      for (const item of cards) {
+        const before = state.feedIndex.get(item.id);
+        const node = state.cardNodes.get(item.id);
+        const i = feedPosition(item.id);
+        if (!before || !node || i < 0 || state.loadedItems[i] !== before) continue;
+        if (sameFeedItem(before, item) && cardVersions.get(node)?.flags === cardFlags(item)) continue;
+        patchIndexedCard(node, before, item);
+        state.loadedItems[i] = item;
+        state.feedIndex.set(item.id, item);
+        changed = true;
+        if (i < state.pageSize) firstPage = true;
+      }
+      if (firstPage) rememberFeed();
+      return changed;
     }
 
     function patchOrderedFeed(box, items) {
+      clearFeedIndex();
+      if (!state.total || !items.length) {
+        box.replaceChildren();
+        return;
+      }
       const existing = new Map();
       const retained = new Set(items.map(item => item.id));
       const focused = document.activeElement;
-      let restoreFocus = focused && box.contains(focused) ? focused : null;
+      const restoreFocus = focused && box.contains(focused) ? focused : null;
       let footer = null;
       for (const node of Array.from(box.children)) {
         const version = cardVersions.get(node);
@@ -569,21 +751,18 @@
         const node = existing.get(item.id);
         const prev = node && cardVersions.get(node);
         const flags = cardFlags(item);
-        if (prev && prev.flags === flags && patchCardText(node, prev.item, item)) {
-          prev.item = item;
-          if (node !== anchor) box.insertBefore(node, anchor);
-          anchor = node.nextElementSibling;
+        if (prev) {
+          const wasAnchor = node === anchor;
+          patchIndexedCard(node, prev.item, item);
+          const current = state.cardNodes.get(item.id) || node;
+          indexCard(current, item, i, flags);
+          if (!wasAnchor) box.insertBefore(current, anchor);
+          anchor = current.nextElementSibling;
           continue;
         }
         anchor.insertAdjacentHTML('beforebegin', renderFeedCard(item).trim());
         const fresh = anchor.previousElementSibling;
-        cardVersions.set(fresh, { item, flags });
-        if (restoreFocus && node?.contains(restoreFocus)) {
-          const action = restoreFocus.dataset.action;
-          restoreFocus = action && fresh.querySelector('[data-action="' + CSS.escape(action) + '"]') || fresh;
-        }
-        if (node === anchor) anchor = anchor.nextElementSibling;
-        node?.remove();
+        indexCard(fresh, item, i, flags);
       }
       if (footer && i === items.length) {
         const more = footer.firstElementChild;
@@ -610,6 +789,11 @@
 
     function appendFeedTail(box, items, i) {
       const count = items.length;
+      if (!count || !state.total) {
+        clearFeedIndex();
+        box.replaceChildren();
+        return;
+      }
       if (i === count && count >= state.total && state.total <= state.pageSize) return;
       let tail = items.slice(i).map(item => renderFeedCard(item).trim()).join('');
       if (count < state.total) {
@@ -625,7 +809,7 @@
       let node = last ? last.nextElementSibling : box.firstElementChild;
       for (; i < count; i++) {
         const item = items[i];
-        cardVersions.set(node, { item, flags: cardFlags(item) });
+        indexCard(node, item, i);
         node = node.nextElementSibling;
       }
     }
@@ -656,21 +840,133 @@
         && !document.getElementById('searchInput').value.trim() && !state.semanticResult;
     }
 
+    function sameSnapshot(a, b) {
+      return a && a.total === b.total && a.items.length === b.items.length &&
+        a.items.every((it, i) => {
+          const next = b.items[i];
+          // Timestamps can have only second precision. Check local edits sharing a stamp.
+          return it === next || (it.id === next.id && it.updated_at === next.updated_at && sameFeedItem(it, next));
+        });
+    }
+
     function rememberFeed() {
-      if (defaultFeed()) {
-        saveOfflineCache('feed', { items: state.loadedItems.slice(0, state.pageSize), total: state.total });
+      if (!state.token || !defaultFeed()) return;
+      clearTimeout(feedWriteTimer);
+      const epoch = sessionEpoch;
+      const {loadedItems, pageSize, total} = state;
+      feedWriteTimer = setTimeout(() => {
+        feedWriteTimer = null;
+        if (!state.token || epoch !== sessionEpoch) return;
+        const snapshot = {items:loadedItems.slice(0, pageSize), total};
+        if (sameSnapshot(lastFeedSnapshot, snapshot)) return;
+        saveOfflineCache('feed', snapshot);
+        lastFeedSnapshot = snapshot;
+      }, 350);
+    }
+
+    function paintCachedFeed() {
+      if (!state.token || state.loadedItems.length || !defaultFeed()) return false;
+      const cached = readOfflineCache('feed');
+      if (!Array.isArray(cached?.items) || !cached.items.length || cached.total === 0) return false;
+      state.loadedItems = cached.items.slice();
+      state.total = Math.max(Number(cached.total) || 0, state.loadedItems.length);
+      lastFeedSnapshot = cached;
+      state.page = 1;
+      renderFeedItemsList();
+      return true;
+    }
+
+    function clearNewArrivals() {
+      pendingArrivalIds.clear();
+      state.pendingNewCount = 0;
+      const pill = document.getElementById('newArrivalPill');
+      if (pill) {
+        pill.classList.add('hidden');
+        pill.textContent = '';
       }
+    }
+
+    function notifyNewArrival(id) {
+      if (pendingArrivalIds.has(id)) return;
+      pendingArrivalIds.add(id);
+      state.pendingNewCount = pendingArrivalIds.size;
+      const pill = document.getElementById('newArrivalPill');
+      if (!pill) return;
+      pill.textContent = '📩 新转入 ' + state.pendingNewCount + ' 条 · 点击查看';
+      pill.classList.remove('hidden');
+    }
+
+    function showNewArrivals() {
+      clearNewArrivals();
+      if (!state.token) return;
+      const filtered = !defaultFeed();
+      if (filtered) {
+        state.tagFilter = state.categoryFilter = null;
+        state.sourceFilter = 'all';
+        state.trustedOnly = false;
+        state.semanticResult = null;
+        document.getElementById('searchInput').value = '';
+        document.querySelectorAll('#sourcePills [data-source]').forEach(btn =>
+          btn.classList.toggle('active', btn.dataset.source === 'all'));
+        renderFacets();
+      }
+      if (state.tab !== 'feed') {
+        state.tabScrollY[state.tab] = window.scrollY;
+        applyTabUi('feed');
+        loadCollections();
+        loadFacets();
+        loadReview(false);
+        Inquiry.refreshHome();
+      }
+      cancelAnimationFrame(scrollFrame);
+      state.tabScrollY.feed = 0;
+      window.scrollTo({top:0, behavior:reduceMotion.matches ? 'instant' : 'smooth'});
+      const options = {isPoll:true, headOnly:true};
+      if (filtered) return setViewFilter('active', options);
+      return loadFeed(false, options);
+    }
+
+    function prependOptimisticCard(meta) {
+      const id = meta.item_id;
+      if (!id || state.feedIndex.has(id) || pendingArrivalIds.has(id)) return;
+      if (state.tab !== 'feed' || !defaultFeed() || window.scrollY > 240) {
+        notifyNewArrival(id);
+        return;
+      }
+      const item = {
+        id, source_type: meta.source_type || 'web', connector: meta.connector,
+        raw_url: meta.raw_url, parsed_title: meta.title || '已收到 · 正在解析',
+        created_at: meta.created_at || new Date().toISOString(), status: 'pending'
+      };
+      prependFeedItem(item);
+      feedOrigin--;
+      state.total++;
+      guideDismissed = true;
+      document.getElementById('onboardingGuide').classList.add('hidden');
+      document.getElementById('feedNotice').replaceChildren();
+      feedListEl.insertAdjacentHTML('afterbegin', renderFeedCard(item).trim());
+      indexCard(feedListEl.firstElementChild, item, 0);
+      const footer = feedListEl.lastElementChild;
+      if (footer?.hasAttribute('data-feed-footer')) footer.remove();
+      appendFeedTail(feedListEl, state.loadedItems, state.loadedItems.length);
+      if (state.currentDetailId) {
+        updateDetailPager();
+        updateReadingBar();
+      }
+      rememberFeed();
+      queueLiveRefresh(id);
     }
 
     function scheduleFeedPoll() {
       clearTimeout(state.pollTimer);
-      if (state.tab === 'feed' && !state.semanticResult && !state.sseConnected &&
+      if (state.token && state.tab === 'feed' && !state.semanticResult && !state.sseConnected &&
           state.loadedItems.some(it => it.status === 'pending' || it.status === 'processing')) {
         state.pollTimer = setTimeout(() => loadFeed(false, { isPoll: true }), 4500);
       }
     }
 
-    async function loadFeed(append = false, { isPoll = false, syncTail = false } = {}) {
+    async function loadFeed(append = false, { isPoll = false, syncTail = false, headOnly = false } = {}) {
+      if (!state.token) return;
       clearTimeout(state.pollTimer);
       clearTimeout(state.searchDebounceTimer);
       const seq = ++state.feedSeq;
@@ -681,11 +977,16 @@
       state.feedRequest = request;
       state.semanticResult = null;
       if (!isPoll) feedReady = false;
+      if (!append && !coldFeedChecked && defaultFeed()) {
+        coldFeedChecked = true;
+        paintCachedFeed();
+      }
+      const startOrigin = feedOrigin;
       syncGuide();
       Study.syncHome();
       // Marking an unread card can shorten a page. Refill it before advancing.
       const targetPage = append ? state.page + 1 : 1;
-      const targetPages = isPoll && !append ? Math.max(1, Math.ceil(state.loadedItems.length / state.pageSize)) : 1;
+      const targetPages = isPoll && !append && !headOnly ? Math.max(1, state.page) : 1;
       const params = feedFilters(q);
       params.set('page_size', String(state.pageSize));
 
@@ -711,14 +1012,13 @@
         // tabRead returns the cached representation on 304. Only a membership
         // change can shift page boundaries. Explicit writes can affect any page.
         const head = first.items || [];
-        if (isPoll && targetPages > 1 && !syncTail && first.total === state.total &&
-            head.length === state.pageSize && head.every((item, i) => item.id === state.loadedItems[i].id)) {
+        if (isPoll && !headOnly && !syncTail && first.total === state.total && head.length &&
+            head.length === Math.min(state.pageSize, state.loadedItems.length) &&
+            head.every((item, i) => item.id === state.loadedItems[i].id)) {
           setOfflineMode(false);
-          if (first !== cached && !head.every((item, i) => sameFeedItem(state.loadedItems[i], item))) {
-            state.loadedItems = head.concat(state.loadedItems.slice(head.length));
-            renderFeedItemsList();
-            rememberFeed();
-          }
+          if (first !== cached) patchFeedCardsIndexed(head);
+          feedReady = true;
+          if (defaultFeed() && state.pendingNewCount && window.scrollY <= 240 && state.tab === 'feed') clearNewArrivals();
           // When SSE is offline, late jobs below page one still need their final status.
           if (!state.sseConnected) {
             for (const item of state.loadedItems.slice(state.pageSize)) {
@@ -737,21 +1037,29 @@
         }
         setOfflineMode(false);
         const items = pages.flatMap(data => data.items || []);
-        state.total = Number(pages[0].total || 0);
-        if (append && state.total > 0) {
-          const seen = new Set(state.loadedItems.map(x => x.id));
-          for (const it of items) {
-            if (!seen.has(it.id)) {
-              state.loadedItems.push(it);
-              seen.add(it.id);
-            }
+        // Events can beat an older page response. Retain those IDs until the next revalidation.
+        const arrivals = defaultFeed() && startOrigin > feedOrigin
+          ? state.loadedItems.slice(0, startOrigin - feedOrigin) : [];
+        const total = Number(first.total || 0);
+        const incoming = new Map(items.map(item => [item.id, item]));
+        const missing = arrivals.filter(item => !incoming.has(item.id));
+        const oldCount = state.loadedItems.length;
+        state.total = missing.length ? Math.max(state.total, total) : total;
+        if (append && state.total > 0 && oldCount) {
+          const rows = mutableFeedItems();
+          for (const [id, item] of incoming) {
+            if (!state.feedIndex.has(id)) rows.push(item);
           }
           state.page = targetPage;
+          if (box.lastElementChild?.hasAttribute('data-feed-footer')) box.lastElementChild.remove();
+          appendFeedTail(box, state.loadedItems, oldCount);
         } else {
-          state.loadedItems = Array.from(new Map(items.map(it => [it.id, it])).values());
-          state.page = Math.max(1, Math.ceil(items.length / state.pageSize));
-          rememberFeed();
+          state.loadedItems = state.total > 0 ? missing.concat([...incoming.values()]) : [];
+          state.page = Math.max(1, pages.length);
+          if (defaultFeed() && state.pendingNewCount && window.scrollY <= 240 && state.tab === 'feed') clearNewArrivals();
         }
+        rememberFeed();
+        if (!state.loadedItems.length) clearFeedIndex();
 
         feedReady = true;
         if (state.total > 0) guideDismissed = true;
@@ -783,19 +1091,13 @@
           return;
         }
 
-        renderFeedItemsList();
+        if (!append || !oldCount) renderFeedItemsList();
         scheduleFeedPoll();
       } catch (e) {
         if (seq !== state.feedSeq || e.name === 'AbortError') return;
         if (!append && defaultFeed() && /Failed to fetch|NetworkError/i.test(String(e.message || ''))) {
           setOfflineMode(true);
-          const cached = readOfflineCache('feed');
-          if (cached && Array.isArray(cached.items) && cached.items.length) {
-            state.loadedItems = cached.items;
-            state.total = cached.items.length;
-            renderFeedItemsList();
-            return;
-          }
+          if (paintCachedFeed() || state.loadedItems.length) return;
         }
         if (isPoll && state.loadedItems.length) {
           showToast('更新失败，保留上次加载的内容');
@@ -803,11 +1105,17 @@
           showToast('❌ 加载更多失败：' + e.message);
           renderFeedItemsList();
         } else {
+          clearFeedIndex();
+          state.loadedItems = [];
+          state.total = 0;
           box.replaceChildren();
           notice.innerHTML = `<div class="card empty">加载失败：${esc(e.message)}</div>`;
         }
       } finally {
-        if (request === state.feedRequest) state.feedRequest = null;
+        if (request === state.feedRequest) {
+          state.feedRequest = null;
+          if (state.liveDirtyIds.size || state.liveFullRefresh) scheduleLiveRefresh();
+        }
       }
     }
 
@@ -824,6 +1132,7 @@
       state.feedRequest = request;
       state.loadedItems = [];
       state.total = 0;
+      clearFeedIndex();
       state.semanticResult = { hits: new Map(), banner: '' };
       const btn = document.getElementById('btnSemanticSearch');
       const box = document.getElementById('feedList');

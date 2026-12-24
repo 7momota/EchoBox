@@ -8,6 +8,20 @@ import android.provider.MediaStore
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
+import okhttp3.Call
+import okhttp3.Response
+import okhttp3.Callback
+import java.io.IOException
+import java.util.Locale
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlin.coroutines.resumeWithException
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
@@ -20,6 +34,23 @@ import java.security.MessageDigest
 import com.echobox.app.BuildConfig
 import java.util.concurrent.TimeUnit
 
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+internal suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { continuation ->
+    continuation.invokeOnCancellation { cancel() }
+    enqueue(object : Callback {
+        override fun onFailure(call: Call, e: IOException) {
+            if (continuation.isActive) continuation.resumeWithException(e)
+        }
+        override fun onResponse(call: Call, response: Response) {
+            if (continuation.isActive) {
+                continuation.resume(response) { response.close() }
+            } else {
+                response.close()
+            }
+        }
+    })
+}
+
 data class IngestResult(
     val ok: Boolean,
     val itemId: String = "",
@@ -27,6 +58,8 @@ data class IngestResult(
     val existingTitle: String = "",
     val noteAppended: Boolean = false,
     val error: String = "",
+    val httpCode: Int = 0,
+    val retryable: Boolean = !ok && (httpCode == 0 || httpCode == 408 || httpCode == 429 || httpCode in 500..599),
 )
 
 data class CollectionItem(val id: String, val name: String)
@@ -75,6 +108,17 @@ class EchoBoxApiClient(
             .readTimeout(90, TimeUnit.SECONDS)
             .writeTimeout(90, TimeUnit.SECONDS)
             .build()
+        val fastClient = http.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS).build()
+        val mediaClient = http.newBuilder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .writeTimeout(45, TimeUnit.SECONDS)
+            .callTimeout(60, TimeUnit.SECONDS).build()
+        val singles = Semaphore(3)
     }
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -139,113 +183,143 @@ class EchoBoxApiClient(
         }
     }
 
-    fun ingestTextOrUrl(
-        rawText: String,
-        userNote: String = "",
-        collectionId: String = "",
-        connector: String = "android_share",
-        appendOnDup: Boolean = false,
-        forceDup: Boolean = false,
-    ): IngestResult {
-        return try {
-            val bodyJson = JSONObject()
-                .put("connector", connector)
-                .put("raw_text", rawText)
-                .put("force_duplicate", forceDup)
-                .put("append_note_on_duplicate", appendOnDup)
-            if (userNote.isNotBlank()) bodyJson.put("user_note", userNote)
-            if (collectionId.isNotBlank()) bodyJson.put("collection_id", collectionId)
+    suspend fun warmConnection() {
+        val base = (pinnedServer ?: store.getActiveServer()).baseUrl
+        if (!ServerTrust.valid(base) || ServerTrust.isPlaceholder(base)) return
+        try {
+            val call = fastClient.newCall(Request.Builder().url("$base/health").get().build())
+            call.timeout().timeout(3, TimeUnit.SECONDS)
+            call.awaitResponse().use { it.body?.bytes() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) { /* Optional connection warmup. */ }
+    }
 
-            val req = authReqBuilder("/api/v1/ingest")
-                .post(bodyJson.toString().toRequestBody(jsonMedia))
-                .build()
-            http.newCall(req).execute().use { resp ->
-                val txt = resp.body?.string().orEmpty()
+    suspend fun checkReceipt(externalMsgId: String): Boolean = try {
+        val encoded = java.net.URLEncoder.encode(externalMsgId, "UTF-8")
+            .replace("+", "%20")
+            .replace("%3A", ":")
+        val path = "/api/v1/ingest/receipts/$encoded"
+        fastClient.newCall(authReqBuilder(path).get().build()).awaitResponse().use {
+            it.isSuccessful && JSONObject(it.body?.string().orEmpty()).optBoolean("found")
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun textPayload(entry: OfflineQueueEntry) = JSONObject()
+        .put("connector", "android_share")
+        .put("external_msg_id", "android_share:${entry.id}")
+        .put("raw_text", entry.rawText)
+        .put("force_duplicate", false)
+        .put("append_note_on_duplicate", entry.userNote.isNotBlank())
+        .apply {
+            if (entry.userNote.isNotBlank()) put("user_note", entry.userNote)
+            if (entry.collectionId.isNotBlank()) put("collection_id", entry.collectionId)
+        }
+
+    private fun success(j: JSONObject, code: Int) = IngestResult(
+        ok = true, httpCode = code, itemId = j.optString("item_id", ""),
+        deduplicated = j.optBoolean("deduplicated"), existingTitle = j.optString("existing_title", ""),
+        noteAppended = j.optBoolean("note_appended"),
+    )
+
+    private suspend fun send(client: OkHttpClient, req: Request, count: Int? = null): List<IngestResult> {
+        fun failed(code: Int = 0, msg: String? = null) = List(count ?: 1) {
+            val fallback = if (code == 0) "网络或响应异常" else "上传失败 (HTTP $code)"
+            IngestResult(false, error = msg?.ifBlank { fallback } ?: fallback, httpCode = code)
+        }
+        return try {
+            client.newCall(req).awaitResponse().use { resp ->
+                val rawBody = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    return IngestResult(false, error = parseError(txt, "上传失败 (${resp.code})"))
+                    return failed(resp.code, parseError(rawBody, "上传失败 (HTTP ${resp.code})"))
                 }
-                val j = JSONObject(txt)
-                IngestResult(
-                    ok = true,
-                    itemId = j.optString("item_id", ""),
-                    deduplicated = j.optBoolean("deduplicated", false),
-                    existingTitle = j.optString("existing_title", ""),
-                    noteAppended = j.optBoolean("note_appended", false),
-                )
+                val json = JSONObject(rawBody.ifBlank { "{}" })
+                if (count == null) return listOf(success(json, resp.code))
+                val rows = json.getJSONArray("results")
+                if (rows.length() != count) return failed()
+                List(count) { success(rows.getJSONObject(it), resp.code) }
             }
-        } catch (e: Exception) {
-            IngestResult(false, error = e.message ?: "网络异常")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            failed()
         }
     }
 
-    fun ingestMediaFile(
+    suspend fun ingestTextOrUrl(entry: OfflineQueueEntry): IngestResult {
+        val req = authReqBuilder("/api/v1/ingest")
+            .post(textPayload(entry).toString().toRequestBody(jsonMedia)).build()
+        return send(fastClient, req).single()
+    }
+
+    suspend fun ingestBatch(entries: List<OfflineQueueEntry>): List<IngestResult> {
+        require(entries.size in 1..10)
+        if (entries.size == 1) return listOf(ingestTextOrUrl(entries[0]))
+        val body = JSONObject().put("items", JSONArray(entries.map(::textPayload)))
+        val req = authReqBuilder("/api/v1/ingest/batch")
+            .post(body.toString().toRequestBody(jsonMedia)).build()
+        val results = send(fastClient, req, entries.size)
+        val firstCode = results.first().httpCode
+        if (firstCode !in listOf(404, 405) && firstCode !in listOf(400, 422)) return results
+        return coroutineScope {
+            entries.map { entry -> async { singles.withPermit { ingestTextOrUrl(entry) } } }.awaitAll()
+        }
+    }
+
+    suspend fun ingestMediaFile(
         file: File,
         filename: String,
         mimeType: String,
         userNote: String = "",
         collectionId: String = "",
+        externalMsgId: String = "android_share:${UUID.randomUUID()}",
         connector: String = "android_share",
     ): IngestResult {
-        return try {
-            val mb = MultipartBody.Builder().setType(MultipartBody.FORM)
-                .addFormDataPart("connector", connector)
-                .addFormDataPart(
-                    "file",
-                    filename.ifBlank { file.name },
-                    file.asRequestBody((mimeType.ifBlank { "application/octet-stream" }).toMediaTypeOrNull())
-                )
-            if (userNote.isNotBlank()) mb.addFormDataPart("user_note", userNote)
-            if (collectionId.isNotBlank()) mb.addFormDataPart("collection_id", collectionId)
+        val mb = MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("connector", connector)
+            .addFormDataPart("external_msg_id", externalMsgId)
+            .addFormDataPart(
+                "file",
+                filename.ifBlank { file.name },
+                file.asRequestBody((mimeType.ifBlank { "application/octet-stream" }).toMediaTypeOrNull())
+            )
+        if (userNote.isNotBlank()) mb.addFormDataPart("user_note", userNote)
+        if (collectionId.isNotBlank()) mb.addFormDataPart("collection_id", collectionId)
 
-            val req = authReqBuilder("/api/v1/ingest/media").post(mb.build()).build()
-            http.newCall(req).execute().use { resp ->
-                val txt = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    return IngestResult(false, error = parseError(txt, "文件上传失败 (${resp.code})"))
-                }
-                val j = JSONObject(txt)
-                IngestResult(ok = true, itemId = j.optString("item_id", ""))
-            }
-        } catch (e: Exception) {
-            IngestResult(false, error = e.message ?: "网络异常")
-        }
+        val req = authReqBuilder("/api/v1/ingest/media").post(mb.build()).build()
+        return send(mediaClient, req).single()
     }
 
-    fun ingestVoiceFile(
+    suspend fun ingestVoiceFile(
         file: File,
         durationSec: Double,
         userNote: String = "",
         collectionId: String = "",
+        externalMsgId: String = "android_share:${UUID.randomUUID()}",
         connector: String = "android_voice",
     ): IngestResult {
-        return try {
-            val mb = MultipartBody.Builder().setType(MultipartBody.FORM)
-                .addFormDataPart("connector", connector)
-                .addFormDataPart("duration_sec", String.format("%.1f", durationSec))
-                .addFormDataPart("file", file.name, file.asRequestBody("audio/mp4".toMediaTypeOrNull()))
-            if (userNote.isNotBlank()) mb.addFormDataPart("user_note", userNote)
-            if (collectionId.isNotBlank()) mb.addFormDataPart("collection_id", collectionId)
+        val mb = MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("connector", connector)
+            .addFormDataPart("external_msg_id", externalMsgId)
+            .addFormDataPart("duration_sec", String.format(Locale.US, "%.1f", durationSec))
+            .addFormDataPart("file", file.name, file.asRequestBody("audio/mp4".toMediaTypeOrNull()))
+        if (userNote.isNotBlank()) mb.addFormDataPart("user_note", userNote)
+        if (collectionId.isNotBlank()) mb.addFormDataPart("collection_id", collectionId)
 
-            val req = authReqBuilder("/api/v1/ingest/voice").post(mb.build()).build()
-            http.newCall(req).execute().use { resp ->
-                val txt = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    return IngestResult(false, error = parseError(txt, "语音上传失败 (${resp.code})"))
-                }
-                val j = JSONObject(txt)
-                IngestResult(ok = true, itemId = j.optString("item_id", ""))
-            }
-        } catch (e: Exception) {
-            IngestResult(false, error = e.message ?: "网络异常")
-        }
+        val req = authReqBuilder("/api/v1/ingest/voice").post(mb.build()).build()
+        return send(mediaClient, req).single()
     }
 
-    fun fetchCollections(): List<CollectionItem> {
+    suspend fun fetchCollections(): List<CollectionItem> {
         val owner = pinnedServer ?: store.getActiveServer()
         if (owner.accessToken.isBlank() || owner != store.getActiveServer()) return emptyList()
         return try {
             val req = authReqBuilder("/api/v1/collections", owner).get().build()
-            http.newCall(req).execute().use { resp ->
+            fastClient.newCall(req).awaitResponse().use { resp ->
                 val txt = resp.body?.string().orEmpty()
                 if (resp.code in 400..499) return emptyList()
                 if (!resp.isSuccessful) return loadCachedCollections(owner)
@@ -253,12 +327,14 @@ class EchoBoxApiClient(
                 store.saveOfflineSnapshot("collections", txt, owner)
                 parseCollections(txt)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             loadCachedCollections(owner)
         }
     }
 
-    private fun loadCachedCollections(owner: ServerProfile): List<CollectionItem> {
+    fun loadCachedCollections(owner: ServerProfile): List<CollectionItem> {
         val raw = store.readOfflineSnapshot("collections", owner)
         return if (raw.isNotBlank() && store.getActiveServer() == owner) parseCollections(raw) else emptyList()
     }

@@ -5,7 +5,7 @@ import json
 import logging
 import re
 
-from bs4 import BeautifulSoup
+import lxml.html
 import trafilatura
 
 from app.core.http_client import get_shared_http_client
@@ -43,11 +43,42 @@ _ZHIHU_HEADERS = {
 }
 
 
-def _extract_rich_html_and_images(html_fragment: str, base_url: str) -> tuple[str, list[ArticleImageCandidate]]:
-    soup = BeautifulSoup(html_fragment or "", "lxml")
+def _parse_lxml_html(html_text: str) -> lxml.html.HtmlElement | None:
+    if not html_text or not html_text.strip():
+        return None
+    raw = html_text.encode("utf-8", errors="replace")
+    parser = lxml.html.HTMLParser(encoding="utf-8", recover=True, remove_comments=True)
+    try:
+        doc = lxml.html.fromstring(raw, parser=parser)
+    except Exception:
+        return None
+    return doc if isinstance(doc, lxml.html.HtmlElement) else None
+
+
+def _elem_text(node: lxml.html.HtmlElement, sep: str = " ") -> str:
+    return sep.join(t.strip() for t in node.itertext() if t and t.strip()).strip()
+
+
+def _replace_element_with_text(elem: lxml.html.HtmlElement, replacement: str) -> None:
+    parent = elem.getparent()
+    if parent is None:
+        return
+    combined = f"{replacement}{elem.tail or ''}"
+    prev = elem.getprevious()
+    if prev is not None:
+        prev.tail = (prev.tail or "") + combined
+    else:
+        parent.text = (parent.text or "") + combined
+    parent.remove(elem)
+
+
+def _extract_rich_node_and_images(
+    root: lxml.html.HtmlElement,
+    base_url: str,
+) -> tuple[str, list[ArticleImageCandidate]]:
     images: list[ArticleImageCandidate] = []
     seen: set[str] = set()
-    for img in soup.find_all("img"):
+    for img in list(root.xpath(".//img" if root.tag != "img" else ".")):
         raw = str(
             img.get("data-original")
             or img.get("data-actualsrc")
@@ -56,11 +87,15 @@ def _extract_rich_html_and_images(html_fragment: str, base_url: str) -> tuple[st
             or ""
         ).strip()
         if not raw or raw.startswith("data:"):
-            img.decompose()
+            if img is root:
+                return "", images
+            _replace_element_with_text(img, "")
             continue
         norm = normalize_image_url(raw, base_url=base_url)
         if not norm or is_decorative_image_url(norm):
-            img.decompose()
+            if img is root:
+                return "", images
+            _replace_element_with_text(img, "")
             continue
         key = normalize_image_dedupe_key(norm)
         if key not in seen:
@@ -68,22 +103,37 @@ def _extract_rich_html_and_images(html_fragment: str, base_url: str) -> tuple[st
             cap = str(img.get("alt") or "").strip()[:120]
             images.append(ArticleImageCandidate(url=norm, caption=cap))
             idx = len(images)
-            img.replace_with(f"\n[配图{idx}: {cap}]\n" if cap else f"\n[配图{idx}]\n")
+            marker = f"\n[配图{idx}: {cap}]\n" if cap else f"\n[配图{idx}]\n"
+            if img is root:
+                return marker.strip(), images
+            _replace_element_with_text(img, marker)
         else:
-            img.decompose()
-    for noisy in soup.find_all(["script", "style", "noscript"]):
-        noisy.decompose()
-    text = soup.get_text("\n", strip=True)
+            if img is root:
+                return "", images
+            _replace_element_with_text(img, "")
+    for noisy in root.xpath(".//script | .//style | .//noscript"):
+        noisy.drop_tree()
+    text = _elem_text(root, "\n")
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip(), images
+
+
+def _extract_rich_html_and_images(html_fragment: str, base_url: str) -> tuple[str, list[ArticleImageCandidate]]:
+    doc = _parse_lxml_html(html_fragment or "")
+    if doc is None:
+        return "", []
+    return _extract_rich_node_and_images(doc, base_url)
 
 
 def extract_zhihu_from_html(
     html_text: str,
     final_url: str,
 ) -> tuple[str, str, str, int, list[ArticleImageCandidate], bool]:
-    """Parse Zhihu answer or Zhuanlan article HTML (js-initialData + DOM fallback)."""
-    soup = BeautifulSoup(html_text or "", "lxml")
+    """Parse Zhihu answer or Zhuanlan article HTML (js-initialData + single-pass lxml DOM fallback)."""
+    doc = _parse_lxml_html(html_text or "")
+    if doc is None:
+        return "", "", "", 0, [], False
+
     title = ""
     body = ""
     author = ""
@@ -91,56 +141,79 @@ def extract_zhihu_from_html(
     images: list[ArticleImageCandidate] = []
 
     # 1. Try <script id="js-initialData" type="text/json">
-    script_node = soup.find("script", id="js-initialData")
-    if script_node and script_node.string:
-        try:
-            init_data = json.loads(script_node.string)
-            entities = ((init_data.get("initialState") or {}).get("entities") or {}) if isinstance(init_data, dict) else {}
-            ans_m = _ZHIHU_ANS_RE.search(final_url)
-            art_m = _ZHIHU_ARTICLE_RE.search(final_url)
+    script_nodes = doc.xpath(".//script[@id='js-initialData']")
+    if script_nodes:
+        raw_json = script_nodes[0].text or script_nodes[0].text_content() or ""
+        if raw_json.strip():
+            try:
+                init_data = json.loads(raw_json)
+                entities = (
+                    ((init_data.get("initialState") or {}).get("entities") or {})
+                    if isinstance(init_data, dict)
+                    else {}
+                )
+                ans_m = _ZHIHU_ANS_RE.search(final_url)
+                art_m = _ZHIHU_ARTICLE_RE.search(final_url)
 
-            if ans_m:
-                aid = ans_m.group(2)
-                ans_map = entities.get("answers") or {}
-                ans = ans_map.get(aid) or (next(iter(ans_map.values())) if ans_map else None)
-                if isinstance(ans, dict):
-                    q = ans.get("question") if isinstance(ans.get("question"), dict) else {}
-                    title = str(q.get("title") or "").strip()
-                    author = str((ans.get("author") or {}).get("name") or "").strip()
-                    voteups = int(ans.get("voteupCount") or ans.get("voteup_count") or 0)
-                    body, images = _extract_rich_html_and_images(str(ans.get("content") or ""), final_url)
-            elif art_m:
-                pid = art_m.group(1)
-                art_map = entities.get("articles") or {}
-                art = art_map.get(pid) or (next(iter(art_map.values())) if art_map else None)
-                if isinstance(art, dict):
-                    title = str(art.get("title") or "").strip()
-                    author = str((art.get("author") or {}).get("name") or "").strip()
-                    voteups = int(art.get("voteupCount") or art.get("voteup_count") or 0)
-                    body, images = _extract_rich_html_and_images(str(art.get("content") or ""), final_url)
-        except Exception:
-            pass
+                if ans_m:
+                    aid = ans_m.group(2)
+                    ans_map = entities.get("answers") or {}
+                    ans = ans_map.get(aid) or (next(iter(ans_map.values())) if ans_map else None)
+                    if isinstance(ans, dict):
+                        q = ans.get("question") if isinstance(ans.get("question"), dict) else {}
+                        title = str(q.get("title") or "").strip()
+                        author = str((ans.get("author") or {}).get("name") or "").strip()
+                        voteups = int(ans.get("voteupCount") or ans.get("voteup_count") or 0)
+                        body, images = _extract_rich_html_and_images(str(ans.get("content") or ""), final_url)
+                elif art_m:
+                    pid = art_m.group(1)
+                    art_map = entities.get("articles") or {}
+                    art = art_map.get(pid) or (next(iter(art_map.values())) if art_map else None)
+                    if isinstance(art, dict):
+                        title = str(art.get("title") or "").strip()
+                        author = str((art.get("author") or {}).get("name") or "").strip()
+                        voteups = int(art.get("voteupCount") or art.get("voteup_count") or 0)
+                        body, images = _extract_rich_html_and_images(str(art.get("content") or ""), final_url)
+            except Exception:
+                pass
 
-    # 2. DOM selectors fallback
+    # 2. DOM selectors fallback (single-pass lxml, zero HTML re-serialization)
     if not title:
-        h1 = soup.select_one("h1.QuestionHeader-title, h1.Post-Title, meta[property='og:title']")
-        if h1:
-            title = str(h1.get("content") if h1.name == "meta" else h1.get_text(" ", strip=True)).strip()
-        elif soup.title and soup.title.string:
-            title = soup.title.string.replace(" - 知乎", "").strip()
+        h1_nodes = doc.xpath(
+            ".//h1[contains(concat(' ', normalize-space(@class), ' '), ' QuestionHeader-title ') "
+            "or contains(concat(' ', normalize-space(@class), ' '), ' Post-Title ')]"
+        )
+        if h1_nodes:
+            title = _elem_text(h1_nodes[0], " ")
+        if not title:
+            og_vals = doc.xpath(".//meta[@property='og:title']/@content")
+            if og_vals and str(og_vals[0]).strip():
+                title = str(og_vals[0]).strip()
+        if not title:
+            t_vals = doc.xpath(".//title/text()")
+            if t_vals and str(t_vals[0]).strip():
+                title = str(t_vals[0]).replace(" - 知乎", "").strip()
 
     if len(body) < 40:
-        rich = soup.select_one(".RichContent-inner .RichText, .Post-RichTextContainer .RichText, article")
-        if rich:
-            body, imgs2 = _extract_rich_html_and_images(str(rich), final_url)
+        rich_nodes = doc.xpath(
+            ".//*[contains(concat(' ', normalize-space(@class), ' '), ' RichContent-inner ')]"
+            "//*[contains(concat(' ', normalize-space(@class), ' '), ' RichText ')] "
+            "| .//*[contains(concat(' ', normalize-space(@class), ' '), ' Post-RichTextContainer ')]"
+            "//*[contains(concat(' ', normalize-space(@class), ' '), ' RichText ')] "
+            "| .//article"
+        )
+        if rich_nodes:
+            body, imgs2 = _extract_rich_node_and_images(rich_nodes[0], final_url)
             if imgs2 and not images:
                 images = imgs2
     if len(body) < 40:
-        body = trafilatura.extract(html_text, include_links=False) or body
+        body = trafilatura.extract(doc, include_links=False) or body
 
     hit_login = False
     if len(body.strip()) < 40 and not images:
-        vis = soup.get_text(" ", strip=True)
+        for noisy in doc.xpath(".//script | .//style | .//noscript"):
+            noisy.drop_tree()
+        vis = _elem_text(doc, " ")
         if any(k in vis for k in ("登录知乎", "安全验证", "请求存在异常", "验证码")):
             hit_login = True
 

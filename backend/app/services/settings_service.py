@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import re
@@ -21,12 +22,15 @@ from app.models.schemas import (
     DigestScheduleUpdate,
     LlmSettingsUpdate,
     PromptSettingsUpdate,
+    PromptStudioConfig,
+    PromptStudioUpdateRequest,
+    PromptTuning,
     TestConnectionResponse,
 )
 from app.parsers.bilibili_parser import parse_bilibili_cookie_input
 from app.services.kf_gate import KfGate
 from app.services.pair_gate import DevicePairGate
-from app.services.prompt_defaults import DEFAULT_PROMPTS
+from app.services.prompt_defaults import DEFAULT_PROMPTS, STUDIO_SCENARIO_LABELS
 
 
 def _sanitize_error_detail(exc: Exception | str) -> str:
@@ -47,8 +51,12 @@ def _validate_base_url(value: str) -> None:
         raise ValueError("模型服务地址无效")
 
 
+def _merge_tuning(base: PromptTuning, patch: PromptTuning) -> PromptTuning:
+    return base.model_copy(update=patch.model_dump(exclude_unset=True))
+
+
 class SettingsService:
-    """Manages Fernet-encrypted runtime configuration stored in SQLite app_settings with write-through cache."""
+    """Fernet-encrypted runtime settings with a write-through cache."""
 
     def __init__(self, db: Database, settings: Settings, crypto: CryptoManager) -> None:
         self.db = db
@@ -57,6 +65,7 @@ class SettingsService:
         self.kf_gate = KfGate(self)
         self.pair_gate = DevicePairGate()
         self._cache: dict[str, dict[str, Any] | None] = {}
+        self._studio_lock = asyncio.Lock()
 
     def invalidate_cache(self, key: str | None = None) -> None:
         if key is None:
@@ -145,6 +154,42 @@ class SettingsService:
     async def get_prompts(self) -> dict[str, str]:
         stored = await self._get_raw("prompts") or {}
         return {**DEFAULT_PROMPTS, **{k: str(v) for k, v in stored.items() if v}}
+
+    async def _read_studio(self) -> PromptStudioConfig:
+        raw = await self._get_raw("prompt_studio", copy_result=False)
+        return PromptStudioConfig.model_validate(raw or {})
+
+    async def get_prompt_studio(self) -> PromptStudioConfig:
+        async with self._studio_lock:
+            return await self._read_studio()
+
+    async def update_prompt_studio(self, req: PromptStudioUpdateRequest) -> PromptStudioConfig:
+        # Serialize partial edits so concurrent updates to different scenarios survive.
+        async with self._studio_lock:
+            config = await self._read_studio()
+            if req.user_profile is not None:
+                config.user_profile = req.user_profile
+            if req.global_tuning is not None:
+                config.global_tuning = _merge_tuning(config.global_tuning, req.global_tuning)
+            for scenario, patch in (req.scenario_tunings or {}).items():
+                if scenario not in STUDIO_SCENARIO_LABELS:
+                    raise ValueError("未知的提示词场景")
+                base = config.scenario_tunings.get(scenario, config.global_tuning)
+                config.scenario_tunings[scenario] = _merge_tuning(base, patch)
+            await self._set_raw("prompt_studio", config.model_dump(), is_secret=True)
+            return config
+
+    async def reset_prompt_studio(self, scenario: str | None = None) -> PromptStudioConfig:
+        async with self._studio_lock:
+            if scenario is None:
+                config = PromptStudioConfig()
+            else:
+                if scenario not in STUDIO_SCENARIO_LABELS:
+                    raise ValueError("未知的提示词场景")
+                config = await self._read_studio()
+                config.scenario_tunings.pop(scenario, None)
+            await self._set_raw("prompt_studio", config.model_dump(), is_secret=True)
+            return config
 
     async def get_digest_schedule(self) -> dict[str, Any]:
         stored = await self._get_raw("digest_schedule") or {}
@@ -328,14 +373,17 @@ class SettingsService:
                 return TestConnectionResponse(ok=False, target=target, message="未配置 API Key")
             try:
                 from openai import AsyncOpenAI
+                from openai.types.chat import ChatCompletionMessageParam
 
+                messages: list[ChatCompletionMessageParam]
                 if target == "llm_vision":
                     # Send a tiny 1x1 PNG data URI to genuinely verify multimodal vision support
                     tiny_png = (
                         "data:image/png;base64,"
-                        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+                        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAw"
+                        "CAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
                     )
-                    messages: list[dict[str, Any]] = [
+                    messages = [
                         {
                             "role": "user",
                             "content": [
@@ -364,7 +412,8 @@ class SettingsService:
                     message=f"连接成功（模型 {cfg['model']} 返回: {_sanitize_error_detail(reply)[:40]}）",
                 )
             except Exception as exc:
-                return TestConnectionResponse(ok=False, target=target, message=f"调用失败: {_sanitize_error_detail(exc)}")
+                return TestConnectionResponse(ok=False, target=target,
+                                              message=f"调用失败: {_sanitize_error_detail(exc)}")
 
         if target == "cookie_bilibili":
             cookies = await self.get_cookies()
@@ -398,7 +447,8 @@ class SettingsService:
                     message="B站 Cookie 已失效，请重新粘贴 SESSDATA",
                 )
             except Exception as exc:
-                return TestConnectionResponse(ok=False, target=target, message=f"检测异常: {_sanitize_error_detail(exc)}")
+                return TestConnectionResponse(ok=False, target=target,
+                                              message=f"检测异常: {_sanitize_error_detail(exc)}")
 
         if target == "cookie_heybox":
             cookies = await self.get_cookies()
@@ -452,11 +502,12 @@ class SettingsService:
 
                 st = str(payload.get("status") or "").lower()
                 msg = str(payload.get("msg") or "").strip()
-                result = payload.get("result") if isinstance(payload.get("result"), dict) else {}
-                acc = result.get("account_detail") if isinstance(result.get("account_detail"), dict) else {}
-                prof = result.get("profile") if isinstance(result.get("profile"), dict) else {}
+                result = payload["result"] if isinstance(payload.get("result"), dict) else {}
+                acc = result["account_detail"] if isinstance(result.get("account_detail"), dict) else {}
+                prof = result["profile"] if isinstance(result.get("profile"), dict) else {}
 
-                if st == "ok" and (acc.get("userid") or acc.get("username") or prof.get("heybox_id") or prof.get("nickname")):
+                if st == "ok" and (acc.get("userid") or acc.get("username")
+                                   or prof.get("heybox_id") or prof.get("nickname")):
                     uname = str(acc.get("username") or prof.get("nickname") or "已登录用户").strip()
                     exp_hint = ""
                     exp_raw = result.get("expire_at")
@@ -490,7 +541,8 @@ class SettingsService:
                     message=f"小黑盒 Cookie 已失效{f'（{_sanitize_error_detail(msg)}）' if msg else ''}，请重新登录同步",
                 )
             except Exception as exc:
-                return TestConnectionResponse(ok=False, target=target, message=f"小黑盒登录态检测异常: {_sanitize_error_detail(exc)}")
+                return TestConnectionResponse(ok=False, target=target,
+                                              message=f"小黑盒登录态检测异常: {_sanitize_error_detail(exc)}")
 
         if target == "cookie_douyin":
             cookies = await self.get_cookies()
@@ -498,7 +550,8 @@ class SettingsService:
             if raw.lower().startswith("cookie:"):
                 raw = raw.split(":", 1)[1].strip()
             if not raw:
-                return TestConnectionResponse(ok=False, target=target, message="尚未配置抖音 Cookie（大多数公开视频无需 Cookie 即可解析）")
+                return TestConnectionResponse(ok=False, target=target,
+                                              message="尚未配置抖音 Cookie（大多数公开视频无需 Cookie 即可解析）")
             cookie_keys = {
                 pair.split("=", 1)[0].strip().lower()
                 for pair in raw.split(";")
@@ -552,7 +605,8 @@ class SettingsService:
             if not api_key:
                 return TestConnectionResponse(ok=False, target=target, message="尚未配置语音转写 ASR API Key")
             if not base_url or not base_url.startswith(("http://", "https://")):
-                return TestConnectionResponse(ok=False, target=target, message="ASR Base URL 格式无效（需以 http:// 或 https:// 开头）")
+                return TestConnectionResponse(ok=False, target=target,
+                                              message="ASR Base URL 格式无效（需以 http:// 或 https:// 开头）")
 
             # Build a tiny valid 0.3s 16kHz 16-bit mono silent WAV in memory to test auth + endpoint + model
             sample_rate = 16000
@@ -608,10 +662,11 @@ class SettingsService:
                         )
                     err_msg = _sanitize_error_detail(_extract_err(resp).replace(api_key, "[redacted]"))
                     if resp.status_code in (401, 403):
+                        detail = f"（{err_msg}）" if err_msg else ""
                         return TestConnectionResponse(
                             ok=False,
                             target=target,
-                            message=f"ASR 鉴权失败 (HTTP {resp.status_code})：API Key 无效或已过期{f'（{err_msg}）' if err_msg else ''}",
+                            message=f"ASR 鉴权失败 (HTTP {resp.status_code})：API Key 无效或已过期{detail}",
                         )
                     # Some providers reject silent/ultra-short probe audio with 400 even when auth is valid:
                     # confirm auth via GET /models before concluding
@@ -636,6 +691,7 @@ class SettingsService:
                         message=f"ASR 接口返回异常 (HTTP {resp.status_code})：{err_msg or '请检查 Base URL、模型名与余额'}",
                     )
             except Exception as exc:
-                return TestConnectionResponse(ok=False, target=target, message=f"ASR 连接失败: {_sanitize_error_detail(exc)}")
+                return TestConnectionResponse(ok=False, target=target,
+                                              message=f"ASR 连接失败: {_sanitize_error_detail(exc)}")
 
         return TestConnectionResponse(ok=False, target=target, message="未知测试目标")

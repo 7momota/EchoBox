@@ -14,7 +14,7 @@ class NotificationPollWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
-        val store = ServerConfigStore(applicationContext)
+        val store = ServerConfigStore.getInstance(applicationContext)
         val active = store.getActiveServer()
         if (active.accessToken.isBlank()) return Result.success()
 

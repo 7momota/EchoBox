@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import logging
@@ -34,6 +35,7 @@ from app.models.schemas import (
     SummaryOutput,
     TelemetryAnalyticsResponse,
 )
+from app.services.item_helpers import _call_with_optional_kwargs
 from app.services.item_service import ItemService, _item_search_text, _parse_quality_audit
 from app.services.llm_service import LLMService, summary_to_search_text
 
@@ -68,6 +70,7 @@ class IntelligenceService:
         self.wecom_connector = wecom_connector
         self._backfilled_once = False
         self._enabled_rules_cache: list[AutoRuleResponse] | None = None
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     def _invalidate_rules_cache(self) -> None:
         self._enabled_rules_cache = None
@@ -80,27 +83,79 @@ class IntelligenceService:
         return await self.sync_many_item_entities([item_id])
 
     async def sync_many_item_entities(self, item_ids: list[str]) -> int:
-        if not item_ids:
+        uniq_ids = list(dict.fromkeys(item_ids))
+        if not uniq_ids:
             return 0
-        ph = ",".join("?" for _ in item_ids)
+        ph = ",".join("?" for _ in uniq_ids)
         async with self.db.connect() as conn:
             await conn.execute("BEGIN IMMEDIATE")
             rows = await conn.execute_fetchall(
-                f"SELECT id, category, tags_json, summary_blocks_json, created_at FROM items WHERE id IN ({ph})",
-                item_ids,
+                f"""
+                SELECT id, category, tags_json, summary_blocks_json, created_at
+                FROM items WHERE id IN ({ph})
+                """,
+                uniq_ids,
             )
-            entities = [
-                (row["id"], key, name, kind, weight, row["created_at"] or utc_now_iso())
-                for row in rows for key, name, kind, weight in extract_entities_from_row(dict(row))
+            desired: dict[tuple[str, str], tuple[str, str, float, str]] = {}
+            for row in rows:
+                ts = row["created_at"] or utc_now_iso()
+                for key, name, kind, weight in extract_entities_from_row(dict(row)):
+                    desired[(row["id"], key)] = (name, kind, float(weight), ts)
+
+            existing_rows = await conn.execute_fetchall(
+                f"""
+                SELECT item_id, entity_key, entity_name, entity_type, weight
+                FROM item_entities
+                WHERE item_id IN ({ph})
+                """,
+                uniq_ids,
+            )
+            existing: dict[tuple[str, str], tuple[str, str, float]] = {
+                (r["item_id"], r["entity_key"]): (r["entity_name"], r["entity_type"], float(r["weight"]))
+                for r in existing_rows
+            }
+
+            to_delete = [pair for pair in existing if pair not in desired]
+            to_update = [
+                (name, kind, weight, iid, ek)
+                for (iid, ek), (name, kind, weight, _ts) in desired.items()
+                if (iid, ek) in existing and existing[(iid, ek)] != (name, kind, weight)
             ]
-            await conn.execute(f"DELETE FROM item_entities WHERE item_id IN ({ph})", item_ids)
-            if entities:
+            to_insert = [
+                (iid, ek, name, kind, weight, ts)
+                for (iid, ek), (name, kind, weight, ts) in desired.items()
+                if (iid, ek) not in existing
+            ]
+
+            if to_delete:
                 await conn.executemany(
-                    "INSERT INTO item_entities(item_id, entity_key, entity_name, entity_type, weight, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?)", entities,
+                    "DELETE FROM item_entities WHERE item_id = ? AND entity_key = ?",
+                    to_delete,
                 )
-            await conn.commit()
-            return len(entities)
+            if to_update:
+                await conn.executemany(
+                    """
+                    UPDATE item_entities
+                    SET entity_name = ?, entity_type = ?, weight = ?
+                    WHERE item_id = ? AND entity_key = ?
+                    """,
+                    to_update,
+                )
+            if to_insert:
+                await conn.executemany(
+                    """
+                    INSERT INTO item_entities(
+                        item_id, entity_key, entity_name, entity_type, weight, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    to_insert,
+                )
+
+            if to_delete or to_update or to_insert:
+                await conn.commit()
+            else:
+                await conn.rollback()
+            return len(desired)
 
     async def backfill_entities_if_needed(self, force: bool = False) -> int:
         if self._backfilled_once and not force:
@@ -137,8 +192,9 @@ class IntelligenceService:
             return len(rows)
 
     async def on_item_completed(self, item_id: str) -> None:
+        # Evaluate auto-routing rules first so any rule-added tags are indexed in a single entity sync.
+        await self.evaluate_item_rules(item_id, sync_entities=False)
         await self.sync_item_entities(item_id)
-        await self.evaluate_item_rules(item_id)
 
     @cached_read(24, http_route="get_knowledge_graph")
     async def get_knowledge_graph(
@@ -294,7 +350,7 @@ class IntelligenceService:
         )
         return res
 
-    @cached_read(16)
+    @cached_read(16, http_route="get_graph_neighbors")
     async def get_entity_neighbors(self, query: str, limit: int = 12) -> dict[str, Any]:
         await self.backfill_entities_if_needed()
         q_clean = _normalize_entity_key(query)
@@ -581,6 +637,7 @@ class IntelligenceService:
                     "user_note": r["user_note"] or "",
                     "summary_text": summary_txt,
                     "raw_content": r["parsed_content"] or r["raw_text"] or "",
+                    "created_at": r["created_at"],
                 }
             )
             cited_items.append(
@@ -592,7 +649,13 @@ class IntelligenceService:
                 )
             )
 
-        raw_dossier = await self.llm_service.generate_dossier(topic=topic, context_items=context_items)
+        raw_dossier = await _call_with_optional_kwargs(
+            self.llm_service.generate_dossier,
+            topic=topic,
+            context_items=context_items,
+            dossier_mode=req.dossier_mode,
+            custom_criteria=req.custom_criteria,
+        )
         content = _coerce_dossier_content(raw_dossier, max_citation=len(cited_items), fallback_topic=topic)
         avg_sig = round(sum(signal_scores) / len(signal_scores), 2) if signal_scores else None
         md_cache = render_dossier_markdown(content, topic, cited_items, avg_sig)
@@ -649,6 +712,7 @@ class IntelligenceService:
             updated_at=now,
         )
 
+    @cached_read(8, http_route="list_dossiers")
     async def list_dossiers(self, limit: int = 30) -> list[DossierListItem]:
         limit = max(1, min(100, limit))
         async with self.db.connect() as conn:
@@ -682,6 +746,7 @@ class IntelligenceService:
             for r in rows
         ]
 
+    @cached_read(16, http_route="get_dossier")
     async def get_dossier(self, dossier_id: str) -> DossierDetail | None:
         async with self.db.connect() as conn:
             cur = await conn.execute("SELECT * FROM dossiers WHERE id = ?", (dossier_id,))
@@ -689,7 +754,7 @@ class IntelligenceService:
         if not r:
             return None
         source_ids = json.loads(r["source_item_ids_json"] or "[]")
-        cited = await self.item_service._hydrate_cited_items(source_ids)
+        cited = await self.item_service._hydrate_cited_items(source_ids, preserve_deleted=True)
         try:
             content = DossierContent.model_validate_json(r["dossier_json"])
         except Exception:
@@ -747,6 +812,7 @@ class IntelligenceService:
             updated_at=r["updated_at"],
         )
 
+    @cached_read(4, http_route="list_rules")
     async def list_rules(self) -> list[AutoRuleResponse]:
         async with self.db.connect() as conn:
             cur = await conn.execute("SELECT * FROM auto_rules ORDER BY priority ASC, created_at DESC")
@@ -824,8 +890,13 @@ class IntelligenceService:
                 return True
             return False
 
-    async def evaluate_item_rules(self, item_id: str) -> list[str]:
-        """Run all enabled Auto-Routing rules against a completed item (cached rule list + cross-index FTS sync)."""
+    async def evaluate_item_rules(
+        self,
+        item_id: str,
+        *,
+        sync_entities: bool = True,
+    ) -> list[str]:
+        """Run all enabled Auto-Routing rules against a completed item (off-lock FTS + async WeCom alert)."""
         if self._enabled_rules_cache is None:
             self._enabled_rules_cache = [r for r in await self.list_rules() if r.is_enabled]
         rules = self._enabled_rules_cache
@@ -843,132 +914,153 @@ class IntelligenceService:
                 (item_id,),
             )
             item = await cur.fetchone()
-            if not item:
-                return []
+        if not item:
+            return []
 
-            existing_tags: list[str] = json.loads(item["tags_json"] or "[]")
-            haystack = " ".join(
-                [
-                    item["parsed_title"] or "",
-                    item["summary_tldr"] or "",
-                    item["user_note"] or "",
-                    item["category"] or "",
-                    " ".join(existing_tags),
-                ]
-            ).lower()
+        existing_tags: list[str] = json.loads(item["tags_json"] or "[]")
+        haystack = " ".join(
+            [
+                item["parsed_title"] or "",
+                item["summary_tldr"] or "",
+                item["user_note"] or "",
+                item["category"] or "",
+                " ".join(existing_tags),
+            ]
+        ).lower()
 
-            matched_names: list[str] = []
-            matched_rule_ids: list[str] = []
-            tags_to_add: list[str] = []
-            new_starred: bool | None = None
-            new_archived: bool | None = None
-            collections_to_add: list[str] = []
-            wecom_alerts: list[str] = []
-            now = utc_now_iso()
+        matched_names: list[str] = []
+        matched_rule_ids: list[str] = []
+        tags_to_add: list[str] = []
+        new_starred: bool | None = None
+        new_archived: bool | None = None
+        collections_to_add: list[str] = []
+        wecom_alerts: list[str] = []
+        now = utc_now_iso()
 
-            for rule in rules:
-                c = rule.conditions
-                if c.source_types and (item["source_type"] or "") not in c.source_types:
+        for rule in rules:
+            c = rule.conditions
+            if c.source_types and (item["source_type"] or "") not in c.source_types:
+                continue
+            if c.categories and (item["category"] or "") not in c.categories:
+                continue
+            if c.quality_levels and (item["quality_level"] or "") not in c.quality_levels:
+                continue
+            if c.min_signal_score is not None:
+                sc = item["signal_score"]
+                if sc is None or int(sc) < c.min_signal_score:
                     continue
-                if c.categories and (item["category"] or "") not in c.categories:
+            if c.keywords:
+                kws = [k.strip().lower() for k in c.keywords if k.strip()]
+                if kws and not any(k in haystack for k in kws):
                     continue
-                if c.quality_levels and (item["quality_level"] or "") not in c.quality_levels:
-                    continue
-                if c.min_signal_score is not None:
-                    sc = item["signal_score"]
-                    if sc is None or int(sc) < c.min_signal_score:
-                        continue
-                if c.keywords:
-                    kws = [k.strip().lower() for k in c.keywords if k.strip()]
-                    if kws and not any(k in haystack for k in kws):
-                        continue
 
-                matched_names.append(rule.name)
-                matched_rule_ids.append(rule.id)
-                a = rule.actions
-                if a.add_collection_id:
-                    collections_to_add.append(a.add_collection_id.strip())
-                for t in a.add_tags:
-                    ts = t.strip().lstrip("#")[:32]
-                    if ts and ts not in existing_tags and ts not in tags_to_add:
-                        tags_to_add.append(ts)
-                if a.set_starred is not None:
-                    new_starred = a.set_starred
-                if a.set_archived is not None:
-                    new_archived = a.set_archived
-                if a.push_wecom:
-                    wecom_alerts.append(rule.name)
+            matched_names.append(rule.name)
+            matched_rule_ids.append(rule.id)
+            a = rule.actions
+            if a.add_collection_id:
+                collections_to_add.append(a.add_collection_id.strip())
+            for t in a.add_tags:
+                ts = t.strip().lstrip("#")[:32]
+                if ts and ts not in existing_tags and ts not in tags_to_add:
+                    tags_to_add.append(ts)
+            if a.set_starred is not None:
+                new_starred = a.set_starred
+            if a.set_archived is not None:
+                new_archived = a.set_archived
+            if a.push_wecom:
+                wecom_alerts.append(rule.name)
 
+        if not matched_names:
+            return []
+
+        merged_tags = [*existing_tags, *tags_to_add][:16] if tags_to_add else existing_tags
+        fts_segments: tuple[str, str, str] | None = None
+        if tags_to_add:
+            summary_text = _item_search_text(item, item["user_note"])
+            fts_segments = await self.db.prepare_fts_segments(
+                item["parsed_title"] or "",
+                summary_text,
+                " ".join([item["category"] or "", *merged_tags]),
+            )
+
+        async with self.db.connect() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
             if matched_rule_ids:
                 await conn.executemany(
                     "UPDATE auto_rules SET hit_count = hit_count + 1, last_hit_at = ? WHERE id = ?",
                     [(now, rid) for rid in matched_rule_ids],
                 )
 
-            if matched_names:
-                set_parts: list[str] = []
-                set_params: list[Any] = []
-                merged_tags = existing_tags
-                if tags_to_add:
-                    merged_tags = [*existing_tags, *tags_to_add][:16]
-                    set_parts.append("tags_json = ?")
-                    set_params.append(json.dumps(merged_tags, ensure_ascii=False))
-                if new_starred is not None:
-                    set_parts.append("is_starred = ?")
-                    set_params.append(1 if new_starred else 0)
-                if new_archived is not None:
-                    set_parts.append("is_archived = ?")
-                    set_params.append(1 if new_archived else 0)
-                if set_parts:
-                    set_parts.append("updated_at = ?")
-                    set_params.append(now)
-                    set_params.append(item_id)
-                    await conn.execute(f"UPDATE items SET {', '.join(set_parts)} WHERE id = ?", set_params)
+            set_parts: list[str] = []
+            set_params: list[Any] = []
+            if tags_to_add:
+                set_parts.append("tags_json = ?")
+                set_params.append(json.dumps(merged_tags, ensure_ascii=False))
+            if new_starred is not None:
+                set_parts.append("is_starred = ?")
+                set_params.append(1 if new_starred else 0)
+            if new_archived is not None:
+                set_parts.append("is_archived = ?")
+                set_params.append(1 if new_archived else 0)
+            if set_parts:
+                set_parts.append("updated_at = ?")
+                set_params.append(now)
+                set_params.append(item_id)
+                await conn.execute(f"UPDATE items SET {', '.join(set_parts)} WHERE id = ?", set_params)
 
-                if collections_to_add:
-                    uniq_cids = list(dict.fromkeys(collections_to_add))
-                    ph = ",".join("?" for _ in uniq_cids)
-                    ccur = await conn.execute(f"SELECT id FROM collections WHERE id IN ({ph})", uniq_cids)
-                    valid_cids = [r["id"] for r in await ccur.fetchall()]
-                    if valid_cids:
-                        await conn.executemany(
-                            "INSERT OR IGNORE INTO collection_items (collection_id, item_id, added_at) VALUES (?, ?, ?)",
-                            [(cid, item_id, now) for cid in valid_cids],
-                        )
-                        await conn.executemany(
-                            "UPDATE collections SET updated_at = ? WHERE id = ?",
-                            [(now, cid) for cid in valid_cids],
-                        )
-
-                if tags_to_add:
-                    # Keep FTS5 index synchronized with rule-added tags
-                    summary_text = _item_search_text(item, item["user_note"])
-                    await self.db.sync_item_fts(
-                        conn,
-                        item_id=item_id,
-                        title=item["parsed_title"] or "",
-                        summary_text=summary_text,
-                        tags_text=" ".join([item["category"] or "", *merged_tags]),
+            if collections_to_add:
+                uniq_cids = list(dict.fromkeys(collections_to_add))
+                ph = ",".join("?" for _ in uniq_cids)
+                ccur = await conn.execute(f"SELECT id FROM collections WHERE id IN ({ph})", uniq_cids)
+                valid_cids = [r["id"] for r in await ccur.fetchall()]
+                if valid_cids:
+                    await conn.executemany(
+                        "INSERT OR IGNORE INTO collection_items (collection_id, item_id, added_at) "
+                        "VALUES (?, ?, ?)",
+                        [(cid, item_id, now) for cid in valid_cids],
                     )
-                await conn.commit()
-                self.db.bump_version()
+                    await conn.executemany(
+                        "UPDATE collections SET updated_at = ? WHERE id = ?",
+                        [(now, cid) for cid in valid_cids],
+                    )
 
-        if tags_to_add:
+            if fts_segments is not None:
+                await self.db.write_item_fts(
+                    conn,
+                    item_id=item_id,
+                    title_seg=fts_segments[0],
+                    summary_seg=fts_segments[1],
+                    tags_seg=fts_segments[2],
+                    item_rowid=int(item["rowid"]),
+                )
+            await conn.commit()
+            self.db.bump_version()
+
+        if tags_to_add and sync_entities:
             await self.sync_item_entities(item_id)
 
         if wecom_alerts and self.wecom_connector is not None and self.wecom_connector.is_enabled():
-            try:
-                title = item["parsed_title"] or "高信号情报提醒"
-                tldr = (item["summary_tldr"] or "点击查看详情")[:120]
-                await self.wecom_connector.send_textcard(
-                    title=f"⚡ 规则命中：{wecom_alerts[0]}",
-                    description=f"<div class=\"highlight\">{html.escape(title)}</div><div class=\"normal\">{html.escape(tldr)}</div>",
-                    url=self.settings.card_link(),
-                    btntxt="打开情报箱",
-                )
-            except Exception as exc:
-                logger.debug("Auto-rule WeCom alert skipped for %s: %s", item_id, exc)
+            title = item["parsed_title"] or "高信号情报提醒"
+            tldr = (item["summary_tldr"] or "点击查看详情")[:120]
+            rule_label = wecom_alerts[0]
 
-        if matched_names:
-            self.event_bus.publish("rule_triggered", {"item_id": item_id, "rules": matched_names})
+            async def _dispatch_wecom_alert() -> None:
+                try:
+                    await self.wecom_connector.send_textcard(
+                        title=f"⚡ 规则命中：{rule_label}",
+                        description=(
+                            f'<div class="highlight">{html.escape(title)}</div>'
+                            f'<div class="normal">{html.escape(tldr)}</div>'
+                        ),
+                        url=self.settings.card_link(),
+                        btntxt="打开情报箱",
+                    )
+                except Exception as exc:
+                    logger.debug("Auto-rule WeCom alert skipped for %s: %s", item_id, exc)
+
+            task = asyncio.create_task(_dispatch_wecom_alert())
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
+
+        self.event_bus.publish("rule_triggered", {"item_id": item_id, "rules": matched_names})
         return matched_names

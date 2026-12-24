@@ -19,7 +19,7 @@ from app.core.tz import get_local_tz
 from app.models.domain import new_id
 from app.models.inquiry import Challenge, CreateInquiry, MarkSource, PauseInquiry, SaveJudgment
 from app.services.llm_service import LLMService
-from app.services.study_service import _ELIGIBLE, _all, _json, _one, _stamp, _text
+from app.services.study_service import _ELIGIBLE, _all, _json, _one, _stamp, _text, _verified_quote
 
 _MAX_MARKED = 24
 _MAX_QUESTIONS = 40
@@ -96,16 +96,17 @@ def _overlaps(marked: list[dict]) -> list[dict]:
 
 
 def _source(row, terms: list[str], side: str = "") -> dict:
-    clean = " ".join((row["content"] or "").split()) if "content" in row.keys() else ""
-    clean = _PRIVATE.sub(" ", clean).strip()
+    raw = (row["content"] or "") if "content" in row.keys() else ""
+    # Never bridge hidden text with a quote or collapse the original whitespace.
+    segments = [part.strip() for part in _PRIVATE.split(raw) if part.strip()]
     hints = [v.casefold() for v in terms]
     def relevance(passage):
         folded = passage.casefold()
         return sum(k in folded for k in hints)
 
-    passage = max((p for p in _PASSAGE_BREAK.split(clean) if len(p.strip()) >= 8),
-                  key=relevance, default=clean)
-    summary = _PRIVATE.sub(" ", row["summary"] or "").strip()
+    options = (p for segment in segments for p in _PASSAGE_BREAK.split(segment) if len(p.strip()) >= 8)
+    passage = max(options, key=relevance, default=max(segments, key=len, default=""))
+    summary = max((part.strip() for part in _PRIVATE.split(row["summary"] or "")), key=len, default="")
     body = passage if len(passage) >= 8 else summary
     return {
         "id": row["id"], "title": _text(row["title"], 125) or "未命名收藏",
@@ -158,9 +159,10 @@ def _challenge_result(answer: dict, chosen: list[dict]) -> dict:
         return fallback
     refs = []
     for source, quote in zip(chosen, quotes):
-        if not isinstance(quote, str) or not 5 <= len(quote.strip()) <= 120 or quote.strip() not in source["text"]:
+        verified = _verified_quote(quote, [source["text"]])
+        if not verified:
             return fallback
-        refs.append({"id": source["id"], "quote": quote.strip(), "kind": source["kind"]})
+        refs.append({"id": source["id"], "quote": verified, "kind": source["kind"]})
     return {"mode": "ai", "question": question.strip(), "test": test.strip(), "references": refs}
 
 
@@ -190,11 +192,13 @@ class InquiryService:
                 if existing["question"] != body.question or _json(existing["terms_json"], []) != body.terms:
                     raise InquiryConflict("此操作编号已被使用")
                 return {"id": body.id}
-            if (await _one(conn, "SELECT count(*) AS n FROM inquiries"))["n"] >= _MAX_QUESTIONS:
+            count = await _one(conn, "SELECT count(*) AS n FROM inquiries")
+            if count and count["n"] >= _MAX_QUESTIONS:
                 raise ValueError("已保存 40 个问题，请整理后再添加")
             now = _stamp(self._now())
             await conn.execute("""INSERT INTO inquiries(id,question,terms_json,created_at,updated_at)
-                                VALUES (?,?,?,?,?)""", (body.id, body.question, json.dumps(body.terms), now, now))
+                                VALUES (?,?,?,?,?)""",
+                               (body.id, body.question, json.dumps(body.terms), now, now))
             await conn.commit()
         return {"id": body.id}
 
@@ -239,7 +243,8 @@ class InquiryService:
                 "id": row["id"], "question": row["question"], "revision": row["revision"],
                 "terms": terms, "paused": bool(row["paused"]), "marked": row["marked"],
                 "last_judgment": row["last_judgment"], "due_at": row["due_at"],
-                "due": bool(not row["paused"] and row["due_at"] and row["due_at"] <= now), "fresh": len(fresh),
+                "due": bool(not row["paused"] and row["due_at"] and row["due_at"] <= now),
+                "fresh": len(fresh),
             })
         return result
 
@@ -263,7 +268,8 @@ class InquiryService:
             parts.extend((
                 """SELECT item_id, ? AS term FROM (SELECT item_id FROM item_tags WHERE tag=? AND is_archived=0
                    ORDER BY created_at DESC,item_id DESC LIMIT 64)""",
-                """SELECT item_id, ? AS term FROM (SELECT item_id FROM item_entities WHERE entity_key=? LIMIT 64)""",
+                """SELECT item_id, ? AS term FROM
+                   (SELECT item_id FROM item_entities WHERE entity_key=? LIMIT 64)""",
             ))
             params.extend([term, term, term, term.casefold()])
         rows = await _all(conn, f"""
@@ -330,7 +336,8 @@ class InquiryService:
             candidates = await self._suggest(conn, q, since)
             current_ids = {source["id"] for source in marked}
             bindings = await _all(conn, """SELECT item_id,side FROM inquiry_sources
-                WHERE inquiry_id=? AND side!='dismissed' ORDER BY marked_at DESC,item_id DESC LIMIT 24""", (key,))
+                WHERE inquiry_id=? AND side!='dismissed' ORDER BY marked_at DESC,item_id DESC LIMIT 24""",
+                                  (key,))
             # Ineligible sources still occupy one of the 24 slots. Expose only their
             # previous role and association ID so the user can detach them.
             unavailable = [{"id": m["item_id"], "side": m["side"]} for m in bindings
@@ -355,7 +362,8 @@ class InquiryService:
             "id": key, "question": q["question"], "terms": _json(q["terms_json"], []),
             "revision": q["revision"], "paused": bool(q["paused"]),
             "marked": marked, "candidates": candidates, "fingerprint": _hash(current), "history": history,
-            "dismissed": [{"id": r["id"], "title": _text(r["parsed_title"], 125) or "未命名收藏"} for r in ignored],
+            "dismissed": [{"id": r["id"], "title": _text(r["parsed_title"], 125) or "未命名收藏"}
+                          for r in ignored],
             "gap": _gap(marked), "changes": changes, "removed": len(prior),
             "unavailable": unavailable, "overlaps": _overlaps(marked),
             "due": bool(last and not q["paused"] and last["due_at"] <= _stamp(self._now())),
@@ -365,20 +373,24 @@ class InquiryService:
         async with self.db.connect() as conn:
             await conn.execute("BEGIN IMMEDIATE")
             q = await self._get(conn, key, active=True)
-            old = await _one(conn, "SELECT side FROM inquiry_sources WHERE inquiry_id=? AND item_id=?", (key, item_id))
+            old = await _one(conn, "SELECT side FROM inquiry_sources WHERE inquiry_id=? AND item_id=?",
+                             (key, item_id))
             previous = old["side"] if old else "remove"
             if body.side == previous:
                 return {"revision": q["revision"]}
             _check_version(q, body.revision)
             now = _stamp(self._now())
             if body.side == "remove":
-                await conn.execute("DELETE FROM inquiry_sources WHERE inquiry_id=? AND item_id=?", (key, item_id))
+                await conn.execute("DELETE FROM inquiry_sources WHERE inquiry_id=? AND item_id=?",
+                                   (key, item_id))
             else:
-                item = await _one(conn, f"SELECT i.canonical_url FROM items i WHERE i.id=? AND {_ELIGIBLE}", (item_id,))
+                item = await _one(conn, f"SELECT i.canonical_url FROM items i WHERE i.id=? AND {_ELIGIBLE}",
+                                  (item_id,))
                 if not item:
                     raise LookupError("此收藏已归档、不可用或尚未完成解析")
                 if item["canonical_url"]:
-                    duplicate = await _one(conn, """SELECT 1 FROM inquiry_sources m JOIN items i ON i.id=m.item_id
+                    duplicate = await _one(conn, """
+                        SELECT 1 FROM inquiry_sources m JOIN items i ON i.id=m.item_id
                         WHERE m.inquiry_id=? AND m.item_id<>? AND i.canonical_url=? LIMIT 1""",
                                            (key, item_id, item["canonical_url"]))
                     if duplicate:
@@ -386,11 +398,12 @@ class InquiryService:
                 if body.side != "dismissed" and previous in ("remove", "dismissed"):
                     count = await _one(conn, """SELECT count(*) AS n FROM inquiry_sources
                         WHERE inquiry_id=? AND side!='dismissed'""", (key,))
-                    if count["n"] >= _MAX_MARKED:
+                    if count and count["n"] >= _MAX_MARKED:
                         raise ValueError("每个问题最多保留 24 条依据，请先筛选")
                 await conn.execute("""
                     INSERT INTO inquiry_sources(inquiry_id,item_id,side,marked_at) VALUES (?,?,?,?)
-                    ON CONFLICT(inquiry_id,item_id) DO UPDATE SET side=excluded.side, marked_at=excluded.marked_at
+                    ON CONFLICT(inquiry_id,item_id) DO UPDATE
+                    SET side=excluded.side, marked_at=excluded.marked_at
                 """, (key, item_id, body.side, now))
             await conn.execute("UPDATE inquiries SET revision=revision+1,updated_at=? WHERE id=?", (now, key))
             await conn.commit()
@@ -437,8 +450,10 @@ class InquiryService:
             task_id = None
             if body.action:
                 task_id = new_id()
-                await conn.execute("""INSERT INTO todos(id,title,due_date,priority,is_manual,created_at,updated_at)
-                    VALUES (?,?,?,'normal',1,?,?)""", (task_id, body.action, review.date().isoformat(), now, now))
+                await conn.execute("""
+                    INSERT INTO todos(id,title,due_date,priority,is_manual,created_at,updated_at)
+                    VALUES (?,?,?,'normal',1,?,?)""",
+                                   (task_id, body.action, review.date().isoformat(), now, now))
             async with conn.execute("""
                 INSERT INTO inquiry_judgments(attempt,inquiry_id,judgment,reversal,evidence_json,
                     action,todo_id,created_at,due_at,request_hash) VALUES (?,?,?,?,?,?,?,?,?,?)

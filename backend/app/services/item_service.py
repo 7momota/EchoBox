@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import json
 import logging
 import random
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any
 
 import aiosqlite
@@ -32,6 +30,7 @@ from app.models.schemas import (
     BatchItemsRequest,
     BatchItemsResponse,
     FacetEntry,
+    IngestReceiptResponse,
     IngestResponse,
     ItemChatMessage,
     ItemChatResponse,
@@ -54,24 +53,72 @@ from app.models.schemas import (
 from app.parsers.media_utils import load_gallery_attachments
 from app.parsers.registry import ParserRegistry, extract_first_url
 from app.parsers.snapshot_utils import load_offline_snapshot_sync
+from app.services.ai_directives import _normalize_directive_dict
 from app.services.llm_service import LLMService, summary_to_search_text
 from app.services.queue_worker import QueueWorker
 from app.services.settings_service import _sanitize_error_detail
+from app.services.temporal_resolver import resolve_relative_date, resolve_timezone
 
 from app.services.item_helpers import (
+    _apply_quality_scope_filter as _apply_quality_scope_filter,
+    _BM25_WEIGHTED as _BM25_WEIGHTED,
+    _call_with_optional_kwargs as _call_with_optional_kwargs,
     _escape_like as _escape_like,
-    _stage_uploaded_bytes_sync as _stage_uploaded_bytes_sync,
+    _extract_item_media_paths as _extract_item_media_paths,
     _item_search_text as _item_search_text,
     _item_tags as _item_tags,
-    _parse_quality_audit as _parse_quality_audit,
-    _apply_quality_scope_filter as _apply_quality_scope_filter,
     _LIST_ITEM_COLS as _LIST_ITEM_COLS,
-    _BM25_WEIGHTED as _BM25_WEIGHTED,
+    _load_primary_image_b64_sync as _load_primary_image_b64_sync,
     _parse_audit_summary_fast as _parse_audit_summary_fast,
+    _parse_quality_audit as _parse_quality_audit,
     _row_to_list_item as _row_to_list_item,
+    _stage_uploaded_bytes_sync as _stage_uploaded_bytes_sync,
+    _unlink_media_paths_sync as _unlink_media_paths_sync,
 )
 
 logger = logging.getLogger(__name__)
+
+_DETAIL_LIGHT_COLS = (
+    "id, group_id, connector, source_type, status, degraded_reason, error_message, "
+    "raw_url, canonical_url, user_note, media_path, thumb_path, parsed_title, "
+    "parsed_meta_json, summary_tldr, summary_blocks_json, category, tags_json, "
+    "is_read, is_starred, is_archived, remind_at, last_reviewed_at, quality_level, "
+    "signal_score, quality_audit_json, quality_override, completed_at, has_snapshot, "
+    "review_count, external_msg_id, created_at, updated_at"
+)
+
+
+def _prepare_search_queries_sync(q: str) -> tuple[list[str], str, str]:
+    """Tokenize query off-thread for FTS5 AND / OR + LIKE fallback."""
+    return extract_search_terms(q), build_fts_match_query(q), build_fts_relaxed_query(q)
+
+
+def _coerce_directive_dict(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if hasattr(raw, "model_dump"):
+        return _normalize_directive_dict(raw.model_dump())
+    if isinstance(raw, dict):
+        return _normalize_directive_dict(raw)
+    return None
+
+
+def _resolve_remind_at_from_directive(directive: dict[str, Any] | None, tz_name: str) -> str | None:
+    if not directive:
+        return None
+    hint = str(directive.get("remind_hint") or "").strip()
+    if not hint:
+        return None
+    tz = resolve_timezone(tz_name)
+    anchor_date = datetime.now(tz).date()
+    resolved = resolve_relative_date(hint, anchor_date)
+    if not resolved:
+        return None
+    try:
+        local_dt = datetime.fromisoformat(f"{resolved}T09:00:00").replace(tzinfo=tz)
+        return local_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return None
 
 _VISUAL_QUERY_HINTS = (
     "图", "画面", "截图", "界面", "表格", "ppt", "配图", "照片", "看板", "面板", "图标", "左上", "右下", "字", "颜色", "长什么样",
@@ -113,12 +160,72 @@ class ItemService:
         self._batch_entity_sync_hook = batch_hook
         self._entity_sync_hook = hook
 
-    async def _merge_duplicate(self, conn: aiosqlite.Connection, payload: IngestPayload, canonical_url: str,
-                               ext_msg_id: str | None) -> IngestResponse | None:
+    @staticmethod
+    async def _lookup_receipt_conn(conn: aiosqlite.Connection, ext_msg_id: str) -> Any:
+        cur = await conn.execute(
+            """
+            SELECT id, status, source_type FROM items WHERE external_msg_id = ?
+            UNION ALL
+            SELECT i.id, i.status, i.source_type FROM ingest_receipts r
+            JOIN items i ON i.id = r.item_id WHERE r.external_msg_id = ?
+            LIMIT 1
+            """,
+            (ext_msg_id, ext_msg_id),
+        )
+        return await cur.fetchone()
+
+    async def _lookup_receipt_row(self, ext_msg_id: str) -> Any:
+        async with self.db.connect() as conn:
+            return await self._lookup_receipt_conn(conn, ext_msg_id)
+
+    async def get_receipt(self, external_msg_id: str) -> IngestReceiptResponse:
+        """Check whether an external_msg_id has already been recorded."""
+        clean_id = (external_msg_id or "").strip()
+        if not clean_id:
+            return IngestReceiptResponse(found=False, external_msg_id="")
+        row = await self._lookup_receipt_row(clean_id)
+        if row is None:
+            return IngestReceiptResponse(found=False, external_msg_id=clean_id)
+        return IngestReceiptResponse(
+            found=True,
+            external_msg_id=clean_id,
+            item_id=row["id"],
+            status=row["status"],
+            source_type=row["source_type"],
+        )
+
+    @staticmethod
+    async def _resolve_collection_id(
+        conn: aiosqlite.Connection,
+        collection_id: str | None,
+        directive: dict[str, Any] | None,
+    ) -> str | None:
+        cid_clean = (collection_id or "").strip()
+        if cid_clean:
+            c_ok = await conn.execute("SELECT id FROM collections WHERE id = ?", (cid_clean,))
+            return cid_clean if await c_ok.fetchone() else None
+        hint = str((directive or {}).get("collection_hint") or "").strip()
+        if hint:
+            c_name = await conn.execute("SELECT id FROM collections WHERE name = ?", (hint,))
+            row = await c_name.fetchone()
+            if row:
+                return str(row["id"])
+        return None
+
+    async def _merge_duplicate_in_tx(
+        self,
+        conn: aiosqlite.Connection,
+        payload: IngestPayload,
+        canonical_url: str,
+        ext_msg_id: str | None,
+        *,
+        note_seg: str | None = None,
+        directive: dict[str, Any] | None = None,
+    ) -> tuple[IngestResponse, bool] | None:
         """Called with the writer reservation held; concurrent note appends cannot be lost."""
         dup_cur = await conn.execute(
             """
-            SELECT id, status, source_type, parsed_title, user_note, created_at,
+            SELECT rowid, id, status, source_type, parsed_title, user_note, created_at,
                    summary_tldr, summary_blocks_json, raw_text, category, tags_json
             FROM items
             WHERE canonical_url = ?
@@ -128,17 +235,36 @@ class ItemService:
             (canonical_url,),
         )
         dup_row = await dup_cur.fetchone()
-        if dup_row:
-            note_appended = False
-            incoming_note = (payload.user_note or "").strip()
-            now_dup = utc_now_iso()
-            if payload.append_note_on_duplicate and incoming_note:
-                prev_note = (dup_row["user_note"] or "").strip()
-                merged_note = f"{prev_note}\n---\n{incoming_note}" if prev_note else incoming_note
-                await conn.execute(
-                    "UPDATE items SET user_note = ?, updated_at = ? WHERE id = ?",
-                    (merged_note, now_dup, dup_row["id"]),
+        if not dup_row:
+            return None
+
+        note_appended = False
+        incoming_note = (payload.user_note or "").strip()
+        now_dup = utc_now_iso()
+        if payload.append_note_on_duplicate and incoming_note:
+            prev_note = (dup_row["user_note"] or "").strip()
+            merged_note = f"{prev_note}\n---\n{incoming_note}" if prev_note else incoming_note
+            await conn.execute(
+                "UPDATE items SET user_note = ?, updated_at = ? WHERE id = ?",
+                (merged_note, now_dup, dup_row["id"]),
+            )
+            dup_rowid = int(dup_row["rowid"])
+            fts_cur = await conn.execute(
+                "SELECT title_seg, summary_seg, tags_seg FROM items_fts WHERE rowid = ?",
+                (dup_rowid,),
+            )
+            fts_row = await fts_cur.fetchone()
+            if fts_row is not None and note_seg is not None:
+                merged_sum_seg = f"{fts_row['summary_seg'] or ''} {note_seg}".strip()
+                await self.db.write_item_fts(
+                    conn,
+                    item_id=dup_row["id"],
+                    title_seg=fts_row["title_seg"] or "",
+                    summary_seg=merged_sum_seg,
+                    tags_seg=fts_row["tags_seg"] or "",
+                    item_rowid=dup_rowid,
                 )
+            else:
                 tags_list = _item_tags(dup_row["tags_json"])
                 await self.db.sync_item_fts(
                     conn,
@@ -147,27 +273,26 @@ class ItemService:
                     summary_text=_item_search_text(dup_row, merged_note),
                     tags_text=" ".join([dup_row["category"] or "", *tags_list]),
                 )
-                note_appended = True
-            if payload.collection_id:
-                c_ok = await conn.execute(
-                    "SELECT 1 FROM collections WHERE id = ?", (payload.collection_id.strip(),)
-                )
-                if await c_ok.fetchone():
-                    await conn.execute(
-                        "INSERT OR IGNORE INTO collection_items (collection_id, item_id, added_at) VALUES (?, ?, ?)",
-                        (payload.collection_id.strip(), dup_row["id"], now_dup),
-                    )
-                    await conn.execute("UPDATE collections SET updated_at=? WHERE id=?",
-                                       (now_dup, payload.collection_id.strip()))
-            if ext_msg_id:
-                await conn.execute(
-                    "INSERT INTO ingest_receipts(external_msg_id,item_id) VALUES(?,?)",
-                    (ext_msg_id, dup_row["id"]),
-                )
-            if note_appended or payload.collection_id or ext_msg_id:
-                await conn.commit()
-                self.db.bump_version()
-            return IngestResponse(
+            note_appended = True
+
+        resolved_cid = await self._resolve_collection_id(conn, payload.collection_id, directive)
+        if resolved_cid:
+            await conn.execute(
+                "INSERT OR IGNORE INTO collection_items (collection_id, item_id, added_at) VALUES (?, ?, ?)",
+                (resolved_cid, dup_row["id"], now_dup),
+            )
+            await conn.execute(
+                "UPDATE collections SET updated_at = ? WHERE id = ?",
+                (now_dup, resolved_cid),
+            )
+        if ext_msg_id:
+            await conn.execute(
+                "INSERT INTO ingest_receipts(external_msg_id, item_id) VALUES (?, ?)",
+                (ext_msg_id, dup_row["id"]),
+            )
+        mutated = bool(note_appended or resolved_cid or ext_msg_id)
+        return (
+            IngestResponse(
                 item_id=dup_row["id"],
                 status=dup_row["status"],
                 source_type=dup_row["source_type"],
@@ -175,11 +300,72 @@ class ItemService:
                 existing_title=dup_row["parsed_title"],
                 existing_created_at=dup_row["created_at"],
                 note_appended=note_appended,
+            ),
+            mutated,
+        )
+
+    async def _merge_duplicate(
+        self,
+        conn: aiosqlite.Connection,
+        payload: IngestPayload,
+        canonical_url: str,
+        ext_msg_id: str | None,
+        *,
+        note_seg: str | None = None,
+        directive: dict[str, Any] | None = None,
+    ) -> IngestResponse | None:
+        merged = await self._merge_duplicate_in_tx(
+            conn,
+            payload,
+            canonical_url,
+            ext_msg_id,
+            note_seg=note_seg,
+            directive=directive,
+        )
+        if merged is None:
+            return None
+        resp, mutated = merged
+        if mutated:
+            await conn.commit()
+            self.db.bump_version()
+        return resp
+
+    def _publish_item_created(
+        self,
+        *,
+        item_id: str,
+        source_type: str,
+        title: str,
+        created_at: str,
+        connector: str,
+        raw_url: str | None,
+    ) -> None:
+        if self.event_bus is not None:
+            self.event_bus.publish(
+                "item_created",
+                {
+                    "item_id": item_id,
+                    "source_type": source_type,
+                    "title": title,
+                    "created_at": created_at,
+                    "connector": connector,
+                    "raw_url": raw_url,
+                },
             )
-        return None
 
     async def ingest(self, payload: IngestPayload, *, priority: int = 0) -> IngestResponse:
         ext_msg_id = (payload.external_msg_id or "").strip() or None
+        # Fast replay path BEFORE staging uploaded bytes or running jieba tokenization.
+        if ext_msg_id:
+            early = await self._lookup_receipt_row(ext_msg_id)
+            if early is not None:
+                return IngestResponse(
+                    item_id=early["id"],
+                    status=early["status"],
+                    source_type=early["source_type"],
+                    deduplicated=True,
+                )
+
         effective_url = payload.raw_url or extract_first_url(payload.raw_text)
         canonical_url = normalize_url(effective_url) if effective_url else None
         source_type = self.parser_registry.detect_source_type(
@@ -189,6 +375,8 @@ class ItemService:
         )
 
         dedup = bool(canonical_url and not payload.force_duplicate and not payload.media_bytes)
+        directive = _coerce_directive_dict(payload.ai_directive)
+        remind_at = _resolve_remind_at_from_directive(directive, self.settings.tz)
 
         # If user sent mixed text like "【B站视频】 https://b23.tv/xxx 晚上看", keep text intact
         item_id = new_id()
@@ -212,85 +400,116 @@ class ItemService:
                 payload.media_filename or (payload.extra_meta or {}).get("filename"),
             )
 
+        incoming_note = (payload.user_note or "").strip()
         try:
             # Pre-tokenize FTS fields off-thread BEFORE opening the SQLite write transaction
             title_seg, summary_seg, tags_seg = await self.db.prepare_fts_segments(
-                initial_title, "\n".join(filter(None, (payload.raw_text, payload.user_note))), source_type
+                initial_title,
+                "\n".join(filter(None, (payload.raw_text, payload.user_note))),
+                source_type,
             )
+            note_seg: str | None = None
+            if dedup and payload.append_note_on_duplicate and incoming_note:
+                note_seg = await asyncio.to_thread(segment_for_fts, incoming_note)
+
+            duplicate_resp: IngestResponse | None = None
+            replay_resp: IngestResponse | None = None
             async with self.db.connect() as conn:
                 await conn.execute("BEGIN IMMEDIATE")
                 if ext_msg_id:
-                    cur = await conn.execute(
-                        """SELECT id,status,source_type FROM items WHERE external_msg_id=?
-                           UNION ALL SELECT i.id,i.status,i.source_type FROM ingest_receipts r
-                           JOIN items i ON i.id=r.item_id WHERE r.external_msg_id=? LIMIT 1""",
-                        (ext_msg_id, ext_msg_id),
-                    )
-                    existing = await cur.fetchone()
+                    existing = await self._lookup_receipt_conn(conn, ext_msg_id)
                     if existing:
                         await conn.rollback()
-                        if staged_rel:
-                            try:
-                                (self.settings.media_path / staged_rel).unlink(missing_ok=True)
-                            except OSError:
-                                logger.warning("Unable to remove duplicate upload for %s", item_id)
-                        return IngestResponse(item_id=existing["id"], status=existing["status"],
-                                              source_type=existing["source_type"], deduplicated=True)
-                if dedup and canonical_url:
-                    duplicate = await self._merge_duplicate(conn, payload, canonical_url, ext_msg_id)
-                    if duplicate is not None:
-                        return duplicate
-                ins_cur = await conn.execute(
-                    """
-                    INSERT INTO items (
-                        id, connector, source_type, status, raw_url, canonical_url, raw_text, user_note,
-                        media_path, parsed_title, parsed_meta_json, external_msg_id, created_at, updated_at, dedup_primary
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        item_id,
-                        payload.connector,
-                        source_type,
-                        ItemStatus.PENDING,
-                        effective_url,
-                        canonical_url,
-                        payload.raw_text,
-                        payload.user_note,
-                        staged_rel,
-                        initial_title,
-                        json.dumps(payload.extra_meta or {}, ensure_ascii=False),
-                        ext_msg_id,
-                        now,
-                        now,
-                        int(dedup),
-                    ),
-                )
-                if payload.collection_id:
-                    cid_clean = payload.collection_id.strip()
-                    c_ok = await conn.execute("SELECT 1 FROM collections WHERE id = ?", (cid_clean,))
-                    if await c_ok.fetchone():
-                        await conn.execute(
-                            "INSERT OR IGNORE INTO collection_items (collection_id, item_id, added_at) VALUES (?, ?, ?)",
-                            (cid_clean, item_id, now),
+                        replay_resp = IngestResponse(
+                            item_id=existing["id"],
+                            status=existing["status"],
+                            source_type=existing["source_type"],
+                            deduplicated=True,
                         )
-                        await conn.execute("UPDATE collections SET updated_at = ? WHERE id = ?", (now, cid_clean))
-                await self.db.write_item_fts(
-                    conn,
-                    item_id=item_id,
-                    title_seg=title_seg,
-                    summary_seg=summary_seg,
-                    tags_seg=tags_seg,
-                    item_rowid=ins_cur.lastrowid,
-                )
-                await conn.commit()
+                if replay_resp is None and dedup and canonical_url:
+                    duplicate_resp = await self._merge_duplicate(
+                        conn,
+                        payload,
+                        canonical_url,
+                        ext_msg_id,
+                        note_seg=note_seg,
+                        directive=directive,
+                    )
+                if replay_resp is None and duplicate_resp is None:
+                    ins_cur = await conn.execute(
+                        """
+                        INSERT INTO items (
+                            id, connector, source_type, status, raw_url, canonical_url, raw_text,
+                            user_note, media_path, parsed_title, parsed_meta_json, remind_at,
+                            external_msg_id, created_at, updated_at, dedup_primary
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            item_id,
+                            payload.connector,
+                            source_type,
+                            ItemStatus.PENDING,
+                            effective_url,
+                            canonical_url,
+                            payload.raw_text,
+                            payload.user_note,
+                            staged_rel,
+                            initial_title,
+                            json.dumps(payload.extra_meta or {}, ensure_ascii=False),
+                            remind_at,
+                            ext_msg_id,
+                            now,
+                            now,
+                            int(dedup),
+                        ),
+                    )
+                    resolved_cid = await self._resolve_collection_id(
+                        conn, payload.collection_id, directive
+                    )
+                    if resolved_cid:
+                        await conn.execute(
+                            "INSERT OR IGNORE INTO collection_items (collection_id, item_id, added_at) "
+                            "VALUES (?, ?, ?)",
+                            (resolved_cid, item_id, now),
+                        )
+                        await conn.execute(
+                            "UPDATE collections SET updated_at = ? WHERE id = ?",
+                            (now, resolved_cid),
+                        )
+                    if directive is not None:
+                        await conn.execute(
+                            """
+                            INSERT OR REPLACE INTO item_ai_directives
+                                (item_id, directive_json, created_at, updated_at)
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            (item_id, json.dumps(directive, ensure_ascii=False), now, now),
+                        )
+                    await self.db.write_item_fts(
+                        conn,
+                        item_id=item_id,
+                        title_seg=title_seg,
+                        summary_seg=summary_seg,
+                        tags_seg=tags_seg,
+                        item_rowid=ins_cur.lastrowid,
+                    )
+                    await conn.commit()
+
+            if replay_resp is not None:
+                if staged_rel:
+                    await asyncio.to_thread(
+                        _unlink_media_paths_sync, self.settings.media_path, [staged_rel], logger
+                    )
+                return replay_resp
+            if duplicate_resp is not None:
+                return duplicate_resp
             self.db.bump_version()
         except Exception:
             if staged_rel:
-                try:
-                    (self.settings.media_path / staged_rel).unlink(missing_ok=True)
-                except OSError:
-                    logger.warning("Unable to clean up staged upload for %s", item_id)
+                await asyncio.to_thread(
+                    _unlink_media_paths_sync, self.settings.media_path, [staged_rel], logger
+                )
             raise
 
         await self.queue_worker.enqueue(
@@ -299,12 +518,289 @@ class ItemService:
             media_bytes=None if staged_rel else payload.media_bytes,
             priority=priority,
         )
-        if self.event_bus is not None:
-            self.event_bus.publish(
-                "item_created",
-                {"item_id": item_id, "source_type": source_type, "title": initial_title},
-            )
+        self._publish_item_created(
+            item_id=item_id,
+            source_type=source_type,
+            title=initial_title,
+            created_at=now,
+            connector=payload.connector,
+            raw_url=canonical_url or effective_url,
+        )
         return IngestResponse(item_id=item_id, status=ItemStatus.PENDING, source_type=source_type)
+
+    async def ingest_batch(
+        self,
+        payloads: list[IngestPayload],
+        priority: int = 0,
+    ) -> list[IngestResponse]:
+        """Atomically ingest 1..10 payloads in a single BEGIN IMMEDIATE transaction."""
+        if not payloads:
+            return []
+        if len(payloads) == 1:
+            return [await self.ingest(payloads[0], priority=priority)]
+
+        ext_ids = [((p.external_msg_id or "").strip() or None) for p in payloads]
+        uniq_ext = list(dict.fromkeys(eid for eid in ext_ids if eid))
+        early_hits: dict[str, dict[str, str]] = {}
+        if uniq_ext:
+            ph = ",".join("?" for _ in uniq_ext)
+            async with self.db.connect() as conn:
+                r1 = await conn.execute_fetchall(
+                    f"SELECT external_msg_id, id, status, source_type FROM items "
+                    f"WHERE external_msg_id IN ({ph})",
+                    uniq_ext,
+                )
+                for r in r1:
+                    early_hits[r["external_msg_id"]] = {
+                        "id": r["id"],
+                        "status": r["status"],
+                        "source_type": r["source_type"],
+                    }
+                missing_ext = [eid for eid in uniq_ext if eid not in early_hits]
+                if missing_ext:
+                    mph = ",".join("?" for _ in missing_ext)
+                    r2 = await conn.execute_fetchall(
+                        f"""
+                        SELECT r.external_msg_id, i.id, i.status, i.source_type
+                        FROM ingest_receipts r
+                        JOIN items i ON i.id = r.item_id
+                        WHERE r.external_msg_id IN ({mph})
+                        """,
+                        missing_ext,
+                    )
+                    for r in r2:
+                        early_hits[r["external_msg_id"]] = {
+                            "id": r["id"],
+                            "status": r["status"],
+                            "source_type": r["source_type"],
+                        }
+
+        results: list[IngestResponse | None] = [None] * len(payloads)
+        work_items: list[dict[str, Any]] = []
+        staged_all: list[str] = []
+
+        try:
+            for idx, payload in enumerate(payloads):
+                ext_msg_id = ext_ids[idx]
+                if ext_msg_id and ext_msg_id in early_hits:
+                    hit = early_hits[ext_msg_id]
+                    results[idx] = IngestResponse(
+                        item_id=hit["id"],
+                        status=hit["status"],
+                        source_type=hit["source_type"],
+                        deduplicated=True,
+                    )
+                    continue
+
+                effective_url = payload.raw_url or extract_first_url(payload.raw_text)
+                canonical_url = normalize_url(effective_url) if effective_url else None
+                source_type = self.parser_registry.detect_source_type(
+                    url=effective_url,
+                    raw_text=payload.raw_text,
+                    explicit_source_type=payload.source_type,
+                )
+                dedup = bool(canonical_url and not payload.force_duplicate and not payload.media_bytes)
+                directive = _coerce_directive_dict(payload.ai_directive)
+                remind_at = _resolve_remind_at_from_directive(directive, self.settings.tz)
+                item_id = new_id()
+                now = utc_now_iso()
+                initial_title = (
+                    (payload.extra_meta or {}).get("card_title")
+                    or (payload.user_note[:36] if payload.user_note else None)
+                    or (payload.raw_text.splitlines()[0][:36] if payload.raw_text else None)
+                    or effective_url
+                    or "处理中..."
+                )
+                staged_rel: str | None = None
+                if payload.media_bytes:
+                    staged_rel = await asyncio.to_thread(
+                        _stage_uploaded_bytes_sync,
+                        self.settings.media_path,
+                        item_id,
+                        payload.media_bytes,
+                        payload.media_filename or (payload.extra_meta or {}).get("filename"),
+                    )
+                    staged_all.append(staged_rel)
+
+                work_items.append(
+                    {
+                        "idx": idx,
+                        "payload": payload,
+                        "ext_msg_id": ext_msg_id,
+                        "effective_url": effective_url,
+                        "canonical_url": canonical_url,
+                        "source_type": source_type,
+                        "dedup": dedup,
+                        "directive": directive,
+                        "remind_at": remind_at,
+                        "item_id": item_id,
+                        "now": now,
+                        "initial_title": initial_title,
+                        "staged_rel": staged_rel,
+                    }
+                )
+
+            if work_items:
+                def _prep_batch_fts() -> list[tuple[str, str, str, str | None]]:
+                    out: list[tuple[str, str, str, str | None]] = []
+                    for w in work_items:
+                        p = w["payload"]
+                        t_seg = segment_for_fts(w["initial_title"])
+                        s_seg = segment_for_fts("\n".join(filter(None, (p.raw_text, p.user_note))))
+                        g_seg = segment_for_fts(w["source_type"])
+                        inc_note = (p.user_note or "").strip()
+                        n_seg = (
+                            segment_for_fts(inc_note)
+                            if (w["dedup"] and p.append_note_on_duplicate and inc_note)
+                            else None
+                        )
+                        out.append((t_seg, s_seg, g_seg, n_seg))
+                    return out
+
+                fts_prepared = await asyncio.to_thread(_prep_batch_fts)
+                mutated = False
+                cleanup_staged: list[str] = []
+                to_enqueue: list[dict[str, Any]] = []
+
+                async with self.db.connect() as conn:
+                    await conn.execute("BEGIN IMMEDIATE")
+                    for w, (t_seg, s_seg, g_seg, n_seg) in zip(work_items, fts_prepared, strict=True):
+                        idx = w["idx"]
+                        ext_msg_id = w["ext_msg_id"]
+                        if ext_msg_id:
+                            existing = await self._lookup_receipt_conn(conn, ext_msg_id)
+                            if existing:
+                                results[idx] = IngestResponse(
+                                    item_id=existing["id"],
+                                    status=existing["status"],
+                                    source_type=existing["source_type"],
+                                    deduplicated=True,
+                                )
+                                if w["staged_rel"]:
+                                    cleanup_staged.append(w["staged_rel"])
+                                continue
+                        if w["dedup"] and w["canonical_url"]:
+                            merged = await self._merge_duplicate_in_tx(
+                                conn,
+                                w["payload"],
+                                w["canonical_url"],
+                                ext_msg_id,
+                                note_seg=n_seg,
+                                directive=w["directive"],
+                            )
+                            if merged is not None:
+                                dup_resp, did_mut = merged
+                                results[idx] = dup_resp
+                                if did_mut:
+                                    mutated = True
+                                if w["staged_rel"]:
+                                    cleanup_staged.append(w["staged_rel"])
+                                continue
+
+                        p = w["payload"]
+                        now = w["now"]
+                        item_id = w["item_id"]
+                        ins_cur = await conn.execute(
+                            """
+                            INSERT INTO items (
+                                id, connector, source_type, status, raw_url, canonical_url, raw_text,
+                                user_note, media_path, parsed_title, parsed_meta_json, remind_at,
+                                external_msg_id, created_at, updated_at, dedup_primary
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                item_id,
+                                p.connector,
+                                w["source_type"],
+                                ItemStatus.PENDING,
+                                w["effective_url"],
+                                w["canonical_url"],
+                                p.raw_text,
+                                p.user_note,
+                                w["staged_rel"],
+                                w["initial_title"],
+                                json.dumps(p.extra_meta or {}, ensure_ascii=False),
+                                w["remind_at"],
+                                ext_msg_id,
+                                now,
+                                now,
+                                int(w["dedup"]),
+                            ),
+                        )
+                        resolved_cid = await self._resolve_collection_id(
+                            conn, p.collection_id, w["directive"]
+                        )
+                        if resolved_cid:
+                            await conn.execute(
+                                "INSERT OR IGNORE INTO collection_items "
+                                "(collection_id, item_id, added_at) VALUES (?, ?, ?)",
+                                (resolved_cid, item_id, now),
+                            )
+                            await conn.execute(
+                                "UPDATE collections SET updated_at = ? WHERE id = ?",
+                                (now, resolved_cid),
+                            )
+                        if w["directive"] is not None:
+                            await conn.execute(
+                                """
+                                INSERT OR REPLACE INTO item_ai_directives
+                                    (item_id, directive_json, created_at, updated_at)
+                                VALUES (?, ?, ?, ?)
+                                """,
+                                (item_id, json.dumps(w["directive"], ensure_ascii=False), now, now),
+                            )
+                        await self.db.write_item_fts(
+                            conn,
+                            item_id=item_id,
+                            title_seg=t_seg,
+                            summary_seg=s_seg,
+                            tags_seg=g_seg,
+                            item_rowid=ins_cur.lastrowid,
+                        )
+                        mutated = True
+                        results[idx] = IngestResponse(
+                            item_id=item_id,
+                            status=ItemStatus.PENDING,
+                            source_type=w["source_type"],
+                        )
+                        to_enqueue.append(w)
+
+                    if mutated:
+                        await conn.commit()
+                    else:
+                        await conn.rollback()
+
+                if cleanup_staged:
+                    await asyncio.to_thread(
+                        _unlink_media_paths_sync, self.settings.media_path, cleanup_staged, logger
+                    )
+                if mutated:
+                    self.db.bump_version()
+                for w in to_enqueue:
+                    p = w["payload"]
+                    await self.queue_worker.enqueue(
+                        item_id=w["item_id"],
+                        reparse=True,
+                        media_bytes=None if w["staged_rel"] else p.media_bytes,
+                        priority=priority,
+                    )
+                    self._publish_item_created(
+                        item_id=w["item_id"],
+                        source_type=w["source_type"],
+                        title=w["initial_title"],
+                        created_at=w["now"],
+                        connector=p.connector,
+                        raw_url=w["canonical_url"] or w["effective_url"],
+                    )
+        except Exception:
+            if staged_all:
+                await asyncio.to_thread(
+                    _unlink_media_paths_sync, self.settings.media_path, staged_all, logger
+                )
+            raise
+
+        return [r for r in results if r is not None]
 
     @cached_read(48, http_route="list_items")
     async def list_items(
@@ -353,7 +849,8 @@ class ItemService:
         _apply_quality_scope_filter(where, params, quality_scope)
         # The tag index covers the entire count when no additional item filters apply.
         tag_count_only = clean_tag and not collection_id and is_archived is not None and len(where) == 1
-        order_by = "i.created_at DESC, i.id DESC"
+        use_tag_order = bool(clean_tag and not query and is_archived is not None)
+        order_by = "t.created_at DESC, t.item_id DESC" if use_tag_order else "i.created_at DESC, i.id DESC"
         if clean_tag:
             if query:
                 where.append("i.id IN (SELECT item_id FROM item_tags WHERE tag = ?)")
@@ -365,7 +862,6 @@ class ItemService:
                 if is_archived is not None:
                     where.append("t.is_archived = ?")
                     params.append(int(is_archived))
-                    order_by = "t.created_at DESC, t.item_id DESC"
         if collection_id:
             from_join += " INNER JOIN collection_items ci ON ci.item_id = i.id"
             where.append("ci.collection_id = ?")
@@ -376,38 +872,44 @@ class ItemService:
                 return await self._search_page(conn, from_join, where, params, query, page, page_size)
 
             where_sql = ("WHERE " + " AND ".join(where)) if where else ""
-            # Further pages of the same inbox do not need to recount the whole index.
-            if where == ["i.is_archived = ?"] and params == [0]:
-                cur = await conn.execute("SELECT revision FROM feed_state WHERE id = 1")
-                revision = (await cur.fetchone())[0]
-                if self._inbox_total and self._inbox_total[0] == revision:
-                    total = self._inbox_total[1]
-                else:
-                    count_cur = await conn.execute("SELECT COUNT(*) FROM items WHERE is_archived = 0")
-                    total = (await count_cur.fetchone())[0]
-                    self._inbox_total = (revision, total)
-            elif tag_count_only:
-                count_cur = await conn.execute(
-                    "SELECT COUNT(*) FROM item_tags WHERE tag = ? AND is_archived = ?",
-                    (clean_tag, int(is_archived)),
-                )
-                total = (await count_cur.fetchone())[0]
-            else:
-                count_cur = await conn.execute(f"SELECT COUNT(*) {from_join} {where_sql}", params)
-                total = (await count_cur.fetchone())[0]
-            stamp = self.db.read_stamp_sync() if not clean_tag else None
-            scope = (stamp, where_sql, tuple(params), page_size)
+            total = await self._count_items_fast(
+                conn,
+                from_join=from_join,
+                where_sql=where_sql,
+                params=params,
+                source_type=source_type,
+                category=category,
+                clean_tag=clean_tag,
+                status=status,
+                is_archived=is_archived,
+                is_starred=is_starred,
+                is_read=is_read,
+                collection_id=collection_id,
+                quality_scope=quality_scope,
+                tag_count_only=bool(tag_count_only),
+            )
+            stamp = self.db.read_stamp_sync()
+            scope = (stamp, from_join, where_sql, tuple(params), page_size)
             seek = self._page_cursors.get((scope, page - 1)) if stamp else None
             if seek:
-                where_sql += (" AND " if where_sql else "WHERE ") + "(i.created_at, i.id) < (?, ?)"
+                seek_expr = (
+                    "(t.created_at, t.item_id) < (?, ?)"
+                    if use_tag_order
+                    else "(i.created_at, i.id) < (?, ?)"
+                )
+                where_sql += (" AND " if where_sql else "WHERE ") + seek_expr
                 params.extend(seek)
             rows = await conn.execute_fetchall(
                 f"SELECT {_LIST_ITEM_COLS} {from_join} {where_sql} ORDER BY {order_by} LIMIT ?"
                 + ("" if seek else " OFFSET ?"),
                 [*params, page_size] if seek else [*params, page_size, offset],
             )
-            if (stamp and len(rows) == page_size and stamp == self.db.read_stamp_sync()
-                    and len(str(scope)) <= 2048):
+            if (
+                stamp
+                and len(rows) == page_size
+                and stamp == self.db.read_stamp_sync()
+                and len(str(scope)) <= 2048
+            ):
                 key = (scope, page)
                 self._page_cursors[key] = (rows[-1]["created_at"], rows[-1]["id"])
                 self._page_cursors.move_to_end(key)
@@ -418,6 +920,117 @@ class ItemService:
             items=[_row_to_list_item(r) for r in rows], total=total, page=page, page_size=page_size
         )
 
+    async def _count_items_fast(
+        self,
+        conn: aiosqlite.Connection,
+        *,
+        from_join: str,
+        where_sql: str,
+        params: list[Any],
+        source_type: str | None,
+        category: str | None,
+        clean_tag: str,
+        status: str | None,
+        is_archived: bool | None,
+        is_starred: bool | None,
+        is_read: bool | None,
+        collection_id: str | None,
+        quality_scope: str | None,
+        tag_count_only: bool,
+    ) -> int:
+        """O(1) counts from materialized summary tables for inbox & single-facet active filters."""
+        norm_scope = (quality_scope or "").strip().lower()
+        has_source = bool(source_type and source_type != "all")
+        no_extra = (
+            status is None
+            and is_starred is None
+            and is_read is None
+            and not collection_id
+        )
+        if is_archived is False and no_extra:
+            if not has_source and not category and not clean_tag:
+                if norm_scope in ("", "all"):
+                    cur = await conn.execute("SELECT COALESCE(SUM(total), 0) FROM platform_counts")
+                    return int((await cur.fetchone())[0])
+                if norm_scope == "trusted":
+                    cur = await conn.execute(
+                        "SELECT COALESCE(SUM(total - low_c - caution_c), 0) FROM platform_counts"
+                    )
+                    return int((await cur.fetchone())[0])
+                if norm_scope == "quarantine":
+                    cur = await conn.execute(
+                        "SELECT low_cnt + caution_cnt FROM facet_quality_counts WHERE id = 1"
+                    )
+                    row = await cur.fetchone()
+                    return int(row[0]) if row else 0
+                if norm_scope == "low":
+                    cur = await conn.execute("SELECT low_cnt FROM facet_quality_counts WHERE id = 1")
+                    row = await cur.fetchone()
+                    return int(row[0]) if row else 0
+                if norm_scope == "caution":
+                    cur = await conn.execute("SELECT caution_cnt FROM facet_quality_counts WHERE id = 1")
+                    row = await cur.fetchone()
+                    return int(row[0]) if row else 0
+                if norm_scope == "high":
+                    cur = await conn.execute("SELECT COALESCE(SUM(high_c), 0) FROM platform_counts")
+                    return int((await cur.fetchone())[0])
+                if norm_scope == "normal":
+                    cur = await conn.execute("SELECT COALESCE(SUM(normal_c), 0) FROM platform_counts")
+                    return int((await cur.fetchone())[0])
+            elif has_source and not category and not clean_tag:
+                cur = await conn.execute(
+                    "SELECT total, high_c, normal_c, low_c, caution_c FROM platform_counts WHERE st = ?",
+                    (source_type,),
+                )
+                row = await cur.fetchone()
+                if not row:
+                    return 0
+                if norm_scope in ("", "all"):
+                    return int(row["total"])
+                if norm_scope == "trusted":
+                    return int(row["total"] - row["low_c"] - row["caution_c"])
+                if norm_scope == "quarantine":
+                    return int(row["low_c"] + row["caution_c"])
+                if norm_scope == "high":
+                    return int(row["high_c"])
+                if norm_scope == "normal":
+                    return int(row["normal_c"])
+                if norm_scope == "low":
+                    return int(row["low_c"])
+                if norm_scope == "caution":
+                    return int(row["caution_c"])
+            elif (
+                category
+                and category == category.strip()
+                and category != "未分类"
+                and not has_source
+                and not clean_tag
+                and norm_scope in ("", "all")
+            ):
+                cur = await conn.execute(
+                    "SELECT cnt FROM facet_category_counts WHERE category = ?",
+                    (category,),
+                )
+                row = await cur.fetchone()
+                return int(row[0]) if row else 0
+            elif clean_tag and not has_source and not category and norm_scope in ("", "all"):
+                cur = await conn.execute(
+                    "SELECT cnt FROM facet_tag_counts WHERE tag_name = ?",
+                    (clean_tag,),
+                )
+                row = await cur.fetchone()
+                return int(row[0]) if row else 0
+
+        if tag_count_only:
+            count_cur = await conn.execute(
+                "SELECT COUNT(*) FROM item_tags WHERE tag = ? AND is_archived = ?",
+                (clean_tag, int(bool(is_archived))),
+            )
+            return int((await count_cur.fetchone())[0])
+
+        count_cur = await conn.execute(f"SELECT COUNT(*) {from_join} {where_sql}", params)
+        return int((await count_cur.fetchone())[0])
+
     async def _search_page(
         self, conn: aiosqlite.Connection, from_join: str, where: list[str], params: list[Any],
         q: str, page: int, page_size: int,
@@ -425,8 +1038,7 @@ class ItemService:
         offset = (page - 1) * page_size
         # Database.init repairs rowids. Joining by rowid lets FTS5 skip reading
         # large stored text columns (including UNINDEXED item_id) for each hit.
-        search_terms = extract_search_terms(q)
-        fts_query = build_fts_match_query(q)
+        search_terms, fts_query, fts_relaxed = await asyncio.to_thread(_prepare_search_queries_sync, q)
         if fts_query:
             where_fts = list(where) + ["items_fts MATCH ?"]
             params_fts = list(params) + [fts_query]
@@ -484,7 +1096,7 @@ class ItemService:
                     )
                     strict_rows = list(await strict_cur.fetchall())
 
-                params_or = list(params) + [build_fts_relaxed_query(q)]
+                params_or = list(params) + [fts_relaxed]
                 or_cur = await conn.execute(
                     f"""
                     SELECT i.id, i.signal_score, i.created_at
@@ -637,27 +1249,58 @@ class ItemService:
         _apply_quality_scope_filter(where, params, quality_scope)
 
         where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+        fts_or_q = await asyncio.to_thread(build_fts_relaxed_query, query)
+        cand_cols = (
+            "i.id, i.source_type, i.parsed_title, i.category, i.tags_json, "
+            "i.summary_tldr, i.user_note, i.created_at, i.signal_score, "
+            "SUBSTR(COALESCE(i.raw_text, ''), 1, 200) AS raw_text_preview"
+        )
 
+        # Hybrid FTS top-45 + latest-40 pre-filter (capped at 85 high-signal candidates)
+        fts_rows: list[Any] = []
         async with self.db.connect() as conn:
-            cand_cur = await conn.execute(
+            if fts_or_q:
+                where_fts_pre = " AND ".join([*where, "items_fts MATCH ?"])
+                fts_cur = await conn.execute(
+                    f"""
+                    SELECT {cand_cols}
+                    {from_join}
+                    INNER JOIN items_fts ON items_fts.rowid = i.rowid
+                    WHERE {where_fts_pre}
+                    ORDER BY {_BM25_WEIGHTED}, COALESCE(i.signal_score, 3) DESC, i.created_at DESC
+                    LIMIT 45
+                    """,
+                    [*params, fts_or_q],
+                )
+                fts_rows = list(await fts_cur.fetchall())
+
+            recent_budget = max(40, 85 - len(fts_rows))
+            rec_cur = await conn.execute(
                 f"""
-                SELECT i.id, i.source_type, i.parsed_title, i.category, i.tags_json,
-                       i.summary_tldr, i.user_note, SUBSTR(COALESCE(i.raw_text, ''), 1, 200) AS raw_text_preview
+                SELECT {cand_cols}
                 {from_join}
                 {where_sql}
-                ORDER BY i.created_at DESC
-                LIMIT 301
+                ORDER BY i.created_at DESC, i.id DESC
+                LIMIT ?
                 """,
-                params,
+                [*params, recent_budget + 1],
             )
-            fetched_cands = list(await cand_cur.fetchall())
+            recent_fetched = list(await rec_cur.fetchall())
 
-        if not fetched_cands:
+        has_more_pool = len(recent_fetched) > recent_budget or len(fts_rows) >= 45
+        candidate_rows: list[Any] = []
+        cand_id_set: set[str] = set()
+        for r in [*fts_rows, *recent_fetched[:recent_budget]]:
+            iid = r["id"]
+            if iid not in cand_id_set:
+                cand_id_set.add(iid)
+                candidate_rows.append(r)
+            if len(candidate_rows) >= 85:
+                break
+
+        if not candidate_rows:
             return SemanticSearchResponse(query=query, used_ai=True, expanded_terms=[], hits=[])
 
-        has_more_pool = len(fetched_cands) > 300
-        candidate_rows = fetched_cands[:300]
-        cand_id_set = {r["id"] for r in candidate_rows}
         compact_candidates = [
             {
                 "id": r["id"],
@@ -667,6 +1310,8 @@ class ItemService:
                 "g": _item_tags(r["tags_json"])[:6],
                 "s": (r["summary_tldr"] or r["raw_text_preview"] or "")[:140],
                 "n": (r["user_note"] or "")[:60],
+                "dt": (r["created_at"] or "")[:10],
+                "sig": r["signal_score"],
             }
             for r in candidate_rows
         ]
@@ -678,7 +1323,10 @@ class ItemService:
                 top_k=limit,
             )
         except Exception as exc:
-            logger.warning("AI semantic search failed (%s), falling back to local generalized search", type(exc).__name__)
+            logger.warning(
+                "AI semantic search failed (%s), falling back to local generalized search",
+                type(exc).__name__,
+            )
             local = await self.list_items(
                 page=1,
                 page_size=limit,
@@ -692,15 +1340,18 @@ class ItemService:
                 tag=tag,
                 q=query,
             )
+            fb_terms = await asyncio.to_thread(extract_search_terms, query)
             return SemanticSearchResponse(
                 query=query,
                 used_ai=False,
-                expanded_terms=extract_search_terms(query),
+                expanded_terms=fb_terms,
                 hits=[
                     SemanticSearchHit(item=it, score=60, reason="本地泛化关键词命中")
                     for it in local.items
                 ],
-                fallback_note=f"AI 语义搜暂不可用，已自动回退为本地泛化搜索（{_sanitize_error_detail(exc)}）",
+                fallback_note=(
+                    f"AI 语义搜暂不可用，已自动回退为本地泛化搜索（{_sanitize_error_detail(exc)}）"
+                ),
             )
 
         matched_ids = [
@@ -733,9 +1384,9 @@ class ItemService:
                     )
                 )
 
-        # If archive has >300 older items, rescue older items via FTS5 OR with AI-expanded terms
+        # If archive has older items outside the 85-candidate window, rescue via AI-expanded FTS5 OR
         if has_more_pool and len(hits) < limit and expanded_terms:
-            fts_or = build_fts_or_query_from_terms([query, *expanded_terms])
+            fts_or = await asyncio.to_thread(build_fts_or_query_from_terms, [query, *expanded_terms])
             if fts_or:
                 where_fts = list(where) + ["items_fts MATCH ?"]
                 where_fts_sql = " AND ".join(where_fts)
@@ -786,9 +1437,10 @@ class ItemService:
         return [cards[iid] for iid in ids if iid in cards]
 
     @cached_read(24, http_route="get_item")
-    async def get_detail(self, item_id: str) -> ItemDetail | None:
+    async def get_detail(self, item_id: str, include_content: bool = True) -> ItemDetail | None:
+        select_cols = "*" if include_content else _DETAIL_LIGHT_COLS
         async with self.db.connect() as conn:
-            cur = await conn.execute("SELECT * FROM items WHERE id = ?", (item_id,))
+            cur = await conn.execute(f"SELECT {select_cols} FROM items WHERE id = ?", (item_id,))
             row = await cur.fetchone()
             if not row:
                 return None
@@ -811,35 +1463,97 @@ class ItemService:
             )
             collection_ids = [r["collection_id"] for r in await col_cur.fetchall()]
 
-            # Zero-cost related items via FTS5 BM25 on tags + title
+            dir_cur = await conn.execute(
+                "SELECT directive_json FROM item_ai_directives WHERE item_id = ?",
+                (item_id,),
+            )
+            dir_row = await dir_cur.fetchone()
+            ai_directive: dict[str, Any] | None = None
+            if dir_row and dir_row["directive_json"]:
+                try:
+                    parsed_dir = json.loads(dir_row["directive_json"])
+                    if isinstance(parsed_dir, dict):
+                        ai_directive = parsed_dir
+                except (ValueError, TypeError):
+                    ai_directive = None
+
+            lens_cur = await conn.execute(
+                """
+                SELECT DISTINCT lens FROM item_ai_results
+                WHERE item_id = ? AND result_kind IN ('perspective', 'summary')
+                  AND status = 'completed'
+                ORDER BY lens ASC
+                """,
+                (item_id,),
+            )
+            available_lenses = [r["lens"] for r in await lens_cur.fetchall() if r["lens"]]
+
+            # O(log N) related items via materialized item_entities + entity_rank (zero jieba/FTS5)
+            tags_list = _item_tags(row["tags_json"])
             related_rows: list[Any] = []
             try:
-                tags_list = _item_tags(row["tags_json"])
-                seed_terms = [*tags_list[:6], *(extract_search_terms(row["parsed_title"] or "")[:6])]
-                rel_fts = build_fts_or_query_from_terms(seed_terms)
-                if rel_fts:
-                    rel_cur = await conn.execute(
+                rel_cur = await conn.execute(
+                    f"""
+                    WITH my_ent AS (
+                        SELECT entity_key, weight
+                        FROM item_entities
+                        WHERE item_id = ?
+                        ORDER BY weight DESC, entity_key ASC
+                        LIMIT 8
+                    ),
+                    cands AS (
+                        SELECT m.weight, j.value AS item_id
+                        FROM my_ent m, json_each((
+                            SELECT json_group_array(item_id) FROM (
+                                SELECT item_id FROM entity_rank
+                                WHERE entity_key = m.entity_key AND item_id != ?
+                                ORDER BY score DESC, created_at DESC, item_id
+                                LIMIT 24
+                            )
+                        )) j
+                    ),
+                    ranked AS (
+                        SELECT item_id, SUM(weight) AS rel_score, COUNT(*) AS shared_cnt
+                        FROM cands
+                        GROUP BY item_id
+                        ORDER BY rel_score DESC, shared_cnt DESC
+                        LIMIT 3
+                    )
+                    SELECT {_LIST_ITEM_COLS}
+                    FROM ranked r
+                    JOIN items i ON i.id = r.item_id
+                    WHERE i.is_archived = 0
+                    ORDER BY r.rel_score DESC, i.created_at DESC, i.id DESC
+                    LIMIT 3
+                    """,
+                    (item_id, item_id),
+                )
+                related_rows = list(await rel_cur.fetchall())
+                if not related_rows and row["category"]:
+                    fb_cur = await conn.execute(
                         f"""
                         SELECT {_LIST_ITEM_COLS}
                         FROM items i
-                        INNER JOIN items_fts ON items_fts.rowid = i.rowid
-                        WHERE i.id != ? AND i.is_archived = 0 AND items_fts MATCH ?
-                        ORDER BY {_BM25_WEIGHTED}, i.created_at DESC, i.id DESC
+                        WHERE i.category = ? AND i.is_archived = 0 AND i.id != ?
+                        ORDER BY i.created_at DESC, i.id DESC
                         LIMIT 3
                         """,
-                        (item_id, rel_fts),
+                        (row["category"], item_id),
                     )
-                    related_rows = list(await rel_cur.fetchall())
+                    related_rows = list(await fb_cur.fetchall())
             except Exception as exc:
                 logger.debug("Related items query skipped for %s: %s", item_id, exc)
 
         keys = row.keys()
         parsed_meta_dict = json.loads(row["parsed_meta_json"] or "{}")
         snap_path = parsed_meta_dict.get("snapshot_path") if isinstance(parsed_meta_dict, dict) else None
-        quality_audit = _parse_quality_audit(row["quality_audit_json"] if "quality_audit_json" in keys else None)
+        quality_audit = _parse_quality_audit(
+            row["quality_audit_json"] if "quality_audit_json" in keys else None
+        )
         todos = [
             TodoResponse(
                 id=t["id"],
+                is_manual=bool(t["is_manual"]) if "is_manual" in t.keys() else False,
                 item_id=t["item_id"],
                 item_title=row["parsed_title"],
                 item_source_type=row["source_type"],
@@ -893,11 +1607,13 @@ class ItemService:
             quality_override=bool(row["quality_override"]) if "quality_override" in keys else False,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+            ai_directive=ai_directive,
+            available_lenses=available_lenses,
             group_id=row["group_id"],
-            raw_text=row["raw_text"],
+            raw_text=row["raw_text"] if include_content else None,
             media_path=row["media_path"],
             snapshot_path=snap_path,
-            parsed_content=row["parsed_content"],
+            parsed_content=row["parsed_content"] if include_content else None,
             parsed_meta=parsed_meta_dict,
             summary_blocks=json.loads(row["summary_blocks_json"]) if row["summary_blocks_json"] else None,
             quality_audit=quality_audit,
@@ -935,6 +1651,7 @@ class ItemService:
                 return False
             await conn.execute("DELETE FROM item_chats WHERE item_id = ?", (item_id,))
             await conn.commit()
+        self.db.bump_version()
         return True
 
     async def chat_with_item(
@@ -993,17 +1710,20 @@ class ItemService:
         )
         attachments: list[ImageAttachment] = []
         if wants_visual:
-            media_root = self.settings.media_path.resolve()
-            # Only attach row["media_path"] when the item is genuinely an image (never send PDF/DOCX as image/jpeg!)
+            # Only attach row["media_path"] when the item is genuinely an image (never send PDF/DOCX!)
             if source_type == "image" and row["media_path"]:
                 try:
-                    img_file = (media_root / row["media_path"]).resolve()
-                    mime = _IMAGE_MIME_BY_EXT.get(img_file.suffix.lower())
-                    if mime and img_file.is_relative_to(media_root) and img_file.is_file():
-                        img_bytes = await asyncio.to_thread(img_file.read_bytes)
+                    loaded = await asyncio.to_thread(
+                        _load_primary_image_b64_sync,
+                        self.settings.media_path,
+                        row["media_path"],
+                        _IMAGE_MIME_BY_EXT,
+                    )
+                    if loaded is not None:
+                        b64_data, mime = loaded
                         attachments.append(
                             ImageAttachment(
-                                base64_data=base64.b64encode(img_bytes).decode("ascii"),
+                                base64_data=b64_data,
                                 mime=mime,
                                 caption="原截图",
                                 rel_path=row["media_path"],
@@ -1021,13 +1741,24 @@ class ItemService:
                 )
                 attachments.extend(gallery_atts)
 
+        quality_audit_obj = _parse_quality_audit(
+            row["quality_audit_json"] if "quality_audit_json" in row.keys() else None
+        )
+        quality_audit_dict: dict[str, Any] | None = None
+        if quality_audit_obj is not None:
+            quality_audit_dict = quality_audit_obj.model_dump()
+            if "quality_level" in row.keys() and row["quality_level"]:
+                quality_audit_dict["quality_level"] = row["quality_level"]
+
         history = [{"role": r["role"], "content": r["content"]} for r in hist_rows]
-        reply_text, used_vision = await self.llm_service.chat_with_item(
+        reply_text, used_vision = await _call_with_optional_kwargs(
+            self.llm_service.chat_with_item,
             item_context_text=item_context_text,
             history=history,
             user_message=question,
             images=attachments,
             item_id=item_id,
+            quality_audit=quality_audit_dict,
         )
 
         user_id = new_id()
@@ -1036,6 +1767,7 @@ class ItemService:
         asst_ts = utc_now_iso()
 
         async with self.db.connect() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
             await conn.execute(
                 """
                 INSERT INTO item_chats (id, item_id, role, content, created_at)
@@ -1051,6 +1783,7 @@ class ItemService:
                 (asst_id, item_id, reply_text, asst_ts),
             )
             await conn.commit()
+        self.db.bump_version()
 
         return ItemChatResponse(
             user_message=ItemChatMessage(
@@ -1062,7 +1795,12 @@ class ItemService:
             used_vision=used_vision,
         )
 
-    async def _hydrate_cited_items(self, item_ids: list[str]) -> list[KbCitedItem]:
+    async def _hydrate_cited_items(
+        self,
+        item_ids: list[str],
+        *,
+        preserve_deleted: bool = True,
+    ) -> list[KbCitedItem]:
         if not item_ids:
             return []
         placeholders = ",".join("?" for _ in item_ids)
@@ -1082,6 +1820,15 @@ class ItemService:
                         title=r["parsed_title"] or "未命名情报",
                         source_type=r["source_type"],
                         category=r["category"] or "未分类",
+                    )
+                )
+            elif preserve_deleted:
+                cited.append(
+                    KbCitedItem(
+                        id="",
+                        title="（该收藏已删除）",
+                        source_type="text",
+                        category="已删除",
                     )
                 )
         return cited
@@ -1157,6 +1904,29 @@ class ItemService:
 
         q_scope = None if include_quarantined else "trusted"
 
+        # Load latest 20 KB messages first so short follow-ups carry prior user context during retrieval
+        async with self.db.connect() as conn:
+            hist_cur = await conn.execute(
+                "SELECT role, content FROM kb_chats ORDER BY created_at DESC, id DESC LIMIT 20"
+            )
+            history = [
+                {"role": r["role"], "content": r["content"]}
+                for r in reversed(await hist_cur.fetchall())
+            ]
+
+        retrieval_query = question
+        if len(question) <= 24 and history:
+            prev_user = next(
+                (
+                    h["content"].strip()
+                    for h in reversed(history)
+                    if h.get("role") == "user" and h.get("content", "").strip()
+                ),
+                "",
+            )
+            if prev_user and prev_user != question:
+                retrieval_query = f"{prev_user[:120]} {question}"
+
         # Step 1: Retrieve top relevant items (if scoped collection has <=6 items, include all directly;
         # if empty, skip global search; otherwise run collection-aware semantic_search directly!)
         selected_ids: list[str] = []
@@ -1177,7 +1947,7 @@ class ItemService:
 
         if not selected_ids and not collection_is_empty:
             sem = await self.semantic_search(
-                q=question,
+                q=retrieval_query,
                 source_type=source_type,
                 is_archived=None,
                 collection_id=collection_id,
@@ -1216,7 +1986,9 @@ class ItemService:
                         summary_txt = summary_to_search_text(sobj)
                     except Exception:
                         pass
-                audit_obj = _parse_quality_audit(r["quality_audit_json"] if "quality_audit_json" in r.keys() else None)
+                audit_obj = _parse_quality_audit(
+                    r["quality_audit_json"] if "quality_audit_json" in r.keys() else None
+                )
                 context_items.append(
                     {
                         "id": r["id"],
@@ -1238,11 +2010,6 @@ class ItemService:
                         category=r["category"] or "未分类",
                     )
                 )
-
-        # Load the LATEST 20 KB messages (DESC LIMIT 20) in chronological order!
-        async with self.db.connect() as conn:
-            hist_cur = await conn.execute("SELECT role, content FROM kb_chats ORDER BY created_at DESC, id DESC LIMIT 20")
-            history = [{"role": r["role"], "content": r["content"]} for r in reversed(await hist_cur.fetchall())]
 
         reply_text = await self.llm_service.chat_with_kb(
             question=question,
@@ -1289,19 +2056,24 @@ class ItemService:
         if payload.is_archived is not None:
             updates.append("is_archived = ?")
             params.append(1 if payload.is_archived else 0)
+        clean_title: str | None = None
         if payload.parsed_title is not None:
-            clean_title = payload.parsed_title.strip()
-            if clean_title:
+            ct = payload.parsed_title.strip()
+            if ct:
+                clean_title = ct
                 updates.append("parsed_title = ?")
                 params.append(clean_title)
         if payload.user_note is not None:
             updates.append("user_note = ?")
             params.append(payload.user_note.strip())
+        clean_cat: str | None = None
         if payload.category is not None:
+            clean_cat = payload.category.strip() or "未分类"
             updates.append("category = ?")
-            params.append(payload.category.strip() or "未分类")
+            params.append(clean_cat)
+        clean_tags: list[str] | None = None
         if payload.tags is not None:
-            clean_tags: list[str] = []
+            clean_tags = []
             seen_t: set[str] = set()
             for t in payload.tags:
                 ts = str(t).strip().lstrip("#")[:32]
@@ -1333,38 +2105,108 @@ class ItemService:
             params.append(utc_now_iso())
             params.append(item_id)
             needs_fts_sync = any(
-                x is not None for x in (payload.parsed_title, payload.user_note, payload.category, payload.tags)
+                x is not None for x in (clean_title, payload.user_note, payload.category, payload.tags)
             )
             needs_entity_sync = any(x is not None for x in (payload.category, payload.tags))
-            async with self.db.connect() as conn:
-                cur = await conn.execute(
-                    f"UPDATE items SET {', '.join(updates)} WHERE id = ?",
-                    params,
-                )
-                if cur.rowcount == 0:
-                    await conn.commit()
-                    return None
-                if payload.quality_level in ("low", "caution"):
-                    await conn.execute(
-                        "DELETE FROM todos WHERE item_id = ? AND is_completed = 0 AND is_manual = 0",
-                        (item_id,),
-                    )
-                if needs_fts_sync:
-                    row_cur = await conn.execute(
-                        "SELECT parsed_title, summary_tldr, raw_text, summary_blocks_json, user_note, category, tags_json FROM items WHERE id = ?",
-                        (item_id,),
-                    )
-                    row = await row_cur.fetchone()
-                    if row:
-                        tags_list = _item_tags(row["tags_json"])
-                        await self.db.sync_item_fts(
+            fts_select_sql = (
+                "SELECT rowid, parsed_title, summary_tldr, raw_text, summary_blocks_json, "
+                "user_note, category, tags_json, updated_at FROM items WHERE id = ?"
+            )
+            if needs_fts_sync:
+                # Pre-tokenize FTS off-thread OUTSIDE BEGIN IMMEDIATE, verifying CAS inside the lock.
+                for attempt in range(5):
+                    async with self.db.connect() as conn:
+                        pre_cur = await conn.execute(fts_select_sql, (item_id,))
+                        pre_row = await pre_cur.fetchone()
+                        if not pre_row:
+                            return None
+                        eff_title = (
+                            clean_title if clean_title is not None else (pre_row["parsed_title"] or "")
+                        )
+                        eff_note = (
+                            payload.user_note.strip()
+                            if payload.user_note is not None
+                            else pre_row["user_note"]
+                        )
+                        eff_cat = (
+                            clean_cat if clean_cat is not None else (pre_row["category"] or "")
+                        )
+                        eff_tags = (
+                            clean_tags
+                            if clean_tags is not None
+                            else _item_tags(pre_row["tags_json"])
+                        )
+                        title_seg, summary_seg, tags_seg = await self.db.prepare_fts_segments(
+                            eff_title,
+                            _item_search_text(pre_row, eff_note),
+                            " ".join([eff_cat, *eff_tags]),
+                        )
+                        await conn.execute("BEGIN IMMEDIATE")
+                        chk_cur = await conn.execute(fts_select_sql, (item_id,))
+                        chk_row = await chk_cur.fetchone()
+                        if not chk_row:
+                            await conn.rollback()
+                            return None
+                        if tuple(chk_row) != tuple(pre_row) and attempt < 4:
+                            await conn.rollback()
+                            continue
+                        if tuple(chk_row) != tuple(pre_row):
+                            eff_title = (
+                                clean_title if clean_title is not None else (chk_row["parsed_title"] or "")
+                            )
+                            eff_note = (
+                                payload.user_note.strip()
+                                if payload.user_note is not None
+                                else chk_row["user_note"]
+                            )
+                            eff_cat = (
+                                clean_cat if clean_cat is not None else (chk_row["category"] or "")
+                            )
+                            eff_tags = (
+                                clean_tags
+                                if clean_tags is not None
+                                else _item_tags(chk_row["tags_json"])
+                            )
+                            title_seg, summary_seg, tags_seg = await self.db.prepare_fts_segments(
+                                eff_title,
+                                _item_search_text(chk_row, eff_note),
+                                " ".join([eff_cat, *eff_tags]),
+                            )
+                        await conn.execute(
+                            f"UPDATE items SET {', '.join(updates)} WHERE id = ?",
+                            params,
+                        )
+                        if payload.quality_level in ("low", "caution"):
+                            await conn.execute(
+                                "DELETE FROM todos WHERE item_id = ? AND is_completed = 0 AND is_manual = 0",
+                                (item_id,),
+                            )
+                        await self.db.write_item_fts(
                             conn,
                             item_id=item_id,
-                            title=row["parsed_title"] or "",
-                            summary_text=_item_search_text(row, row["user_note"]),
-                            tags_text=" ".join([row["category"] or "", *tags_list]),
+                            title_seg=title_seg,
+                            summary_seg=summary_seg,
+                            tags_seg=tags_seg,
+                            item_rowid=int(chk_row["rowid"]),
                         )
-                await conn.commit()
+                        await conn.commit()
+                        break
+            else:
+                async with self.db.connect() as conn:
+                    await conn.execute("BEGIN IMMEDIATE")
+                    cur = await conn.execute(
+                        f"UPDATE items SET {', '.join(updates)} WHERE id = ?",
+                        params,
+                    )
+                    if cur.rowcount == 0:
+                        await conn.rollback()
+                        return None
+                    if payload.quality_level in ("low", "caution"):
+                        await conn.execute(
+                            "DELETE FROM todos WHERE item_id = ? AND is_completed = 0 AND is_manual = 0",
+                            (item_id,),
+                        )
+                    await conn.commit()
 
             if needs_entity_sync and self._entity_sync_hook is not None:
                 try:
@@ -1544,6 +2386,7 @@ class ItemService:
         self.db.bump_version()
         return await self.get_detail(item_id)
 
+    @cached_read(16, http_route="get_item_snapshot")
     async def get_snapshot(self, item_id: str) -> dict[str, Any] | None:
         async with self.db.connect() as conn:
             cur = await conn.execute("SELECT * FROM items WHERE id = ?", (item_id,))
@@ -1783,10 +2626,30 @@ class ItemService:
         ph = ",".join("?" for _ in ids)
 
         if req.action == "delete":
-            affected = 0
-            for iid in ids:
-                if await self.delete_item(iid):
-                    affected += 1
+            rel_paths: set[str] = set()
+            async with self.db.connect() as conn:
+                await conn.execute("BEGIN IMMEDIATE")
+                rows = await conn.execute_fetchall(
+                    f"SELECT id, media_path, thumb_path, parsed_meta_json FROM items WHERE id IN ({ph})",
+                    ids,
+                )
+                found_ids = [r["id"] for r in rows]
+                for r in rows:
+                    rel_paths.update(_extract_item_media_paths(r))
+                if found_ids:
+                    fph = ",".join("?" for _ in found_ids)
+                    cur = await conn.execute(f"DELETE FROM items WHERE id IN ({fph})", found_ids)
+                    affected = int(cur.rowcount or 0)
+                    await conn.commit()
+                else:
+                    affected = 0
+                    await conn.rollback()
+            if affected > 0:
+                self.db.bump_version()
+            if rel_paths:
+                await asyncio.to_thread(
+                    _unlink_media_paths_sync, self.settings.media_path, rel_paths, logger
+                )
             return BatchItemsResponse(action=req.action, affected=affected, total_requested=len(ids))
 
         affected = 0
@@ -1868,44 +2731,23 @@ class ItemService:
 
     async def delete_item(self, item_id: str) -> bool:
         async with self.db.connect() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
             cur = await conn.execute(
                 "SELECT media_path, thumb_path, parsed_meta_json FROM items WHERE id = ?", (item_id,)
             )
             row = await cur.fetchone()
             if not row:
+                await conn.rollback()
                 return False
             await conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
             await conn.commit()
         self.db.bump_version()
 
-        rel_paths: set[str] = set()
-        for rel in (row["media_path"], row["thumb_path"]):
-            if rel:
-                rel_paths.add(str(rel))
-        try:
-            meta = json.loads(row["parsed_meta_json"] or "{}")
-            if isinstance(meta, dict) and meta.get("snapshot_path"):
-                rel_paths.add(str(meta["snapshot_path"]))
-            for g in (meta.get("gallery") or []) if isinstance(meta, dict) else []:
-                if isinstance(g, dict) and g.get("path"):
-                    rel_paths.add(str(g["path"]))
-                elif isinstance(g, str) and g:
-                    rel_paths.add(g)
-        except Exception:
-            pass
-
+        rel_paths = _extract_item_media_paths(row)
         if rel_paths:
-            media_root = self.settings.media_path
-            def _unlink_many() -> None:
-                for rel in rel_paths:
-                    try:
-                        p: Path = (media_root / rel).resolve()
-                        if p.is_relative_to(media_root) and p.is_file():
-                            p.unlink()
-                    except Exception as exc:
-                        logger.warning("Failed to delete media file %s: %s", rel, exc)
-
-            await asyncio.to_thread(_unlink_many)
+            await asyncio.to_thread(
+                _unlink_media_paths_sync, self.settings.media_path, rel_paths, logger
+            )
         return True
 
     async def export_markdown(self, item_id: str) -> str | None:

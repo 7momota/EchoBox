@@ -286,6 +286,37 @@ def _is_blank_tile(tile: Image.Image) -> bool:
     return stat.mean[0] < 4.0 and stat.stddev[0] < 3.0
 
 
+def _crop_tile(
+    sprite_rgb: Image.Image,
+    row: int,
+    col: int,
+    tile_w: int,
+    tile_h: int,
+) -> Image.Image:
+    x0, y0 = col * tile_w, row * tile_h
+    return sprite_rgb.crop((x0, y0, x0 + tile_w, y0 + tile_h))
+
+
+def _find_last_non_blank_in_sheet(
+    sprite_rgb: Image.Image,
+    sheet_slots: list[tuple[int, int, int, int, int, int | None]],
+    upper_pos: int,
+) -> int:
+    """Binary search the last non-blank tile position within a single sprite sheet."""
+    lo, hi = 0, upper_pos
+    best = -1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        _, row, col, tile_w, tile_h, _ = sheet_slots[mid]
+        tile = _crop_tile(sprite_rgb, row, col, tile_w, tile_h)
+        if _is_blank_tile(tile):
+            hi = mid - 1
+        else:
+            best = mid
+            lo = mid + 1
+    return best
+
+
 def compose_videoshot_sheets(
     sheet_bytes_list: list[bytes],
     img_x_len: int,
@@ -302,49 +333,128 @@ def compose_videoshot_sheets(
         return [], []
 
     per_sheet_cap = img_x_len * img_y_len
-    all_tiles: list[tuple[Image.Image, int | None]] = []
+    # Pass 1: header-only metadata inspection (zero pixel decoding) to build lightweight slot map
+    # Tuple: (sheet_idx, row, col, tile_w, tile_h, timestamp)
+    slots: list[tuple[int, int, int, int, int, int | None]] = []
+    sheet_slot_ranges: dict[int, tuple[int, int]] = {}
 
     for sheet_idx, raw in enumerate(sheet_bytes_list):
         try:
             with Image.open(io.BytesIO(raw)) as sprite:
-                sprite_rgb = sprite.convert("RGB")
-                sw, sh = sprite_rgb.size
-                tile_w = img_x_size if img_x_size > 0 and img_x_size * img_x_len <= sw + 4 else sw // img_x_len
-                tile_h = img_y_size if img_y_size > 0 and img_y_size * img_y_len <= sh + 4 else sh // img_y_len
-                if tile_w < 60 or tile_h < 40:
-                    continue
-                for row in range(img_y_len):
-                    for col in range(img_x_len):
-                        global_idx = sheet_idx * per_sheet_cap + row * img_x_len + col
-                        if timestamps and global_idx >= len(timestamps):
-                            break
-                        x0, y0 = col * tile_w, row * tile_h
-                        if x0 + tile_w > sw or y0 + tile_h > sh:
-                            continue
-                        tile = sprite_rgb.crop((x0, y0, x0 + tile_w, y0 + tile_h))
-                        if _is_blank_tile(tile):
-                            continue
-                        ts = timestamps[global_idx] if timestamps and global_idx < len(timestamps) else None
-                        all_tiles.append((tile, ts))
+                sw, sh = sprite.size
         except Exception as exc:
-            logger.debug("Failed to slice videoshot sprite %d: %s", sheet_idx, exc)
+            logger.debug("Failed to inspect videoshot sprite %d header: %s", sheet_idx, exc)
+            continue
 
-    if not all_tiles:
+        tile_w = img_x_size if img_x_size > 0 and img_x_size * img_x_len <= sw + 4 else sw // img_x_len
+        tile_h = img_y_size if img_y_size > 0 and img_y_size * img_y_len <= sh + 4 else sh // img_y_len
+        if tile_w < 60 or tile_h < 40:
+            continue
+
+        start_pos = len(slots)
+        reached_ts_end = False
+        for row in range(img_y_len):
+            for col in range(img_x_len):
+                global_idx = sheet_idx * per_sheet_cap + row * img_x_len + col
+                if timestamps and global_idx >= len(timestamps):
+                    reached_ts_end = True
+                    break
+                x0, y0 = col * tile_w, row * tile_h
+                if x0 + tile_w > sw or y0 + tile_h > sh:
+                    continue
+                ts = timestamps[global_idx] if timestamps and global_idx < len(timestamps) else None
+                slots.append((sheet_idx, row, col, tile_w, tile_h, ts))
+            if reached_ts_end:
+                break
+        if len(slots) > start_pos:
+            sheet_slot_ranges[sheet_idx] = (start_pos, len(slots))
+
+    if not slots:
         return [], []
 
     # Use 2x2 grid for HD 480x270 tiles (960x540 final), 3x2 for smaller tiles
-    sample_w, sample_h = all_tiles[0][0].size
+    sample_w, sample_h = slots[0][3], slots[0][4]
     cols = 2 if sample_w >= 300 else 3
     rows = 2
     per_grid = cols * rows
-    target_grids = min(max_sheets, max(1, (len(all_tiles) + per_grid - 1) // per_grid))
-    target_frames = min(len(all_tiles), target_grids * per_grid)
+    target_grids = min(max_sheets, max(1, (len(slots) + per_grid - 1) // per_grid))
+    target_frames = min(len(slots), target_grids * per_grid)
 
-    if target_frames == len(all_tiles):
-        picked = all_tiles
+    # Pass 2: sample ONLY the 12-18 target indices BEFORE cropping / grayscale / ImageStat
+    if target_frames == len(slots):
+        initial_idxs = list(range(len(slots)))
     else:
-        step = (len(all_tiles) - 1) / max(1, target_frames - 1)
-        picked = [all_tiles[round(i * step)] for i in range(target_frames)]
+        step = (len(slots) - 1) / max(1, target_frames - 1)
+        initial_idxs = list(dict.fromkeys(round(i * step) for i in range(target_frames)))
+
+    by_sheet: dict[int, list[int]] = {}
+    for pos in initial_idxs:
+        s_idx = slots[pos][0]
+        by_sheet.setdefault(s_idx, []).append(pos)
+
+    picked_map: dict[int, tuple[Image.Image, int | None]] = {}
+    effective_max_pos = len(slots) - 1
+    had_blank = False
+
+    for sheet_idx, positions in by_sheet.items():
+        try:
+            with Image.open(io.BytesIO(sheet_bytes_list[sheet_idx])) as sprite:
+                sprite_rgb = sprite.convert("RGB")
+                first_blank_local: int | None = None
+                s_start, s_end = sheet_slot_ranges[sheet_idx]
+                for pos in positions:
+                    _, row, col, tile_w, tile_h, ts = slots[pos]
+                    tile = _crop_tile(sprite_rgb, row, col, tile_w, tile_h)
+                    if _is_blank_tile(tile):
+                        had_blank = True
+                        local_pos = pos - s_start
+                        if first_blank_local is None or local_pos < first_blank_local:
+                            first_blank_local = local_pos
+                        continue
+                    picked_map[pos] = (tile, ts)
+
+                # If trailing blank tiles were encountered in the last sheet, binary-search last valid slot
+                if first_blank_local is not None and s_end == len(slots):
+                    last_local = _find_last_non_blank_in_sheet(
+                        sprite_rgb,
+                        slots[s_start:s_end],
+                        max(0, first_blank_local - 1),
+                    )
+                    effective_max_pos = (s_start + last_local) if last_local >= 0 else max(-1, s_start - 1)
+        except Exception as exc:
+            logger.debug("Failed to slice videoshot sprite %d: %s", sheet_idx, exc)
+
+    # If blank trailing slots reduced our count, top up evenly from remaining valid range
+    if had_blank and len(picked_map) < target_frames and effective_max_pos >= 0:
+        valid_total = effective_max_pos + 1
+        desired_total = min(target_frames, valid_total)
+        if len(picked_map) < desired_total:
+            if desired_total == valid_total:
+                refill_all = list(range(valid_total))
+            else:
+                step = (valid_total - 1) / max(1, desired_total - 1)
+                refill_all = list(dict.fromkeys(round(i * step) for i in range(desired_total)))
+            extra_by_sheet: dict[int, list[int]] = {}
+            for pos in refill_all:
+                if pos not in picked_map:
+                    extra_by_sheet.setdefault(slots[pos][0], []).append(pos)
+            for sheet_idx, positions in extra_by_sheet.items():
+                try:
+                    with Image.open(io.BytesIO(sheet_bytes_list[sheet_idx])) as sprite:
+                        sprite_rgb = sprite.convert("RGB")
+                        for pos in positions:
+                            _, row, col, tile_w, tile_h, ts = slots[pos]
+                            tile = _crop_tile(sprite_rgb, row, col, tile_w, tile_h)
+                            if not _is_blank_tile(tile):
+                                picked_map[pos] = (tile, ts)
+                except Exception as exc:
+                    logger.debug("Failed to refill videoshot sprite %d: %s", sheet_idx, exc)
+
+    if not picked_map:
+        return [], []
+
+    picked = [picked_map[pos] for pos in sorted(picked_map.keys())[:target_frames]]
+    sample_w, sample_h = picked[0][0].size
 
     now = datetime.now(timezone.utc)
     subdir = f"{now.year:04d}/{now.month:02d}"
@@ -367,7 +477,7 @@ def compose_videoshot_sheets(
         # Keep long edge <= 1280px for token efficiency while preserving crisp text readability
         canvas.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
-        canvas.save(buf, format="WEBP", quality=82, method=4)
+        canvas.save(buf, format="WEBP", quality=82, method=2)
         webp_bytes = buf.getvalue()
         w, h = canvas.size
 
@@ -465,7 +575,10 @@ class BilibiliParser(BaseParser):
 
         bili_headers = self._build_bili_headers(cookies_dict)
         page_num = extract_page_number(final_url or url)
-        view = await self._fetch_view(client, bvid, bili_headers=bili_headers)
+        view, wbi_keys = await asyncio.gather(
+            self._fetch_view(client, bvid, bili_headers=bili_headers),
+            self._fetch_wbi_keys(client, bili_headers=bili_headers, cookie_hash=cookie_hash),
+        )
         if not view:
             return ParsedContent(
                 source_type=self.source_type,
@@ -496,8 +609,6 @@ class BilibiliParser(BaseParser):
                     duration = int(selected_page["duration"])
                 if len(pages) > 1:
                     part_title = str(selected_page.get("part") or "").strip()
-
-        wbi_keys = await self._fetch_wbi_keys(client, bili_headers=bili_headers, cookie_hash=cookie_hash)
 
         # 2. Fetch independent metadata & visual assets concurrently (subtitles, AI conclusion, comments, tags, cover, keyframes)
         async def _empty_str() -> str:
@@ -1037,7 +1148,7 @@ class BilibiliParser(BaseParser):
             img = normalize_pil_mode(img)
             img.thumbnail((THUMB_LONG_EDGE, THUMB_LONG_EDGE), Image.Resampling.LANCZOS)
             buf = io.BytesIO()
-            img.save(buf, format="WEBP", quality=80, method=4)
+            img.save(buf, format="WEBP", quality=80, method=1)
             thumb_bytes = buf.getvalue()
         now = datetime.now(timezone.utc)
         rel_thumb = f"{now.year:04d}/{now.month:02d}/{item_id}_thumb.webp"

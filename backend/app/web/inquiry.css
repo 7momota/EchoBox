@@ -65,6 +65,7 @@
 #iqBody .iq-choices {margin-top:12px}
 #iqBody .iq-choices .btn {flex:1;min-width:0;box-shadow:none;padding:6px 8px;background:var(--surface);border:1px solid transparent}
 #iqBody .iq-choices .btn[aria-pressed="true"] {border-color:currentColor}
+.iq-card.iq-pending-save {opacity:.76;transition:opacity .15s}
 #iqBody .iq-choices .iq-text {background:transparent;color:var(--muted);font-size:13px}
 #iqBody .iq-choices .iq-support {color:var(--iq-pos)}
 #iqBody .iq-choices .iq-against {color:var(--iq-neg)}
@@ -110,7 +111,7 @@
 @media (max-width:375px), (min-width:821px) and (max-width:960px) {
   #studyHero .study-actions .btn {font-size:12px;padding-inline:9px;gap:4px}
   #btnInquiries svg,#btnStudyHistory svg {display:none}
-  #iqBody .iq-choices .btn {font-size:13px;padding:5px 3px}
+  #iqBody .iq-choices .btn {font-size:13px;padding:6px 4px;min-height:38px}
   #iqBody .iq-tabs .btn {font-size:13px}
   #iqBody .iq-tally span {font-size:12px;padding:4px 8px}
   #iqBody .iq-intro h2 {font-size:20px}

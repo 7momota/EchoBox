@@ -68,6 +68,7 @@ _TRACKING_PREFIXES = ("utm_", "spm_", "share_", "wx_", "xhs_")
 
 _BVID_RE = re.compile(r"(BV[0-9A-Za-z]{10})")
 _HEYBOX_PATH_RE = re.compile(r"/app/bbs/link/([0-9A-Za-z]+)", re.IGNORECASE)
+_HEYBOX_ID_RE = re.compile(r"^[0-9A-Za-z]+$")
 _YT_ID_RE = re.compile(r"^[0-9A-Za-z_-]{11}$")
 _X_STATUS_RE = re.compile(r"^/([^/]+)/status/(\d+)", re.IGNORECASE)
 _XHS_NOTE_RE = re.compile(r"/(?:explore|discovery/item|notes)/([0-9a-fA-F]{16,32})")
@@ -75,6 +76,7 @@ _ZHIHU_ANS_RE = re.compile(r"^/question/(\d+)/answer/(\d+)")
 _ZHIHU_P_RE = re.compile(r"^/p/(\d+)")
 _DOUYIN_PATH_RE = re.compile(r"/(?:share/)?(video|note|slides)/(\d{15,22})", re.IGNORECASE)
 _DOUYIN_ID_RE = re.compile(r"^\d{15,22}$")
+_MULTI_SLASH_RE = re.compile(r"/{2,}")
 
 
 def _is_tracking_param(key: str, host: str) -> bool:
@@ -117,20 +119,20 @@ def normalize_url(raw_url: str | None) -> str | None:
     if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
         port = None
     path = parsed.path or "/"
-    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+    qsl = urllib.parse.parse_qsl(parsed.query, keep_blank_values=False) if parsed.query else []
 
     # 1. HeyBox canonicalization
     if host == "xiaoheihe.cn" or host.endswith(".xiaoheihe.cn") or host == "heybox.cn" or host.endswith(".heybox.cn"):
         link_id = None
-        for k, vals in qs.items():
-            if k.lower() in ("link_id", "linkid") and vals:
-                link_id = vals[0].strip()
+        for k, val in qsl:
+            if k.lower() in ("link_id", "linkid"):
+                link_id = val.strip()
                 break
         if not link_id:
             m = _HEYBOX_PATH_RE.search(path)
             if m:
                 link_id = m.group(1)
-        if link_id and re.fullmatch(r"[0-9A-Za-z]+", link_id):
+        if link_id and _HEYBOX_ID_RE.fullmatch(link_id):
             return f"https://www.xiaoheihe.cn/app/bbs/link/{link_id}"
 
     # 2. Bilibili canonicalization (keep ?p=N only when N > 1)
@@ -138,7 +140,7 @@ def normalize_url(raw_url: str | None) -> str | None:
         m = _BVID_RE.search(path)
         if m:
             bvid = m.group(1)
-            p_raw = (qs.get("p") or ["1"])[0].strip()
+            p_raw = next((val.strip() for k, val in qsl if k == "p"), "1")
             if p_raw.isdigit() and int(p_raw) > 1:
                 return f"https://www.bilibili.com/video/{bvid}?p={int(p_raw)}"
             return f"https://www.bilibili.com/video/{bvid}"
@@ -152,7 +154,7 @@ def normalize_url(raw_url: str | None) -> str | None:
                 vid = seg
         else:
             if path.startswith("/watch"):
-                v = (qs.get("v") or [""])[0].strip()
+                v = next((val.strip() for k, val in qsl if k == "v"), "")
                 if _YT_ID_RE.fullmatch(v):
                     vid = v
             else:
@@ -199,26 +201,21 @@ def normalize_url(raw_url: str | None) -> str | None:
             sub = "note" if kind in ("note", "slides") else "video"
             return f"https://www.douyin.com/{sub}/{m.group(2)}"
         for qk in ("modal_id", "aweme_id"):
-            vals = qs.get(qk)
-            if vals:
-                cand = vals[0].strip()
-                if _DOUYIN_ID_RE.fullmatch(cand):
-                    sub = "note" if ("/note" in path.lower() or "/slides" in path.lower()) else "video"
-                    return f"https://www.douyin.com/{sub}/{cand}"
+            cand = next((val.strip() for k, val in qsl if k == qk), "")
+            if cand and _DOUYIN_ID_RE.fullmatch(cand):
+                sub = "note" if ("/note" in path.lower() or "/slides" in path.lower()) else "video"
+                return f"https://www.douyin.com/{sub}/{cand}"
         if host == "v.douyin.com":
             seg = path.strip("/").split("/")[0] if path.strip("/") else ""
             if seg:
                 return f"https://v.douyin.com/{seg}"
 
     # Generic cleanup: strip tracking query params, drop fragment, normalize trailing slash
-    kept_pairs: list[tuple[str, str]] = []
-    for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False):
-        if not _is_tracking_param(k, host):
-            kept_pairs.append((k, v))
+    kept_pairs = [(k, v) for k, v in qsl if not _is_tracking_param(k, host)]
     kept_pairs.sort(key=lambda kv: (kv[0].lower(), kv[1]))
-    clean_query = urllib.parse.urlencode(kept_pairs)
+    clean_query = urllib.parse.urlencode(kept_pairs) if kept_pairs else ""
 
-    clean_path = re.sub(r"/{2,}", "/", path)
+    clean_path = _MULTI_SLASH_RE.sub("/", path)
     if len(clean_path) > 1:
         clean_path = clean_path.rstrip("/")
 

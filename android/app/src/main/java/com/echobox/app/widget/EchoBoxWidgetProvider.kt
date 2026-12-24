@@ -33,7 +33,7 @@ class EchoBoxWidgetProvider : AppWidgetProvider() {
                 val todoId = intent.getStringExtra(EXTRA_TODO_ID).orEmpty()
                 val itemId = intent.getStringExtra(EXTRA_ITEM_ID).orEmpty()
                 val mode = intent.getStringExtra(EXTRA_CLICK_MODE).orEmpty()
-                val store = ServerConfigStore(context)
+                val store = ServerConfigStore.getInstance(context)
                 val profile = store.getActiveServer()
                 if (!store.storageAvailable || store.biometricLockEnabled || profile.accessToken.isBlank() ||
                     intent.getStringExtra(EXTRA_SERVER_ID) != profile.id) {
@@ -105,7 +105,7 @@ class EchoBoxWidgetProvider : AppWidgetProvider() {
 
         private fun updateWidgetView(context: Context, mgr: AppWidgetManager, widgetId: Int) {
             val rv = RemoteViews(context.packageName, R.layout.appwidget_echobox)
-            if (ServerConfigStore(context).biometricLockEnabled) {
+            if (ServerConfigStore.getInstance(context).biometricLockEnabled) {
                 rv.setTextViewText(R.id.widgetEmptyView, "已锁定，打开 EchoBox 查看待办")
             }
 

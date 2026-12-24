@@ -6,11 +6,16 @@ import hmac
 import secrets
 import time
 from collections import OrderedDict
+from typing import Any
 
 from fastapi import HTTPException, Request
 
 from app.core.config import Settings
 from app.core.db import Database
+
+# Throttle last_seen DB writes to 10 minutes so paired-device polling does not
+# bump SQLite PRAGMA data_version and invalidate response caches every minute.
+_DEVICE_LAST_SEEN_INTERVAL = 600
 
 
 def _digest(settings: Settings, token: str) -> str:
@@ -39,7 +44,7 @@ async def device_active(request: Request, device_id: str, token: str | None = No
     key = (stamp, device_id, expected)
     cache = c.db.device_cache
     now = int(time.time())
-    if stamp is not None and key in cache and cache[key] > now - 60:
+    if stamp is not None and key in cache and cache[key] > now - _DEVICE_LAST_SEEN_INTERVAL:
         cache.move_to_end(key)
         request.state.device_id = device_id
         return True
@@ -49,9 +54,11 @@ async def device_active(request: Request, device_id: str, token: str | None = No
         )).fetchone()
         if not row or (expected is not None and not hmac.compare_digest(row["digest"], expected)):
             return False
-        if row["last_seen"] <= now - 60:
-            await conn.execute("UPDATE paired_devices SET last_seen=? WHERE id=? AND last_seen<=?",
-                               (now, device_id, now - 60))
+        if row["last_seen"] <= now - _DEVICE_LAST_SEEN_INTERVAL:
+            await conn.execute(
+                "UPDATE paired_devices SET last_seen=? WHERE id=? AND last_seen<=?",
+                (now, device_id, now - _DEVICE_LAST_SEEN_INTERVAL),
+            )
             await conn.commit()
         elif stamp is not None and stamp == c.db.read_stamp_sync():
             cache[key] = row["last_seen"]
@@ -61,12 +68,12 @@ async def device_active(request: Request, device_id: str, token: str | None = No
     return True
 
 
-def rate_limit(request: Request, group: str, key: str, limit: int) -> None:
-    """Bounded per-process token buckets. Never parse client-supplied forwarding headers."""
-    state = request.app.state
-    if not hasattr(state, "rate_buckets"):
-        state.rate_buckets = OrderedDict()
-    buckets: OrderedDict[tuple[str, str], tuple[float, float]] = state.rate_buckets
+def rate_limit_state(state: Any, group: str, key: str, limit: int) -> None:
+    """Bounded per-process token buckets operating directly on app.state."""
+    buckets: OrderedDict[tuple[str, str], tuple[float, float]] | None = getattr(state, "rate_buckets", None)
+    if buckets is None:
+        buckets = OrderedDict()
+        state.rate_buckets = buckets
     now = time.monotonic()
     bucket = (group, key)
     count, last = buckets.pop(bucket, (float(limit), now))
@@ -75,4 +82,11 @@ def rate_limit(request: Request, group: str, key: str, limit: int) -> None:
         buckets.popitem(last=False)
     buckets[bucket] = (remaining - 1 if remaining >= 1 else remaining, now)
     if remaining < 1:
-        raise HTTPException(429, "请求过于频繁，请稍后再试", headers={"Retry-After": str(int(60 / limit) + 1)})
+        raise HTTPException(
+            429, "请求过于频繁，请稍后再试", headers={"Retry-After": str(int(60 / limit) + 1)}
+        )
+
+
+def rate_limit(request: Request, group: str, key: str, limit: int) -> None:
+    """Bounded per-process token buckets. Never parse client-supplied forwarding headers."""
+    rate_limit_state(request.app.state, group, key, limit)

@@ -9,11 +9,17 @@ import android.util.Base64
 import android.webkit.JavascriptInterface
 import android.widget.Toast
 import com.echobox.app.BuildConfig
+import com.echobox.app.EchoBoxApp
 import com.echobox.app.MainActivity
 import com.echobox.app.data.OfflineQueueEntry
 import com.echobox.app.data.ServerConfigStore
+import com.echobox.app.data.ShareUploadCoordinator
 import com.echobox.app.widget.EchoBoxWidgetProvider
 import com.echobox.app.worker.OfflineSyncWorker
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.util.UUID
 
@@ -21,6 +27,11 @@ class EchoBoxJsBridge(
     private val activity: MainActivity,
     private val store: ServerConfigStore,
 ) {
+
+    private val fallbackScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
+
+    private val ioScope: CoroutineScope
+        get() = (activity.applicationContext as? EchoBoxApp)?.appScope ?: fallbackScope
 
     @JavascriptInterface
     fun isNative(): Boolean = true
@@ -53,12 +64,14 @@ class EchoBoxJsBridge(
     @JavascriptInterface
     fun downloadBase64File(base64Data: String, filename: String, mimeType: String) {
         if (!activity.canUseNativeBridge()) return
-        try {
-            if (base64Data.length > 32 * 1024 * 1024) return
-            val bytes = Base64.decode(base64Data, Base64.DEFAULT)
-            activity.saveBytesToDownloads(bytes, filename, mimeType)
-        } catch (_: Exception) {
-            showNativeToast("保存文件失败")
+        if (base64Data.length > 32 * 1024 * 1024) return
+        ioScope.launch {
+            try {
+                val bytes = Base64.decode(base64Data, Base64.DEFAULT)
+                activity.saveBytesToDownloads(bytes, filename, mimeType)
+            } catch (_: Exception) {
+                showNativeToast("保存文件失败")
+            }
         }
     }
 
@@ -122,13 +135,19 @@ class EchoBoxJsBridge(
     @JavascriptInterface
     fun dismissClipboardLink(url: String) {
         if (!activity.canUseNativeBridge()) return
-        if (url.isNotBlank()) store.lastSeenClipboardUrl = url.trim()
+        val clean = url.trim()
+        if (clean.isNotBlank()) {
+            ioScope.launch { store.lastSeenClipboardUrl = clean }
+        }
     }
 
     @JavascriptInterface
     fun cacheOfflineSnapshot(key: String, jsonData: String) {
         if (!activity.canUseNativeBridge()) return
-        store.saveOfflineSnapshot(key, jsonData)
+        val owner = store.getActiveServer()
+        ioScope.launch {
+            store.saveOfflineSnapshot(key, jsonData, owner)
+        }
     }
 
     @JavascriptInterface
@@ -140,23 +159,31 @@ class EchoBoxJsBridge(
     @JavascriptInterface
     fun queueOfflineIngest(payloadJson: String) {
         if (!activity.canUseNativeBridge()) return
-        try {
-            val j = JSONObject(payloadJson)
-            val entry = OfflineQueueEntry(
-                id = UUID.randomUUID().toString(),
-                kind = "text",
-                rawText = j.optString("raw_text", ""),
-                userNote = j.optString("user_note", ""),
-                collectionId = j.optString("collection_id", ""),
-                localFilePath = "",
-                filename = "",
-                mimeType = "text/plain",
-                durationSec = 0.0,
-                createdAtMs = System.currentTimeMillis(),
-            )
-            store.enqueueOffline(entry)
-            OfflineSyncWorker.scheduleNow(activity.applicationContext)
-        } catch (_: Exception) {
+        val owner = store.getActiveServer()
+        val appContext = activity.applicationContext
+        ioScope.launch {
+            try {
+                val j = JSONObject(payloadJson)
+                val entry = OfflineQueueEntry(
+                    id = UUID.randomUUID().toString(),
+                    kind = "text",
+                    rawText = j.optString("raw_text", ""),
+                    userNote = j.optString("user_note", ""),
+                    collectionId = j.optString("collection_id", ""),
+                    localFilePath = "",
+                    filename = "",
+                    mimeType = "text/plain",
+                    durationSec = 0.0,
+                    createdAtMs = System.currentTimeMillis(),
+                    serverId = owner.id,
+                )
+                if (owner == store.getActiveServer()) {
+                    store.enqueueAll(listOf(entry), owner)
+                    ShareUploadCoordinator.kick(appContext)
+                    OfflineSyncWorker.scheduleNow(appContext, replace = true)
+                }
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -209,17 +236,25 @@ class EchoBoxJsBridge(
     @JavascriptInterface
     fun refreshWidgets() {
         if (!activity.canUseNativeBridge()) return
-        EchoBoxWidgetProvider.requestRefresh(activity.applicationContext)
+        val appContext = activity.applicationContext
+        ioScope.launch {
+            EchoBoxWidgetProvider.requestRefresh(appContext)
+        }
     }
 
     @JavascriptInterface
     fun syncTokenFromWeb(token: String) {
-        if (!activity.canUseNativeBridge()) return
-        if (token.isNotBlank()) activity.changeLogin(token)
+        if (!activity.canUseNativeBridge() || token.isBlank()) return
+        ioScope.launch {
+            activity.changeLogin(token)
+        }
     }
 
     @JavascriptInterface
     fun clearNativeAuth() {
-        if (activity.canUseNativeBridge()) activity.changeLogin("")
+        if (!activity.canUseNativeBridge()) return
+        ioScope.launch {
+            activity.changeLogin("")
+        }
     }
 }

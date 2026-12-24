@@ -56,6 +56,7 @@ class IngestPayload:
     force_duplicate: bool = False
     append_note_on_duplicate: bool = False
     extra_meta: dict[str, Any] = field(default_factory=dict)
+    ai_directive: dict[str, Any] | None = None
 
 
 @dataclass

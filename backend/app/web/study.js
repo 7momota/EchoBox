@@ -37,7 +37,8 @@ const Study = (() => {
   let deck = [], index = 0, current = null, done = [], historyRows = [];
   let view = '', session = 0, storing = false, coachRequest = null;
   let historyRequest = null, lookup = '', focusOrigin = null, anchor = null;
-  let lastTarget = null, refreshTimer = null;
+  let lastTarget = null, refreshTimer = null, focusablesCache = null;
+  const invalidateFocusables = () => { focusablesCache = null; };
   const post = (data, signal) => ({
     method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data), signal,
   });
@@ -52,12 +53,12 @@ const Study = (() => {
 
   // The ribbon is one composited graphic, drawn once. No JS animation loop.
   function echoArt() {
-    const rings = Array.from({length: 42}, (_, i) => {
-      const t = i / 41, a = t * Math.PI * 2, angle = 48 * Math.sin(a) - 28;
+    const rings = Array.from({length: 14}, (_, i) => {
+      const t = i / 13, a = t * Math.PI * 2, angle = 48 * Math.sin(a) - 28;
       const cx = 148 + Math.cos(a) * 28, cy = 119 + Math.sin(a) * 23;
       return `<ellipse cx="${cx.toFixed(2)}" cy="${cy.toFixed(2)}" rx="99" ry="${(53+10*Math.cos(2*a)).toFixed(2)}"
         transform="rotate(${angle.toFixed(1)} ${cx.toFixed(2)} ${cy.toFixed(2)})"
-        opacity="${(.45 + .42 * t).toFixed(2)}" />`;
+        opacity="${(.42 + .46 * t).toFixed(2)}" />`;
     }).join('');
     return `<svg viewBox="0 0 296 240" fill="none">
       <defs>
@@ -70,7 +71,7 @@ const Study = (() => {
         </radialGradient>
       </defs>
       <circle cx="148" cy="120" r="120" fill="url(#echoGlow)"/>
-      <g stroke="url(#echoRibbon)" stroke-width="1.3">${rings}</g>
+      <g stroke="url(#echoRibbon)" stroke-width="1.65">${rings}</g>
       <g fill="currentColor"><path d="M148 93Q150 117 174 119Q150 121 148 145Q146 121 122 119Q146 117 148 93Z"/>
         <path d="M172 89Q173 98 182 99Q173 100 172 109Q171 100 162 99Q171 98 172 89Z"/>
       </g></svg>`;
@@ -80,6 +81,7 @@ const Study = (() => {
     const dt = plan?.local_date ? new Date(plan.local_date + 'T12:00:00') : new Date();
     el('studyDate').textContent = `${dt.getMonth()+1} 月 ${dt.getDate()} 日   ·   周${'日一二三四五六'[dt.getDay()]}`;
     const startBtn = el('btnStudyStart');
+    const histBtn = el('btnStudyHistory');
     const hasCards = !!plan?.cards.length;
     const goal = plan?.goal || 3, count = plan?.completed || 0;
     const topics = plan?.cards.filter(c => c.peer).length;
@@ -92,8 +94,15 @@ const Study = (() => {
     }
     if (planError && !plan) caption = '暂未连接到研读服务';
     el('studyCaption').textContent = caption;
-    startBtn.innerHTML = (plan && !hasCards ? '查看进度' : count ? '继续研读' : '开始研读') + ebIcon('arrow');
-    el('btnStudyHistory').innerHTML = ebIcon('book') + '研读本';
+    const nextStartLabel = plan && !hasCards ? '查看进度' : count ? '继续研读' : '开始研读';
+    if (startBtn.dataset.label !== nextStartLabel) {
+      startBtn.dataset.label = nextStartLabel;
+      startBtn.innerHTML = nextStartLabel + ebIcon('arrow');
+    }
+    if (!histBtn.dataset.ready) {
+      histBtn.dataset.ready = '1';
+      histBtn.innerHTML = ebIcon('book') + '研读本';
+    }
   }
 
   function syncHome() {
@@ -142,6 +151,7 @@ const Study = (() => {
   function setView(type, title) {
     session++;
     view = type;
+    invalidateFocusables();
     coachRequest?.abort();
     historyRequest?.abort();
     if (!isOpen()) focusOrigin = document.activeElement;
@@ -165,6 +175,7 @@ const Study = (() => {
     if (storing && !force && view !== 'history') return showToast('正在保存，请稍候');
     session++;
     view = '';
+    invalidateFocusables();
     coachRequest?.abort();
     historyRequest?.abort();
     modal.classList.remove('open');
@@ -257,6 +268,7 @@ const Study = (() => {
   function drawExercise() {
     const box = el('studyExercise'), item = current.exercise;
     if (!box || !item) return;
+    invalidateFocusables();
     const answer = current.guess, show = !!answer || current.revealed;
     const response = answer === item.word ? '答对了' : answer ? '再看一眼' : '参考答案';
     box.innerHTML = `<div class="study-meta"><strong>选词回忆</strong><span>来自${item.kind} · 可跳过</span></div>
@@ -310,19 +322,38 @@ const Study = (() => {
   }
 
   function keywords() {
-    if (!current?.revealed || !el('studyKeywords')) return;
-    const words = deck[index].source.keywords;
+    const box = el('studyKeywords');
+    if (!current?.revealed || !box) return;
+    const words = deck[index]?.source?.keywords || [];
     const answer = current.reflection.toLowerCase();
-    el('studyKeywords').innerHTML = words.length && answer.trim() ?
-      '<span>对照标签</span>' + words.map(w => {
+    if (!words.length || !answer.trim()) {
+      if (box.childElementCount) box.classList.add('hidden');
+      return;
+    }
+    box.classList.remove('hidden');
+    if (box.dataset.kwKey !== current.draftKey) {
+      box.dataset.kwKey = current.draftKey || '';
+      box.innerHTML = '<span>对照标签</span>' + words.map(w => {
         const hit = answer.includes(w.toLowerCase());
-        return `<span class="keyword ${hit?'mentioned':''}">${hit ? '✓ ' : ''}${esc(w)}</span>`;
-      }).join('') : '';
+        return `<span class="keyword${hit ? ' mentioned' : ''}" data-kw="${esc(w.toLowerCase())}" data-label="${esc(w)}">${hit ? '✓ ' : ''}${esc(w)}</span>`;
+      }).join('');
+      return;
+    }
+    const chips = box.querySelectorAll('.keyword');
+    for (const chip of chips) {
+      const hit = answer.includes(chip.dataset.kw || '');
+      const wasHit = chip.classList.contains('mentioned');
+      if (hit !== wasHit) {
+        chip.classList.toggle('mentioned', hit);
+        chip.textContent = (hit ? '✓ ' : '') + (chip.dataset.label || '');
+      }
+    }
   }
 
   function reveal(scroll = true) {
     const c = deck[index];
     current.revealed = true;
+    invalidateFocusables();
     drawExercise();
     keywords();
     el('studyEvidence').innerHTML = `
@@ -348,10 +379,19 @@ const Study = (() => {
     footer.innerHTML = `<div class="study-schedule" aria-label="自评并保存">${Object.entries(grades).map(([key, label]) =>
       `<button data-study="grade" data-grade="${key}" class="btn ${key==='clear' ? 'btn-primary' : ''}">${label}<small>${c.intervals[key]} 天后复习</small></button>`
     ).join('')}</div>`;
-    if (scroll) body.scrollTop = Math.max(0, el('studyEvidence').getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop - 35);
+    if (scroll) {
+      const seq = session;
+      requestAnimationFrame(() => {
+        if (seq !== session || !isOpen()) return;
+        const ev = el('studyEvidence');
+        if (!ev) return;
+        body.scrollTop = Math.max(0, ev.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop - 35);
+      });
+    }
   }
 
   function showFeedback() {
+    invalidateFocusables();
     const answer = current.feedback;
     const card = deck[index];
     const evidence = answer.evidence.map(r => {
@@ -494,11 +534,11 @@ const Study = (() => {
         <button class="btn" type="submit">搜索</button>
       </form>
       <div id="studyEntries" aria-live="polite"></div>`;
-    el('studyFind').onsubmit = event => {
+    el('studyFind').addEventListener('submit', event => {
       event.preventDefault();
       lookup = el('studyQuery').value.trim();
       loadHistory(false);
-    };
+    });
     el('studyQuery').addEventListener('input', () => {
       if (!el('studyQuery').value && lookup) { lookup = ''; loadHistory(false); }
     });
@@ -514,23 +554,40 @@ const Study = (() => {
     const params = new URLSearchParams({q:lookup, limit:20});
     if (anchor) params.set('anchor_id', anchor.id);
     const box = el('studyEntries');
+    const prevMore = append ? box.querySelector('[data-study="more"]') : null;
     if (!append) {
       historyRows = [];
       box.innerHTML = '<div class="empty">读取研读记录…</div>';
-    } else if (historyRows.length) params.set('before', historyRows[historyRows.length-1].seq);
+    } else if (historyRows.length) {
+      params.set('before', historyRows[historyRows.length-1].seq);
+      if (prevMore) { prevMore.disabled = true; prevMore.textContent = '加载中…'; }
+    }
     try {
       const rows = await apiFetch('/api/v1/study/history?' + params, {signal});
       if (seq !== session || signal.aborted) return;
       historyRows.push(...rows);
+      invalidateFocusables();
       if (!historyRows.length) {
         box.innerHTML = `<div class="study-empty">${lookup ? '没有找到相关记录' : '每次研读后的复述和行动都会留在这里。'}
           ${!lookup && plan?.cards.length ? '<button class="btn btn-primary" data-study="start">开始研读</button>' : ''}</div>`;
         return;
       }
-      box.innerHTML = historyRows.map(entryRow).join('') + (rows.length === 20 ?
-        '<button class="btn" data-study="more">更多记录</button>' : '');
+      const moreHtml = rows.length === 20 ? '<button class="btn" data-study="more">更多记录</button>' : '';
+      if (append) {
+        prevMore?.remove();
+        if (rows.length || moreHtml) box.insertAdjacentHTML('beforeend', rows.map(entryRow).join('') + moreHtml);
+      } else {
+        box.innerHTML = historyRows.map(entryRow).join('') + moreHtml;
+      }
     } catch {
-      if (seq === session && !signal.aborted) box.innerHTML = '<button class="btn" data-study="history">加载失败，点此重试</button>';
+      if (seq !== session || signal.aborted) return;
+      invalidateFocusables();
+      if (append && prevMore?.isConnected) {
+        prevMore.disabled = false;
+        prevMore.textContent = '加载失败，点此重试';
+      } else {
+        box.innerHTML = '<button class="btn" data-study="history">加载失败，点此重试</button>';
+      }
     }
   }
 
@@ -573,9 +630,14 @@ const Study = (() => {
     if (event.target.id === 'studyAction') current.action = event.target.value;
   });
   modal.addEventListener('click', event => { if (event.target === modal) close(); });
+  modal.addEventListener('toggle', invalidateFocusables, true);
   modal.addEventListener('keydown', event => {
     if (event.key !== 'Tab') return;
-    const nodes = [...modal.querySelectorAll('button, input, textarea, summary')].filter(e => !e.disabled && e.offsetWidth);
+    if (!focusablesCache) {
+      focusablesCache = [...modal.querySelectorAll('button, input, textarea, summary')]
+        .filter(e => !e.hidden && !e.closest('.hidden') && e.offsetWidth > 0);
+    }
+    const nodes = focusablesCache.filter(e => e.isConnected && !e.disabled);
     const first = nodes[0], last = nodes[nodes.length-1];
     if (event.shiftKey && (event.target === first || event.target === body)) { event.preventDefault(); last?.focus(); }
     else if (!event.shiftKey && event.target === last) { event.preventDefault(); first?.focus(); }

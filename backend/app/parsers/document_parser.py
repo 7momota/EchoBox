@@ -11,6 +11,8 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
+from lxml import etree
+
 from app.models.domain import ParsedContent, SourceType
 from app.parsers.base import BaseParser, ParseInput, ParserContext
 from app.parsers.image_parser import ImageParser
@@ -142,48 +144,93 @@ def extract_text_from_document_bytes(raw_bytes: bytes, filename: str) -> tuple[s
         return "\n\n".join(parts).strip(), meta, None
 
     if ext == ".docx":
-        # Inspect ZIP uncompressed size before opening with python-docx (anti-ZIP-bomb)
+        # Single-pass bounded decompression (anti-ZIP-bomb): validate every member once and retain only word/document.xml
+        doc_xml_bytes: bytes | None = None
         with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
-            total_uncompressed = sum(info.file_size for info in zf.infolist())
-            if len(zf.infolist()) > 2000 or total_uncompressed > MAX_DOCX_UNCOMPRESSED_BYTES:
+            infos = zf.infolist()
+            total_uncompressed = sum(max(0, info.file_size) for info in infos)
+            if len(infos) > 2000 or total_uncompressed > MAX_DOCX_UNCOMPRESSED_BYTES:
                 raise ValueError("DOCX 解压体积过大，已跳过解析")
 
             budget = [MAX_DOCX_UNCOMPRESSED_BYTES]
-            for info in zf.infolist():
-                _read_zip_member_bounded(zf, info, MAX_DOCX_UNCOMPRESSED_BYTES, budget, discard=True)
+            for info in infos:
+                if info.is_dir():
+                    continue
+                is_main_doc = info.filename == "word/document.xml"
+                member_bytes = _read_zip_member_bounded(
+                    zf,
+                    info,
+                    MAX_DOCX_UNCOMPRESSED_BYTES,
+                    budget,
+                    discard=not is_main_doc,
+                )
+                if is_main_doc:
+                    doc_xml_bytes = member_bytes
 
-        from docx import Document
+        if not doc_xml_bytes:
+            raise ValueError("DOCX 缺少 word/document.xml")
 
-        doc = Document(io.BytesIO(raw_bytes))
+        xml_parser = etree.XMLParser(resolve_entities=False, no_network=True, recover=False)
+        root = etree.fromstring(doc_xml_bytes, parser=xml_parser)
+        ns = (
+            root.tag.split("}", 1)[0][1:]
+            if isinstance(root.tag, str) and root.tag.startswith("{")
+            else "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        )
+        w_body = f"{{{ns}}}body"
+        w_p = f"{{{ns}}}p"
+        w_tbl = f"{{{ns}}}tbl"
+        w_tr = f"{{{ns}}}tr"
+        w_tc = f"{{{ns}}}tc"
+        w_t = f"{{{ns}}}t"
+        w_tab = f"{{{ns}}}tab"
+        w_br = f"{{{ns}}}br"
+        w_cr = f"{{{ns}}}cr"
+
+        def _para_text(p_el: etree._Element) -> str:
+            parts_p: list[str] = []
+            for node in p_el.iter():
+                tag = node.tag
+                if tag == w_t and node.text:
+                    parts_p.append(node.text)
+                elif tag == w_tab:
+                    parts_p.append("\t")
+                elif tag in (w_br, w_cr):
+                    parts_p.append("\n")
+            return "".join(parts_p)
+
+        body_el = root.find(w_body)
         lines: list[str] = []
         acc_len = 0
-        for p in doc.paragraphs:
-            t = p.text.strip()
-            if t:
-                lines.append(t)
-                acc_len += len(t) + 1
-                if acc_len >= MAX_DOC_CHARS:
-                    break
-        if acc_len < MAX_DOC_CHARS:
-            for tbl in doc.tables:
-                for row in tbl.rows:
-                    cells: list[str] = []
-                    seen_tcs: set[int] = set()
-                    for c in row.cells:
-                        tc_id = id(c._tc)
-                        if tc_id in seen_tcs:
-                            continue
-                        seen_tcs.add(tc_id)
-                        cells.append(c.text.strip().replace("\n", " "))
-                    if any(cells):
-                        line = " | ".join(cells)
-                        lines.append(line)
-                        acc_len += len(line) + 1
-                        if acc_len >= MAX_DOC_CHARS:
-                            break
-                if acc_len >= MAX_DOC_CHARS:
-                    break
-        meta["paragraphs"] = len(doc.paragraphs)
+        para_count = 0
+        if body_el is not None:
+            top_paragraphs = [el for el in body_el if el.tag == w_p]
+            para_count = len(top_paragraphs)
+            for p_el in top_paragraphs:
+                t = _para_text(p_el).strip()
+                if t:
+                    lines.append(t)
+                    acc_len += len(t) + 1
+                    if acc_len >= MAX_DOC_CHARS:
+                        break
+            if acc_len < MAX_DOC_CHARS:
+                for tbl_el in body_el:
+                    if tbl_el.tag != w_tbl:
+                        continue
+                    for tr_el in tbl_el.findall(w_tr):
+                        cells: list[str] = []
+                        for tc_el in tr_el.findall(w_tc):
+                            cell_txt = "\n".join(_para_text(p) for p in tc_el.findall(w_p)).strip()
+                            cells.append(cell_txt.replace("\n", " "))
+                        if any(cells):
+                            line = " | ".join(cells)
+                            lines.append(line)
+                            acc_len += len(line) + 1
+                            if acc_len >= MAX_DOC_CHARS:
+                                break
+                    if acc_len >= MAX_DOC_CHARS:
+                        break
+        meta["paragraphs"] = para_count
         return "\n".join(lines).strip(), meta, None
 
     # Reject binary blobs (e.g. .zip, .xlsx, .exe) instead of decoding as latin-1 mojibake
@@ -203,12 +250,21 @@ def extract_text_from_document_bytes(raw_bytes: bytes, filename: str) -> tuple[s
     return text.strip(), meta, None
 
 
+def _read_doc_if_exists_sync(full_path: Path) -> bytes | None:
+    return full_path.read_bytes() if full_path.exists() else None
+
+
 def _persist_doc_sync(media_root: Path, rel_path: str, raw_bytes: bytes) -> None:
     out_file = media_root / rel_path
     out_file.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_file.with_name(out_file.name + ".tmp")
     tmp.write_bytes(raw_bytes)
     os.replace(tmp, out_file)
+
+
+def _persist_doc_if_missing_sync(media_root: Path, rel_path: str, raw_bytes: bytes) -> None:
+    if not (media_root / rel_path).exists():
+        _persist_doc_sync(media_root, rel_path, raw_bytes)
 
 
 class DocumentParser(BaseParser):
@@ -227,8 +283,9 @@ class DocumentParser(BaseParser):
 
         if raw_bytes is None and existing_rel:
             full_path = ctx.media_root / existing_rel
-            if full_path.exists():
-                raw_bytes = await asyncio.to_thread(full_path.read_bytes)
+            loaded = await asyncio.to_thread(_read_doc_if_exists_sync, full_path)
+            if loaded is not None:
+                raw_bytes = loaded
                 if not filename:
                     filename = full_path.name
 
@@ -284,8 +341,7 @@ class DocumentParser(BaseParser):
         reuse_existing = bool(existing_rel and "_raw." not in existing_rel)
         if reuse_existing and existing_rel:
             rel_path = existing_rel.replace("\\", "/")
-            if not (ctx.media_root / rel_path).exists():
-                await asyncio.to_thread(_persist_doc_sync, ctx.media_root, rel_path, raw_bytes)
+            await asyncio.to_thread(_persist_doc_if_missing_sync, ctx.media_root, rel_path, raw_bytes)
         else:
             now = datetime.now(timezone.utc)
             safe_name = _safe_doc_filename(filename, fallback_ext=inferred_ext)

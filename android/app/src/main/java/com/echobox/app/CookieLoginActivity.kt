@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.os.Bundle
 import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JsResult
 import android.webkit.WebChromeClient
@@ -47,13 +48,14 @@ class CookieLoginActivity : AppCompatActivity() {
     private lateinit var api: EchoBoxApiClient
 
     private var heyboxAutoOpenDone = false
+    private val activeDialogs = mutableListOf<AlertDialog>()
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_cookie_login)
 
-        store = ServerConfigStore(this)
+        store = ServerConfigStore.getInstance(this)
         api = EchoBoxApiClient(store)
         platform = intent.getStringExtra(EXTRA_PLATFORM)?.lowercase().orEmpty().ifBlank { "bilibili" }
         spec = buildPlatformSpec(platform)
@@ -100,11 +102,12 @@ class CookieLoginActivity : AppCompatActivity() {
                     result?.confirm()
                     return true
                 }
-                AlertDialog.Builder(this@CookieLoginActivity)
-                    .setMessage(message.orEmpty())
-                    .setPositiveButton("确定") { _, _ -> result?.confirm() }
-                    .setOnCancelListener { result?.cancel() }
-                    .show()
+                showTrackedDialog(
+                    AlertDialog.Builder(this@CookieLoginActivity)
+                        .setMessage(message.orEmpty())
+                        .setPositiveButton("确定") { _, _ -> result?.confirm() }
+                        .setOnCancelListener { result?.cancel() }
+                )
                 return true
             }
 
@@ -113,12 +116,13 @@ class CookieLoginActivity : AppCompatActivity() {
                     result?.cancel()
                     return true
                 }
-                AlertDialog.Builder(this@CookieLoginActivity)
-                    .setMessage(message.orEmpty())
-                    .setPositiveButton("确定") { _, _ -> result?.confirm() }
-                    .setNegativeButton("取消") { _, _ -> result?.cancel() }
-                    .setOnCancelListener { result?.cancel() }
-                    .show()
+                showTrackedDialog(
+                    AlertDialog.Builder(this@CookieLoginActivity)
+                        .setMessage(message.orEmpty())
+                        .setPositiveButton("确定") { _, _ -> result?.confirm() }
+                        .setNegativeButton("取消") { _, _ -> result?.cancel() }
+                        .setOnCancelListener { result?.cancel() }
+                )
                 return true
             }
         }
@@ -136,7 +140,7 @@ class CookieLoginActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView, url: String) {
                 super.onPageFinished(view, url)
-                CookieManager.getInstance().flush()
+                lifecycleScope.launch(Dispatchers.IO) { CookieManager.getInstance().flush() }
                 if (platform == "heybox" && url.contains("xiaoheihe.cn", ignoreCase = true)) {
                     injectHeyboxMobileLoginFix(view, autoOpen = !heyboxAutoOpenDone)
                     heyboxAutoOpenDone = true
@@ -160,6 +164,30 @@ class CookieLoginActivity : AppCompatActivity() {
         btnSync.setOnClickListener {
             collectAndSyncCookies(cm, btnSync)
         }
+    }
+
+    override fun onDestroy() {
+        activeDialogs.toList().forEach { runCatching { it.dismiss() } }
+        activeDialogs.clear()
+        if (::webView.isInitialized) {
+            runCatching {
+                webView.stopLoading()
+                webView.webChromeClient = null
+                webView.webViewClient = WebViewClient()
+                (webView.parent as? ViewGroup)?.removeView(webView)
+                webView.removeAllViews()
+                webView.destroy()
+            }
+        }
+        super.onDestroy()
+    }
+
+    private fun showTrackedDialog(builder: AlertDialog.Builder) {
+        if (isFinishing || isDestroyed) return
+        val dialog = builder.create()
+        activeDialogs.add(dialog)
+        dialog.setOnDismissListener { activeDialogs.remove(dialog) }
+        dialog.show()
     }
 
     private fun buildPlatformSpec(p: String): PlatformSpec {
@@ -297,8 +325,15 @@ class CookieLoginActivity : AppCompatActivity() {
     }
 
     private fun collectAndSyncCookies(cm: CookieManager, btnSync: Button) {
-        cm.flush()
         btnSync.isEnabled = false
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) { cm.flush() }
+            if (isFinishing || isDestroyed) return@launch
+            collectAndSyncCookiesAfterFlush(cm, btnSync)
+        }
+    }
+
+    private fun collectAndSyncCookiesAfterFlush(cm: CookieManager, btnSync: Button) {
         webView.evaluateJavascript("document.cookie || ''") { jsRaw ->
             val jsCookieStr = runCatching {
                 if (jsRaw.isNullOrBlank() || jsRaw == "null") ""

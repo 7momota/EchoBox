@@ -35,6 +35,14 @@ def is_audio_filename(filename: str | None) -> bool:
     return ext in _AUDIO_EXT_MIME
 
 
+def _load_staged_audio_sync(media_root: Path, rel_path: str) -> tuple[bytes | None, str | None]:
+    media_root_res = media_root.resolve()
+    target = (media_root_res / rel_path).resolve()
+    if target.is_relative_to(media_root_res) and target.is_file():
+        return target.read_bytes(), target.name
+    return None, None
+
+
 def _persist_audio_sync(
     raw_bytes: bytes,
     item_id: str,
@@ -79,12 +87,15 @@ class VoiceParser(BaseParser):
         audio_bytes = data.media_bytes
         if not audio_bytes and data.media_path:
             try:
-                media_root_res = ctx.media_root.resolve()
-                target = (media_root_res / data.media_path).resolve()
-                if target.is_relative_to(media_root_res) and target.is_file():
-                    audio_bytes = await asyncio.to_thread(target.read_bytes)
-                    if filename == "voice.m4a":
-                        filename = target.name
+                loaded_bytes, loaded_name = await asyncio.to_thread(
+                    _load_staged_audio_sync,
+                    ctx.media_root,
+                    data.media_path,
+                )
+                if loaded_bytes:
+                    audio_bytes = loaded_bytes
+                    if filename == "voice.m4a" and loaded_name:
+                        filename = loaded_name
             except Exception as exc:
                 logger.warning("Failed to load staged voice audio %s: %s", data.media_path, exc)
 

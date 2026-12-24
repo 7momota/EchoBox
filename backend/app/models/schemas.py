@@ -6,6 +6,65 @@ from typing import Annotated, Any, Literal, Union
 
 from pydantic import BaseModel, Field, field_validator
 
+SummaryLens = Literal["default", "concise", "deep", "study", "action", "critical", "chat_minutes", "translate"]
+AiActionKind = Literal["checklist", "flashcards", "counter_questions"]
+PromptStudioPreset = Literal["balanced", "concise", "research", "action", "study", "critical"]
+AuditMode = Literal["balanced", "deep", "fast"]
+
+
+class AiDirective(BaseModel):
+    lens: SummaryLens = "default"
+    modifiers: list[Literal["critical", "action", "study", "translate", "compare"]] = Field(
+        default_factory=list
+    )
+    instruction: str = Field(default="", max_length=500)
+    target_language: str | None = Field(default=None, max_length=32)
+    collection_hint: str | None = Field(default=None, max_length=64)
+    remind_hint: str | None = Field(default=None, max_length=64)
+    raw_tokens: list[str] = Field(default_factory=list)
+
+
+class PromptTuning(BaseModel):
+    preset: PromptStudioPreset = "balanced"
+    length: Literal["short", "normal", "long"] = "normal"
+    preserve_numbers: bool = True
+    preserve_quotes: bool = True
+    detect_promotion: bool = True
+    counterpoints: Literal["off", "auto", "always"] = "auto"
+    todo_mode: Literal["off", "explicit", "suggest"] = "explicit"
+    audit_mode: AuditMode = "balanced"
+    instruction: str = Field(default="", max_length=2000)
+
+
+class PromptStudioConfig(BaseModel):
+    global_tuning: PromptTuning = Field(default_factory=PromptTuning)
+    scenario_tunings: dict[str, PromptTuning] = Field(default_factory=dict)
+    user_profile: str = Field(default="", max_length=1000)
+
+
+class PromptStudioUpdateRequest(BaseModel):
+    global_tuning: PromptTuning | None = None
+    scenario_tunings: dict[str, PromptTuning] | None = None
+    user_profile: str | None = Field(default=None, max_length=1000)
+
+
+class PromptStudioResetRequest(BaseModel):
+    scenario: str | None = Field(default=None, max_length=64)
+
+
+class PromptStudioPreviewRequest(BaseModel):
+    scenario: str = Field(default="text", min_length=1, max_length=64)
+    tuning: PromptTuning = Field(default_factory=PromptTuning)
+    user_profile: str = Field(default="", max_length=1000)
+
+
+class PromptStudioPreviewResponse(BaseModel):
+    scenario: str
+    system_prompt: str
+    user_prompt: str
+    prompt_hash: str
+    input_hash: str
+
 
 # ==============================================================================
 # Structured JSON Summary Block Protocol (schema_version = 1)
@@ -91,6 +150,7 @@ class SummaryOutput(BaseModel):
     blocks: list[SummaryBlock] = Field(default_factory=list)
     extracted_todos: list[ExtractedTodo] = Field(default_factory=list)
     search_keywords: str = ""
+    suggested_questions: list[str] = Field(default_factory=list)
 
 
 class QualityAuditOutput(BaseModel):
@@ -103,6 +163,9 @@ class QualityAuditOutput(BaseModel):
     critical_counterpoints: list[str] = Field(default_factory=list)
     safety_warning: str = ""
     ad_promo_likelihood: Literal["none", "suspected", "confirmed"] = "none"
+    evidence_scope: Literal["full", "partial", "summary_only", "visual"] | None = None
+    blind_spots: list[str] = Field(default_factory=list)
+    evidence_quotes: list[str] = Field(default_factory=list)
 
 
 # ==============================================================================
@@ -150,6 +213,8 @@ class DigestBlocks(BaseModel):
     top_picks: list[DigestTopPick] = Field(default_factory=list)
     theme_clusters: list[DigestThemeCluster] = Field(default_factory=list)
     todo_highlights: list[DigestTodoHighlight] = Field(default_factory=list)
+    insights: list[dict[str, Any]] = Field(default_factory=list)
+    open_questions: list[str] = Field(default_factory=list)
 
 
 # ==============================================================================
@@ -167,6 +232,7 @@ class IngestRequest(BaseModel):
     collection_id: str | None = Field(default=None, max_length=64)
     force_duplicate: bool = False
     append_note_on_duplicate: bool = False
+    ai_directive: AiDirective | None = None
 
     @field_validator("raw_url")
     @classmethod
@@ -190,6 +256,63 @@ class IngestResponse(BaseModel):
     existing_title: str | None = None
     existing_created_at: str | None = None
     note_appended: bool = False
+
+
+class BatchIngestRequest(BaseModel):
+    items: list[IngestRequest] = Field(..., min_length=1, max_length=10)
+
+
+class BatchIngestResponse(BaseModel):
+    results: list[IngestResponse]
+
+
+class IngestReceiptResponse(BaseModel):
+    found: bool
+    external_msg_id: str
+    item_id: str | None = None
+    status: str | None = None
+    source_type: str | None = None
+
+
+class PerspectiveRequest(BaseModel):
+    force: bool = False
+    instruction: str = ""
+    include_images: bool | None = None
+
+
+class PerspectiveResponse(BaseModel):
+    result_id: str
+    item_id: str
+    lens: SummaryLens
+    status: str
+    cached: bool = False
+    summary: SummaryOutput | None = None
+    error_code: str | None = None
+    updated_at: str | None = None
+
+
+class PerspectiveListResponse(BaseModel):
+    item_id: str
+    default_lens: str = "default"
+    perspectives: list[PerspectiveResponse] = Field(default_factory=list)
+    actions: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+
+class AiActionRequest(BaseModel):
+    action: AiActionKind
+    instruction: str = ""
+    force: bool = False
+
+
+class AiActionResponse(BaseModel):
+    result_id: str
+    item_id: str
+    action: AiActionKind
+    status: str
+    cached: bool = False
+    data: dict[str, Any] = Field(default_factory=dict)
+    error_code: str | None = None
+    updated_at: str | None = None
 
 
 class TodoResponse(BaseModel):
@@ -328,6 +451,8 @@ class ItemChatResponse(BaseModel):
 
 
 class ItemDetail(ItemListItem):
+    ai_directive: dict[str, Any] | None = None
+    available_lenses: list[str] = Field(default_factory=list)
     group_id: str | None = None
     raw_text: str | None = None
     media_path: str | None = None
@@ -729,6 +854,8 @@ class DossierContent(BaseModel):
 
 
 class DossierGenerateRequest(BaseModel):
+    dossier_mode: Literal["decision", "comparison", "howto_guide", "timeline"] = "decision"
+    custom_criteria: str = Field(default="", max_length=500)
     topic: str = Field(min_length=1, max_length=160)
     collection_id: str | None = None
     item_ids: list[str] | None = Field(default=None, max_length=20)

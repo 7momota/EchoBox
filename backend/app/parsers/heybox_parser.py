@@ -7,7 +7,7 @@ import re
 import urllib.parse
 from typing import Any
 
-from bs4 import BeautifulSoup
+import lxml.html
 import trafilatura
 
 from app.core.http_client import get_shared_http_client
@@ -57,6 +57,36 @@ _JS_SHELL_BOILERPLATE = (
     "you need to enable javascript",
 )
 _MAX_HEYBOX_HTML_BYTES = 5 * 1024 * 1024
+_SKIP_IMG_ANCESTOR_RE = re.compile(r"comment|reply|avatar|header|nav|footer", re.IGNORECASE)
+
+
+def _parse_lxml_html(html_text: str) -> lxml.html.HtmlElement | None:
+    if not html_text or not html_text.strip():
+        return None
+    raw = html_text.encode("utf-8", errors="replace")
+    parser = lxml.html.HTMLParser(encoding="utf-8", recover=True, remove_comments=True)
+    try:
+        doc = lxml.html.fromstring(raw, parser=parser)
+    except Exception:
+        return None
+    return doc if isinstance(doc, lxml.html.HtmlElement) else None
+
+
+def _elem_text(node: lxml.html.HtmlElement, sep: str = " ") -> str:
+    return sep.join(t.strip() for t in node.itertext() if t and t.strip()).strip()
+
+
+def _replace_element_with_text(elem: lxml.html.HtmlElement, replacement: str) -> None:
+    parent = elem.getparent()
+    if parent is None:
+        return
+    combined = f"{replacement}{elem.tail or ''}"
+    prev = elem.getprevious()
+    if prev is not None:
+        prev.tail = (prev.tail or "") + combined
+    else:
+        parent.text = (parent.text or "") + combined
+    parent.remove(elem)
 
 def extract_heybox_link_id(url: str) -> str | None:
     if not url:
@@ -143,8 +173,10 @@ def _extract_rich_text_and_images(
             except json.JSONDecodeError:
                 pass
         if "<p" in stripped or "<div" in stripped or "<br" in stripped or "<img" in stripped:
-            soup = BeautifulSoup(stripped, "lxml")
-            for img in soup.find_all("img"):
+            doc = _parse_lxml_html(stripped)
+            if doc is None:
+                return stripped
+            for img in list(doc.xpath(".//img" if doc.tag != "img" else ".")):
                 img_url = str(
                     img.get("data-original") or img.get("data-src") or img.get("src") or ""
                 ).strip()
@@ -156,12 +188,14 @@ def _extract_rich_text_and_images(
                 idx, _ = _register_image_candidate(img_url, caption, w, h, seen_keys, images)
                 if idx is not None:
                     marker = f"\n[配图{idx}: {caption}]\n" if caption else f"\n[配图{idx}]\n"
-                    img.replace_with(marker)
                 elif caption:
-                    img.replace_with(f"[图片说明: {caption}]")
+                    marker = f"[图片说明: {caption}]"
                 else:
-                    img.decompose()
-            text = soup.get_text("\n", strip=True)
+                    marker = ""
+                if img is doc:
+                    return marker.strip()
+                _replace_element_with_text(img, marker)
+            text = _elem_text(doc, "\n")
             return re.sub(r"\n{3,}", "\n\n", text)
         return stripped
 
@@ -303,21 +337,27 @@ def _extract_from_link_tree_json(
     return title, body, comments, author, degraded, api_msg
 
 
-def _extract_html_images(html: str, base_url: str = "https://www.xiaoheihe.cn/") -> list[ArticleImageCandidate]:
-    """Extract deduplicated article images from rendered HTML as fallback."""
-    if not html:
-        return []
-    soup = BeautifulSoup(html, "lxml")
-    container = (
-        soup.select_one("article, .post-content, .article-content, .link-content, main")
-        or soup.body
-        or soup
+def _extract_images_from_doc(
+    doc: lxml.html.HtmlElement,
+    base_url: str = "https://www.xiaoheihe.cn/",
+) -> list[ArticleImageCandidate]:
+    containers = doc.xpath(
+        ".//article | .//main | "
+        ".//*[contains(concat(' ', normalize-space(@class), ' '), ' post-content ') "
+        "or contains(concat(' ', normalize-space(@class), ' '), ' article-content ') "
+        "or contains(concat(' ', normalize-space(@class), ' '), ' link-content ')]"
     )
+    if containers:
+        container = containers[0]
+    else:
+        bodies = doc.xpath(".//body")
+        container = bodies[0] if bodies else doc
+
     seen_keys: dict[str, int] = {}
     images: list[ArticleImageCandidate] = []
-    for img in container.find_all("img"):
+    for img in container.xpath(".//img"):
         # Skip comment-section images when scanning whole body
-        if img.find_parent(class_=re.compile(r"comment|reply|avatar|header|nav|footer", re.IGNORECASE)):
+        if any(_SKIP_IMG_ANCESTOR_RE.search(anc.get("class") or "") for anc in img.iterancestors()):
             continue
         raw_url = ""
         for attr in ("data-original", "data-src", "src"):
@@ -333,6 +373,14 @@ def _extract_html_images(html: str, base_url: str = "https://www.xiaoheihe.cn/")
         h = _safe_int(img.get("data-height") or img.get("height"))
         _register_image_candidate(url, caption, w, h, seen_keys, images)
     return images
+
+
+def _extract_html_images(html: str, base_url: str = "https://www.xiaoheihe.cn/") -> list[ArticleImageCandidate]:
+    """Extract deduplicated article images from rendered HTML as fallback."""
+    doc = _parse_lxml_html(html)
+    if doc is None:
+        return []
+    return _extract_images_from_doc(doc, base_url=base_url)
 
 
 def _extract_from_collection_json(
@@ -389,23 +437,39 @@ def _extract_from_collection_json(
     return title, "\n".join(lines).strip(), author, images
 
 
-def _parse_heybox_html(html: str) -> tuple[str, str, list[str], bool]:
-    """Extract (title, body, hot_comments, hit_captcha) from HeyBox HTML."""
-    soup = BeautifulSoup(html, "lxml")
+def _parse_heybox_html_with_images(
+    html: str,
+    base_url: str = "https://www.xiaoheihe.cn/",
+    *,
+    extract_images: bool = True,
+) -> tuple[str, str, list[str], bool, list[ArticleImageCandidate]]:
+    """Single-pass lxml extraction of (title, body, hot_comments, hit_captcha, images) from HeyBox HTML."""
+    doc = _parse_lxml_html(html)
+    if doc is None:
+        return "", "", [], False, []
+
     title = ""
-    og_title = soup.find("meta", attrs={"property": "og:title"})
-    if og_title and og_title.get("content"):
-        title = str(og_title["content"]).strip()
-    elif soup.title and soup.title.string:
-        title = soup.title.string.strip()
+    og_vals = doc.xpath(".//meta[@property='og:title']/@content")
+    if og_vals and str(og_vals[0]).strip():
+        title = str(og_vals[0]).strip()
+    else:
+        t_vals = doc.xpath(".//title/text()")
+        if t_vals and str(t_vals[0]).strip():
+            title = str(t_vals[0]).strip()
 
     # Strip <noscript> before extraction so Vue/SPA JS-required warnings are never mistaken for article body
-    clean_html = re.sub(r"<noscript\b[^>]*>.*?</noscript>", "", html, flags=re.IGNORECASE | re.DOTALL)
-    body = trafilatura.extract(clean_html, include_comments=False, favor_precision=False) or ""
+    for ns in doc.xpath(".//noscript"):
+        ns.drop_tree()
+
+    images = _extract_images_from_doc(doc, base_url=base_url) if extract_images else []
+
+    body = trafilatura.extract(doc, include_comments=False, favor_precision=False) or ""
     if len(body) < 40:
-        for ns in soup.find_all("noscript"):
-            ns.decompose()
-        paragraphs = [p.get_text(" ", strip=True) for p in soup.select("p, .post-content, .article-content")]
+        p_nodes = doc.xpath(
+            ".//p | .//*[contains(concat(' ', normalize-space(@class), ' '), ' post-content ') "
+            "or contains(concat(' ', normalize-space(@class), ' '), ' article-content ')]"
+        )
+        paragraphs = [_elem_text(p, " ") for p in p_nodes]
         body = "\n".join(p for p in paragraphs if len(p) > 4)
 
     body_low = body.strip().lower()
@@ -413,22 +477,33 @@ def _parse_heybox_html(html: str) -> tuple[str, str, list[str], bool]:
         body = ""
 
     comments: list[str] = []
-    for node in soup.select("[class*='comment'] p, [class*='reply'] p, .comment-content, .comment-text"):
-        txt = node.get_text(" ", strip=True)
+    comment_nodes = doc.xpath(
+        ".//*[contains(@class, 'comment') or contains(@class, 'reply')]//p "
+        "| .//*[contains(concat(' ', normalize-space(@class), ' '), ' comment-content ') "
+        "or contains(concat(' ', normalize-space(@class), ' '), ' comment-text ')]"
+    )
+    for node in comment_nodes:
+        txt = _elem_text(node, " ")
         if 4 <= len(txt) <= 240 and txt not in comments:
             comments.append(txt)
         if len(comments) >= 10:
             break
 
     # Check captcha hints on visible text only (after stripping scripts/styles) and only when body is short
-    for noisy in soup.find_all(["script", "style", "noscript"]):
-        noisy.decompose()
-    visible_text = soup.get_text(" ", strip=True)
+    for noisy in doc.xpath(".//script | .//style"):
+        noisy.drop_tree()
+    visible_text = _elem_text(doc, " ")
     visible_low = visible_text.lower()
     has_hint = any(hint in visible_low or hint in visible_text for hint in _CAPTCHA_HINTS)
     hit_captcha = has_hint and len(body.strip()) < 120
 
-    return title, body.strip(), comments, hit_captcha
+    return title, body.strip(), comments, hit_captcha, images
+
+
+def _parse_heybox_html(html: str) -> tuple[str, str, list[str], bool]:
+    """Extract (title, body, hot_comments, hit_captcha) from HeyBox HTML."""
+    title, body, comments, hit_captcha, _ = _parse_heybox_html_with_images(html, extract_images=False)
+    return title, body, comments, hit_captcha
 
 
 def _remap_body_image_markers(
@@ -519,9 +594,13 @@ class HeyboxParser(BaseParser):
                 )
                 if resp.status_code == 200 and resp.content:
                     html_txt = resp.text
-                    title, body, comments, hit_captcha = await asyncio.to_thread(_parse_heybox_html, html_txt)
+                    title, body, comments, hit_captcha, parsed_imgs = await asyncio.to_thread(
+                        _parse_heybox_html_with_images,
+                        html_txt,
+                        url,
+                    )
                     if len(body) >= 80 and not hit_captcha:
-                        image_candidates = await asyncio.to_thread(_extract_html_images, html_txt, url)
+                        image_candidates = parsed_imgs
             except Exception as exc:
                 logger.warning("HeyBox fast fetch error for %s: %s", url, exc)
 
@@ -566,10 +645,13 @@ class HeyboxParser(BaseParser):
 
                 # DOM backup if tree_json/collection_json didn't yield body/images and wasn't explicitly failed/captcha
                 if len(body) < 40 and not image_candidates and not degraded_reason:
-                    pw_title, pw_body, pw_comments, pw_captcha = await asyncio.to_thread(_parse_heybox_html, rendered.html)
+                    pw_title, pw_body, pw_comments, pw_captcha, dom_images = await asyncio.to_thread(
+                        _parse_heybox_html_with_images,
+                        rendered.html,
+                        url,
+                    )
                     dom_text = _clean_dom_inner_text(rendered.inner_text)
                     best_body = pw_body if len(pw_body) >= len(dom_text) else dom_text
-                    dom_images = await asyncio.to_thread(_extract_html_images, rendered.html, url)
                     if len(best_body) > len(body) or dom_images:
                         title = pw_title or rendered.page_title or title
                         body = best_body or body

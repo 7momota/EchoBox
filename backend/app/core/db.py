@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS items (
 );
 
 CREATE INDEX IF NOT EXISTS idx_items_source ON items(source_type, is_archived, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_items_source_seek ON items(source_type, is_archived, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_items_status ON items(status);
 CREATE INDEX IF NOT EXISTS idx_items_status_created ON items(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_items_created_at ON items(created_at DESC);
@@ -123,7 +124,9 @@ CREATE TRIGGER IF NOT EXISTS feed_delete AFTER DELETE ON items BEGIN
     UPDATE feed_state SET revision = revision + 1 WHERE id = 1;
 END;
 CREATE INDEX IF NOT EXISTS idx_items_starred ON items(is_starred, is_archived, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_items_starred_seek ON items(is_starred, is_archived, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_items_category ON items(category, is_archived, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_items_category_seek ON items(category, is_archived, created_at DESC, id DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_items_ext_msg ON items(external_msg_id)
     WHERE external_msg_id IS NOT NULL;
 
@@ -426,17 +429,45 @@ CREATE TRIGGER IF NOT EXISTS items_stats_delete BEFORE DELETE ON items BEGIN
 END;
 
 CREATE INDEX IF NOT EXISTS idx_auto_rules_enabled ON auto_rules(is_enabled, priority ASC);
+
+CREATE TABLE IF NOT EXISTS item_ai_results (
+    id TEXT PRIMARY KEY,
+    item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    result_kind TEXT NOT NULL,
+    lens TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    prompt_hash TEXT NOT NULL,
+    model_key TEXT NOT NULL,
+    result_json TEXT,
+    status TEXT NOT NULL CHECK(status IN ('pending', 'processing', 'completed', 'failed')),
+    error_code TEXT,
+    generation INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(item_id, result_kind, lens, input_hash, prompt_hash, model_key)
+);
+CREATE INDEX IF NOT EXISTS idx_item_ai_results_lookup
+ON item_ai_results(item_id, result_kind, lens, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS item_ai_directives (
+    item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+    directive_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 # UPDATE removes the previous contribution and applies the new one in the
 # same statement. Only constant schema fragments are interpolated here.
-def _summary_triggers(table: str, columns: str, remove: str, add: str) -> str:
+def _summary_triggers(table: str, columns: str, remove: str, add: str, *, when: str = "") -> str:
+    drop_change = f"DROP TRIGGER IF EXISTS {table}_stats_change;\n    " if when else ""
+    when_clause = f"\n    WHEN {when}" if when else ""
     return f"""
     CREATE TRIGGER IF NOT EXISTS {table}_stats_add AFTER INSERT ON {table}
     BEGIN {add} END;
     CREATE TRIGGER IF NOT EXISTS {table}_stats_remove AFTER DELETE ON {table}
     BEGIN {remove} END;
-    CREATE TRIGGER IF NOT EXISTS {table}_stats_change AFTER UPDATE OF {columns} ON {table}
+    {drop_change}CREATE TRIGGER IF NOT EXISTS {table}_stats_change AFTER UPDATE OF {columns} ON {table}{when_clause}
     BEGIN {remove} {add} END;
     """
 
@@ -478,6 +509,18 @@ SCHEMA_SQL += _summary_triggers(
     INSERT INTO facet_category_counts SELECT COALESCE(NULLIF(TRIM(NEW.category), ''), '未分类'), 1
     WHERE NEW.is_archived = 0 ON CONFLICT(category) DO UPDATE SET cnt = cnt + 1;
     """,
+    when=(
+        "(OLD.is_archived = 0 OR NEW.is_archived = 0) AND ("
+        "OLD.is_archived IS NOT NEW.is_archived "
+        "OR OLD.source_type IS NOT NEW.source_type "
+        "OR COALESCE(NULLIF(TRIM(OLD.category), ''), '未分类') "
+        "!= COALESCE(NULLIF(TRIM(NEW.category), ''), '未分类') "
+        "OR OLD.quality_level IS NOT NEW.quality_level "
+        "OR OLD.signal_score IS NOT NEW.signal_score "
+        "OR COALESCE(OLD.quality_override, 0) != COALESCE(NEW.quality_override, 0) "
+        "OR (COALESCE(OLD.status, '') IN ('completed', 'degraded')) "
+        "!= (COALESCE(NEW.status, '') IN ('completed', 'degraded')))"
+    ),
 )
 SCHEMA_SQL += _summary_triggers(
     "item_tags", "tag, is_archived",
@@ -659,6 +702,7 @@ class Database:
         self._max_pool_size = max(1, max_pool_size)
         self._pool: list[aiosqlite.Connection] = []
         self._pool_loop: asyncio.AbstractEventLoop | None = None
+        self._pool_sem: asyncio.Semaphore | None = None
         self._pool_enabled: bool = False
         self.data_version: int = 1
         self._observer: sqlite3.Connection | None = None
@@ -666,6 +710,7 @@ class Database:
         self.read_cache: dict[str, OrderedDict[tuple, bytes]] = {}
         self.response_cache = ResponseCache()
         self.device_cache: OrderedDict[tuple, int] = OrderedDict()
+        self._inflight_reads: dict[tuple, asyncio.Task] = {}
 
     async def read_stamp(self) -> tuple[int, ...] | None:
         return self.read_stamp_sync()
@@ -696,7 +741,7 @@ class Database:
         await conn.execute("PRAGMA foreign_keys = ON;")
         await conn.execute("PRAGMA synchronous = NORMAL;")
         await conn.execute("PRAGMA temp_store = MEMORY;")
-        await conn.execute("PRAGMA cache_size = -8192;")
+        await conn.execute("PRAGMA cache_size = -4096;")
         await conn.execute(f"PRAGMA mmap_size = {self._mmap_bytes};")
         return conn
 
@@ -762,6 +807,15 @@ class Database:
                 "CREATE INDEX IF NOT EXISTS idx_items_quality ON items(quality_level, is_archived, created_at DESC)"
             )
             await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_items_quality_seek "
+                "ON items(quality_level, is_archived, created_at DESC, id DESC)"
+            )
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_items_trusted_feed "
+                "ON items(created_at DESC, id DESC) "
+                "WHERE is_archived = 0 AND (quality_level IS NULL OR quality_level NOT IN ('low', 'caution'))"
+            )
+            await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_items_completed_at ON items(completed_at DESC) "
                 "WHERE completed_at IS NOT NULL"
             )
@@ -809,40 +863,59 @@ class Database:
                 await _rebuild_summaries(conn)
 
             # Backfill completed_at for existing completed/degraded rows so poll_events tracks true completions
-            await conn.execute(
-                """
-                UPDATE items
-                SET completed_at = COALESCE(updated_at, created_at)
-                WHERE status IN ('completed', 'degraded') AND completed_at IS NULL
-                """
-            )
+            if await conn.execute_fetchall(
+                "SELECT 1 FROM items WHERE status IN ('completed', 'degraded') AND completed_at IS NULL LIMIT 1"
+            ):
+                await conn.execute(
+                    """
+                    UPDATE items
+                    SET completed_at = COALESCE(updated_at, created_at)
+                    WHERE status IN ('completed', 'degraded') AND completed_at IS NULL
+                    """
+                )
             # Backfill has_snapshot once so list/search/review queries never need to parse parsed_meta_json
-            await conn.execute(
+            if await conn.execute_fetchall(
                 """
-                UPDATE items
-                SET has_snapshot = 1
+                SELECT 1 FROM items
                 WHERE has_snapshot = 0
                   AND parsed_meta_json IS NOT NULL
+                  AND instr(parsed_meta_json, 'snapshot_path') > 0
                   AND json_valid(parsed_meta_json)
                   AND json_extract(parsed_meta_json, '$.snapshot_path') IS NOT NULL
                   AND json_extract(parsed_meta_json, '$.snapshot_path') != ''
+                LIMIT 1
                 """
-            )
+            ):
+                await conn.execute(
+                    """
+                    UPDATE items
+                    SET has_snapshot = 1
+                    WHERE has_snapshot = 0
+                      AND parsed_meta_json IS NOT NULL
+                      AND instr(parsed_meta_json, 'snapshot_path') > 0
+                      AND json_valid(parsed_meta_json)
+                      AND json_extract(parsed_meta_json, '$.snapshot_path') IS NOT NULL
+                      AND json_extract(parsed_meta_json, '$.snapshot_path') != ''
+                    """
+                )
 
             # Backfill canonical_url for legacy rows using executemany
-            from app.core.url_norm import normalize_url
+            if await conn.execute_fetchall(
+                "SELECT 1 FROM items WHERE raw_url LIKE 'http%' AND canonical_url IS NULL LIMIT 1"
+            ):
+                from app.core.url_norm import normalize_url
 
-            bcur = await conn.execute(
-                "SELECT id, raw_url FROM items WHERE raw_url LIKE 'http%' AND canonical_url IS NULL"
-            )
-            legacy_rows = await bcur.fetchall()
-            updates = []
-            for lr in legacy_rows:
-                canon = normalize_url(lr["raw_url"])
-                if canon:
-                    updates.append((canon, lr["id"]))
-            if updates:
-                await conn.executemany("UPDATE items SET canonical_url = ? WHERE id = ?", updates)
+                bcur = await conn.execute(
+                    "SELECT id, raw_url FROM items WHERE raw_url LIKE 'http%' AND canonical_url IS NULL"
+                )
+                legacy_rows = await bcur.fetchall()
+                updates = []
+                for lr in legacy_rows:
+                    canon = normalize_url(lr["raw_url"])
+                    if canon:
+                        updates.append((canon, lr["id"]))
+                if updates:
+                    await conn.executemany("UPDATE items SET canonical_url = ? WHERE id = ?", updates)
 
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS ingest_receipts (
@@ -901,7 +974,7 @@ class Database:
                                        uri=True, check_same_thread=False)
             try:
                 observer.execute("PRAGMA query_only = ON")
-                observer.execute("PRAGMA busy_timeout = 8000")
+                observer.execute("PRAGMA busy_timeout = 1000")
             except Exception:
                 observer.close()
                 raise
@@ -960,8 +1033,10 @@ class Database:
         self.response_cache.clear()
         self.device_cache.clear()
         self.read_cache.clear()
+        self._inflight_reads.clear()
         self._pool.clear()
         self._pool_loop = None
+        self._pool_sem = None
         for idx, conn in enumerate(conns):
             try:
                 if idx == 0:
@@ -979,13 +1054,22 @@ class Database:
         if self._pool_loop is not loop:
             self._pool.clear()
             self._pool_loop = loop
+            self._pool_sem = asyncio.Semaphore(self._max_pool_size)
+        elif self._pool_sem is None:
+            self._pool_sem = asyncio.Semaphore(self._max_pool_size)
 
+        sem = self._pool_sem
+        await sem.acquire()
         conn: aiosqlite.Connection | None = None
-        if self._pool_enabled and self._pool:
-            conn = self._pool.pop()
+        try:
+            if self._pool_enabled and self._pool:
+                conn = self._pool.pop()
 
-        if conn is None:
-            conn = await self._open_tuned_connection()
+            if conn is None:
+                conn = await self._open_tuned_connection()
+        except BaseException:
+            sem.release()
+            raise
 
         broken = False
         try:
@@ -998,25 +1082,28 @@ class Database:
                 pass
             raise
         finally:
-            if not broken:
-                try:
-                    if conn.in_transaction:
-                        await conn.rollback()
-                except Exception:
-                    broken = True
+            try:
+                if not broken:
+                    try:
+                        if conn.in_transaction:
+                            await conn.rollback()
+                    except Exception:
+                        broken = True
 
-            if (
-                self._pool_enabled
-                and not broken
-                and self._pool_loop is loop
-                and len(self._pool) < self._max_pool_size
-            ):
-                self._pool.append(conn)
-            else:
-                try:
-                    await conn.close()
-                except Exception:
-                    pass
+                if (
+                    self._pool_enabled
+                    and not broken
+                    and self._pool_loop is loop
+                    and len(self._pool) < self._max_pool_size
+                ):
+                    self._pool.append(conn)
+                else:
+                    try:
+                        await conn.close()
+                    except Exception:
+                        pass
+            finally:
+                sem.release()
 
     async def prepare_fts_segments(
         self,

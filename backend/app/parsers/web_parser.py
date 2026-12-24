@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-import base64
+import html as html_lib
 import logging
+import re
 import urllib.parse
 
 import httpx
-from bs4 import BeautifulSoup
+import lxml.html
 from PIL import Image, UnidentifiedImageError
 import trafilatura
 
@@ -41,6 +42,141 @@ _WEB_HEADERS = {
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
 }
 _BINARY_CT_PREFIXES = ("application/pdf", "application/zip", "application/octet-stream", "video/", "audio/")
+_META_CHARSET_RE = re.compile(rb'charset=["\']?\s*([a-zA-Z0-9._-]+)', re.IGNORECASE)
+_WECHAT_CAPTCHA_HINTS = ("环境异常", "wappoc_appmsgcaptcha", "完成验证后即可继续访问")
+_WECHAT_DELETED_HINTS = (
+    "此内容因违规无法查看",
+    "该内容已被发布者删除",
+    "该公众号已被封禁",
+    "此内容发送失败无法查看",
+    "该内容暂时无法查看",
+)
+_WX_JS_TITLE_RE = re.compile(
+    r"""(?:var\s+|window\.)msg_title\s*=\s*(?:htmlDecode\(\s*)?(['"])(.*?)\1""",
+    re.DOTALL,
+)
+_WX_JS_DESC_RE = re.compile(
+    r"""(?:var\s+|window\.)msg_desc\s*=\s*(?:htmlDecode\(\s*)?(['"])(.*?)\1""",
+    re.DOTALL,
+)
+_WX_JS_NICKNAME_RE = re.compile(
+    r"""(?:var\s+|window\.)nickname\s*=\s*(?:htmlDecode\(\s*)?(['"])(.*?)\1""",
+    re.DOTALL,
+)
+_WX_PIC_LIST_RE = re.compile(r"""picture_page_info_list\s*=\s*\[(.*?)\]\s*;""", re.DOTALL)
+_WX_CDN_URL_RE = re.compile(r"""cdn_url\s*:\s*(['"])(https?:[^'"]+)\1""")
+
+
+def _decode_html_bytes(raw_bytes: bytes, content_type: str = "") -> str:
+    ct_low = (content_type or "").lower()
+    if "charset=" in ct_low:
+        enc = ct_low.split("charset=", 1)[1].split(";", 1)[0].strip().strip("\"'")
+        if enc:
+            try:
+                return raw_bytes.decode(enc, errors="replace")
+            except LookupError:
+                pass
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    m = _META_CHARSET_RE.search(raw_bytes[:4096])
+    if m:
+        enc = m.group(1).decode("ascii", errors="ignore").strip()
+        if enc:
+            try:
+                return raw_bytes.decode(enc, errors="replace")
+            except LookupError:
+                pass
+    for fallback_enc in ("gb18030", "utf-8"):
+        try:
+            return raw_bytes.decode(fallback_enc)
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
+def _parse_lxml_html(html_text: str) -> lxml.html.HtmlElement | None:
+    if not html_text or not html_text.strip():
+        return None
+    raw = html_text.encode("utf-8", errors="replace")
+    parser = lxml.html.HTMLParser(encoding="utf-8", recover=True, remove_comments=True)
+    try:
+        doc = lxml.html.fromstring(raw, parser=parser)
+    except Exception:
+        return None
+    return doc if isinstance(doc, lxml.html.HtmlElement) else None
+
+
+def _elem_text(node: lxml.html.HtmlElement, sep: str = " ") -> str:
+    return sep.join(t.strip() for t in node.itertext() if t and t.strip()).strip()
+
+
+def _unescape_wx_js(raw: str) -> str:
+    cleaned = (
+        raw.replace("\\x26", "&")
+        .replace("\\/", "/")
+        .replace("\\n", "\n")
+        .replace("\\r", "")
+        .replace("\\'", "'")
+        .replace('\\"', '"')
+    )
+    return html_lib.unescape(cleaned).strip()
+
+
+def _prefer_wechat_webp_url(url: str) -> tuple[str, str]:
+    """Rewrite mmbiz.qpic.cn image URLs to request lightweight tp=webp while retaining original fallback."""
+    if not host_matches_domain(url, "mmbiz.qpic.cn"):
+        return url, ""
+    parsed = urllib.parse.urlparse(url)
+    pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    for k, v in pairs:
+        if k.lower() == "tp" and v.lower() == "webp":
+            return url, ""
+    new_pairs = [(k, v) for k, v in pairs if k.lower() != "tp"]
+    new_pairs.append(("tp", "webp"))
+    webp_url = urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(new_pairs)))
+    return webp_url, url
+
+
+def _extract_wechat_inline_js_fallback(
+    html_text: str,
+    base_url: str,
+    seen_keys: set[str],
+    existing_count: int,
+) -> tuple[str, str, str, list[ArticleImageCandidate]]:
+    js_title = ""
+    js_author = ""
+    js_desc = ""
+    extra_imgs: list[ArticleImageCandidate] = []
+
+    m_title = _WX_JS_TITLE_RE.search(html_text)
+    if m_title:
+        js_title = _unescape_wx_js(m_title.group(2))
+    m_nick = _WX_JS_NICKNAME_RE.search(html_text)
+    if m_nick:
+        js_author = _unescape_wx_js(m_nick.group(2))
+    m_desc = _WX_JS_DESC_RE.search(html_text)
+    if m_desc:
+        js_desc = _unescape_wx_js(m_desc.group(2))
+
+    m_pics = _WX_PIC_LIST_RE.search(html_text)
+    if m_pics and existing_count < 12:
+        for m_url in _WX_CDN_URL_RE.finditer(m_pics.group(1)):
+            raw_u = _unescape_wx_js(m_url.group(2))
+            norm = normalize_image_url(raw_u, base_url=base_url)
+            if not norm or is_decorative_image_url(norm):
+                continue
+            key = normalize_image_dedupe_key(norm)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            pref_url, fb_url = _prefer_wechat_webp_url(norm)
+            extra_imgs.append(ArticleImageCandidate(url=pref_url, fallback_url=fb_url))
+            if existing_count + len(extra_imgs) >= 12:
+                break
+
+    return js_title, js_author, js_desc, extra_imgs
 
 
 def _extract_html_sync(
@@ -48,38 +184,95 @@ def _extract_html_sync(
     final_url: str,
     is_wechat_mp: bool,
     initial_title: str,
-) -> tuple[str, str, str, list[ArticleImageCandidate]]:
-    soup = BeautifulSoup(html_text, "lxml")
+) -> tuple[str, str, str, list[ArticleImageCandidate], str | None]:
+    doc = _parse_lxml_html(html_text)
     title = initial_title
     body = ""
     author = ""
-    if is_wechat_mp:
-        t_node = soup.select_one("#activity-name")
-        if t_node and t_node.get_text(strip=True):
-            title = t_node.get_text(" ", strip=True)
-        a_node = soup.select_one("#js_name")
-        if a_node and a_node.get_text(strip=True):
-            author = a_node.get_text(" ", strip=True)
-        content_node = soup.select_one("#js_content")
-        if content_node:
-            # Strip hidden CSS/JS blocks before extracting visible text
-            for noisy in content_node.find_all(["script", "style", "noscript"]):
-                noisy.decompose()
-            body = content_node.get_text("\n", strip=True)
-    if not title:
-        og = soup.find("meta", attrs={"property": "og:title"})
-        if og and og.get("content"):
-            title = str(og["content"]).strip()
-        elif soup.title and soup.title.string:
-            title = soup.title.string.strip()
-    if len(body.strip()) < 40:
-        body = trafilatura.extract(html_text, include_links=False) or body
-    candidates = WebParser._extract_article_images(
-        soup,
-        base_url=final_url,
-        is_wechat_mp=is_wechat_mp,
-    )
-    return title, author, body, candidates
+    candidates: list[ArticleImageCandidate] = []
+    wechat_degraded: str | None = None
+
+    if doc is not None:
+        candidates = WebParser._extract_article_images(
+            doc,
+            base_url=final_url,
+            is_wechat_mp=is_wechat_mp,
+        )
+        has_js_content_node = False
+        if is_wechat_mp:
+            t_nodes = doc.xpath(".//*[@id='activity-name']")
+            if t_nodes:
+                t_val = _elem_text(t_nodes[0], " ")
+                if t_val:
+                    title = t_val
+            a_nodes = doc.xpath(".//*[@id='js_name']")
+            if a_nodes:
+                a_val = _elem_text(a_nodes[0], " ")
+                if a_val:
+                    author = a_val
+            c_nodes = doc.xpath(".//*[@id='js_content']")
+            if c_nodes:
+                has_js_content_node = True
+                content_node = c_nodes[0]
+                for noisy in content_node.xpath(".//script | .//style | .//noscript"):
+                    noisy.drop_tree()
+                body = _elem_text(content_node, "\n")
+
+        if not title:
+            og_vals = doc.xpath(".//meta[@property='og:title']/@content")
+            if og_vals and str(og_vals[0]).strip():
+                title = str(og_vals[0]).strip()
+            else:
+                t_vals = doc.xpath(".//title/text()")
+                if t_vals and str(t_vals[0]).strip():
+                    title = str(t_vals[0]).strip()
+    else:
+        has_js_content_node = False
+
+    js_imgs: list[ArticleImageCandidate] = []
+    if is_wechat_mp and (not title or not author or len(body.strip()) < 40 or not candidates):
+        seen_keys = {normalize_image_dedupe_key(c.url) for c in candidates}
+        js_title, js_author, js_desc, js_imgs = _extract_wechat_inline_js_fallback(
+            html_text,
+            base_url=final_url,
+            seen_keys=seen_keys,
+            existing_count=len(candidates),
+        )
+        if not title and js_title:
+            title = js_title
+        if not author and js_author:
+            author = js_author
+        if len(body.strip()) < 40 and js_desc:
+            body = js_desc
+        if js_imgs:
+            candidates.extend(js_imgs)
+
+    has_real_wechat_media = bool(js_imgs) or (has_js_content_node and bool(candidates))
+    if is_wechat_mp and len(body.strip()) < 40 and not has_real_wechat_media:
+        if any(hint in html_text for hint in _WECHAT_CAPTCHA_HINTS):
+            wechat_degraded = "wechat_mp_captcha"
+        elif any(hint in html_text for hint in _WECHAT_DELETED_HINTS):
+            wechat_degraded = "wechat_mp_deleted"
+
+    if wechat_degraded:
+        candidates = []
+    elif len(body.strip()) < 40:
+        extracted = trafilatura.extract(doc if doc is not None else html_text, include_links=False)
+        if extracted:
+            body = extracted
+
+    return title, author, body, candidates, wechat_degraded
+
+
+def _extract_html_bytes_sync(
+    raw_bytes: bytes,
+    content_type: str,
+    final_url: str,
+    is_wechat_mp: bool,
+    initial_title: str,
+) -> tuple[str, str, str, list[ArticleImageCandidate], str | None]:
+    html_text = _decode_html_bytes(raw_bytes, content_type)
+    return _extract_html_sync(html_text, final_url, is_wechat_mp, initial_title)
 
 
 class WebParser(BaseParser):
@@ -131,7 +324,7 @@ class WebParser(BaseParser):
                     # Direct image URL (e.g. .webp / .png / .jpg) -> route directly to Vision pipeline
                     img_parser = ImageParser()
                     try:
-                        rel_media, rel_thumb, webp_bytes, width, height = await asyncio.to_thread(
+                        rel_media, rel_thumb, img_b64, size_bytes, width, height = await asyncio.to_thread(
                             img_parser._save_and_compress,
                             resp.content,
                             data.item_id,
@@ -141,7 +334,6 @@ class WebParser(BaseParser):
                     except (UnidentifiedImageError, OSError, Image.DecompressionBombError, ValueError):
                         degraded_reason = "image_invalid"
                     else:
-                        img_b64 = base64.b64encode(webp_bytes).decode("ascii")
                         note_lines = [f"图片链接：{final_url}"]
                         if data.user_note:
                             note_lines.append(f"用户批注：{data.user_note}")
@@ -157,7 +349,7 @@ class WebParser(BaseParser):
                                 "width": width,
                                 "height": height,
                                 "format": "webp",
-                                "size_bytes": len(webp_bytes),
+                                "size_bytes": size_bytes,
                             },
                             media_path=rel_media,
                             thumb_path=rel_thumb,
@@ -167,13 +359,16 @@ class WebParser(BaseParser):
                 elif resp.status_code == 200 and any(ct.startswith(p) for p in _BINARY_CT_PREFIXES):
                     degraded_reason = "web_binary_unsupported"
                 elif resp.status_code == 200 and resp.content:
-                    title, author, body, image_candidates = await asyncio.to_thread(
-                        _extract_html_sync,
-                        resp.text,
+                    title, author, body, image_candidates, wx_degraded = await asyncio.to_thread(
+                        _extract_html_bytes_sync,
+                        resp.content,
+                        ct,
                         final_url,
                         is_wechat_mp,
                         title,
                     )
+                    if wx_degraded:
+                        degraded_reason = wx_degraded
                 else:
                     degraded_reason = f"web_http_{resp.status_code}"
             except UnsafeUrlError as exc:
@@ -259,17 +454,26 @@ class WebParser(BaseParser):
 
     @staticmethod
     def _extract_article_images(
-        soup: BeautifulSoup,
+        doc: lxml.html.HtmlElement,
         base_url: str,
         is_wechat_mp: bool = False,
     ) -> list[ArticleImageCandidate]:
         candidates: list[ArticleImageCandidate] = []
         seen_keys: set[str] = set()
-        selector = "#js_content" if is_wechat_mp else "article, main, .article-content, .post-content, .rich_media_content"
-        container = soup.select_one(selector)
+        if is_wechat_mp:
+            matches = doc.xpath(".//*[@id='js_content']")
+        else:
+            matches = doc.xpath(
+                ".//article | .//main | "
+                ".//*[contains(concat(' ', normalize-space(@class), ' '), ' article-content ') "
+                "or contains(concat(' ', normalize-space(@class), ' '), ' post-content ') "
+                "or contains(concat(' ', normalize-space(@class), ' '), ' rich_media_content ')]"
+            )
+        container = matches[0] if matches else None
         used_body_fallback = container is None
         if used_body_fallback:
-            container = soup.body
+            bodies = doc.xpath(".//body")
+            container = bodies[0] if bodies else doc
 
         def _parse_int(val: object) -> int:
             try:
@@ -277,9 +481,11 @@ class WebParser(BaseParser):
             except (TypeError, ValueError):
                 return 0
 
-        if container:
-            for img in container.find_all("img"):
-                if used_body_fallback and img.find_parent(["nav", "header", "footer", "aside"]):
+        if container is not None:
+            for img in container.xpath(".//img"):
+                if used_body_fallback and any(
+                    anc.tag in ("nav", "header", "footer", "aside") for anc in img.iterancestors()
+                ):
                     continue
                 raw = ""
                 for attr in ("data-original", "data-src", "src"):
@@ -292,6 +498,17 @@ class WebParser(BaseParser):
                     continue
                 w = _parse_int(img.get("data-w") or img.get("width"))
                 h = _parse_int(img.get("data-h") or img.get("height"))
+                raw_ratio = str(img.get("data-ratio") or "").strip()
+                if raw_ratio and ((w > 0 and h <= 0) or (h > 0 and w <= 0)):
+                    try:
+                        ratio = float(raw_ratio)
+                        if ratio > 0:
+                            if w > 0 and h <= 0:
+                                h = max(1, int(round(w * ratio)))
+                            elif h > 0 and w <= 0:
+                                w = max(1, int(round(h / ratio)))
+                    except (TypeError, ValueError):
+                        pass
                 if is_tiny_dimensions(w, h):
                     continue
                 key = normalize_image_dedupe_key(norm)
@@ -299,13 +516,17 @@ class WebParser(BaseParser):
                     continue
                 seen_keys.add(key)
                 cap = str(img.get("alt") or img.get("title") or "").strip()
-                candidates.append(ArticleImageCandidate(url=norm, caption=cap, width=w, height=h))
+                pref_url, fb_url = _prefer_wechat_webp_url(norm)
+                candidates.append(
+                    ArticleImageCandidate(url=pref_url, caption=cap, width=w, height=h, fallback_url=fb_url)
+                )
                 if len(candidates) >= 12:
                     break
         if not candidates:
-            og_img = soup.find("meta", attrs={"property": "og:image"})
-            if og_img and og_img.get("content"):
-                norm = normalize_image_url(str(og_img["content"]), base_url=base_url)
+            og_imgs = doc.xpath(".//meta[@property='og:image']/@content")
+            if og_imgs:
+                norm = normalize_image_url(str(og_imgs[0]), base_url=base_url)
                 if norm and not is_decorative_image_url(norm):
-                    candidates.append(ArticleImageCandidate(url=norm))
+                    pref_url, fb_url = _prefer_wechat_webp_url(norm)
+                    candidates.append(ArticleImageCandidate(url=pref_url, fallback_url=fb_url))
         return candidates

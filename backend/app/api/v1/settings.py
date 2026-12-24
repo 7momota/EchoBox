@@ -25,9 +25,16 @@ from app.models.schemas import (
     DigestScheduleUpdate,
     LlmSettingsUpdate,
     PromptSettingsUpdate,
+    PromptStudioConfig,
+    PromptStudioPreviewRequest,
+    PromptStudioPreviewResponse,
+    PromptStudioResetRequest,
+    PromptStudioUpdateRequest,
     TestConnectionRequest,
     TestConnectionResponse,
 )
+from app.services import prompt_builder
+from app.services.prompt_defaults import LENS_LABELS, STUDIO_PRESETS, STUDIO_SCENARIO_LABELS
 
 logger = logging.getLogger(__name__)
 
@@ -115,7 +122,9 @@ class DevicePairClaim(BaseModel):
 
 
 @router.post("/pair", dependencies=[Depends(require_owner)], summary="生成或撤销一次性新设备配对码（3 分钟有效）")
-async def manage_device_pair(body: DevicePairAction, container: AppContainer = Depends(get_container)) -> dict[str, Any]:
+async def manage_device_pair(
+    body: DevicePairAction, container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
     gate = container.settings_service.pair_gate
     if body.action == "issue":
         return gate.issue()
@@ -125,7 +134,9 @@ async def manage_device_pair(body: DevicePairAction, container: AppContainer = D
 
 
 @router.post("/pair/claim", summary="使用一次性配对码换取本机访问密钥（单次有效，防爆破）")
-async def claim_device_pair(request: Request, body: DevicePairClaim, container: AppContainer = Depends(get_container)) -> dict[str, Any]:
+async def claim_device_pair(
+    request: Request, body: DevicePairClaim, container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
     rate_limit(request, "pair", request.client.host if request.client else "", 12)
     if not container.settings_service.pair_gate.claim(body.code):
         raise HTTPException(
@@ -180,6 +191,44 @@ async def update_prompt_settings(
     return await container.settings_service.update_prompts(body)
 
 
+@router.get("/prompt-studio", dependencies=[Depends(require_access_token)])
+async def get_prompt_studio(container: AppContainer = Depends(get_container)) -> dict[str, Any]:
+    return {
+        "config": await container.settings_service.get_prompt_studio(),
+        "presets": STUDIO_PRESETS,
+        "lenses": LENS_LABELS,
+        "scenarios": STUDIO_SCENARIO_LABELS,
+    }
+
+
+@router.put("/prompt-studio", dependencies=[Depends(require_access_token)])
+async def update_prompt_studio(
+    body: PromptStudioUpdateRequest, container: AppContainer = Depends(get_container),
+) -> PromptStudioConfig:
+    try:
+        return await container.settings_service.update_prompt_studio(body)
+    except ValueError as exc:
+        raise HTTPException(422, "无效的提示词设置") from exc
+
+
+@router.post("/prompt-studio/reset", dependencies=[Depends(require_access_token)])
+async def reset_prompt_studio(
+    body: PromptStudioResetRequest | None = None, container: AppContainer = Depends(get_container),
+) -> PromptStudioConfig:
+    try:
+        return await container.settings_service.reset_prompt_studio(body.scenario if body else None)
+    except ValueError as exc:
+        raise HTTPException(422, "无效的提示词场景") from exc
+
+
+@router.post("/prompt-studio/preview", dependencies=[Depends(require_access_token)])
+async def preview_prompt_studio(body: PromptStudioPreviewRequest) -> PromptStudioPreviewResponse:
+    if body.scenario not in STUDIO_SCENARIO_LABELS:
+        raise HTTPException(422, "未知的提示词场景")
+    sample = prompt_builder.render_studio_preview_sample(body.scenario, body.tuning, body.user_profile)
+    return PromptStudioPreviewResponse.model_validate(sample)
+
+
 @router.put("/digest_schedule", dependencies=[Depends(require_access_token)], summary="修改日报/周报自动定时时间")
 async def update_digest_schedule(
     body: DigestScheduleUpdate,
@@ -190,7 +239,8 @@ async def update_digest_schedule(
     return updated
 
 
-@router.post("/test", response_model=TestConnectionResponse, dependencies=[Depends(require_access_token)], summary="一键测试大模型 / ASR 连通性或 B站 / 小黑盒等平台登录态")
+@router.post("/test", response_model=TestConnectionResponse,
+             dependencies=[Depends(require_access_token)], summary="一键测试大模型 / ASR 连通性或 B站 / 小黑盒等平台登录态")
 async def test_settings_connection(
     body: TestConnectionRequest,
     container: AppContainer = Depends(get_container),
@@ -198,7 +248,8 @@ async def test_settings_connection(
     return await container.settings_service.test_connection(body.target)
 
 
-@router.post("/wecom-kf/sync", dependencies=[Depends(require_access_token)], summary="手动触发一次微信客服消息增量拉取（测试/补拉用）")
+@router.post("/wecom-kf/sync", dependencies=[Depends(require_access_token)],
+             summary="手动触发一次微信客服消息增量拉取（测试/补拉用）")
 async def trigger_wecom_kf_sync(
     open_kfid: str = "",
     container: AppContainer = Depends(get_container),
@@ -231,7 +282,8 @@ async def list_backups(
     return await asyncio.to_thread(container.backup_service.list_backups)
 
 
-@router.post("/optimize-db", dependencies=[Depends(require_owner)], summary="一键执行 SQLite PRAGMA optimize + WAL 检查点压缩并返回实时引擎诊断")
+@router.post("/optimize-db", dependencies=[Depends(require_owner)],
+             summary="一键执行 SQLite PRAGMA optimize + WAL 检查点压缩并返回实时引擎诊断")
 async def optimize_database(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:

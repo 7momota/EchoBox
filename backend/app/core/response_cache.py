@@ -1,4 +1,7 @@
 """Per-database immutable responses. Lookups happen inside authenticated endpoints."""
+from __future__ import annotations
+
+import asyncio
 import gzip
 import hashlib
 from collections import OrderedDict
@@ -6,6 +9,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 
 from fastapi import Response
+
+_ASYNC_ENCODE_THRESHOLD = 16384
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,8 +40,11 @@ def weak_tag(body: bytes) -> str:
     return f'W/"{hashlib.sha256(body).hexdigest()[:32]}"'
 
 
-def matches(header: str, tag: str) -> bool:
-    return any(v.strip().removeprefix("W/") in ("*", tag[2:]) for v in header.split(","))
+def matches(header: str | None, tag: str) -> bool:
+    if not header:
+        return False
+    target = tag.removeprefix("W/")
+    return any(v.strip().removeprefix("W/") in ("*", target) for v in header.split(","))
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,9 +55,15 @@ class CachedRepresentation:
     media_type: str = "application/json"
 
     @classmethod
-    def encode(cls, body: bytes):
+    def encode(cls, body: bytes) -> CachedRepresentation:
         compressed = gzip.compress(body, compresslevel=5, mtime=0) if len(body) >= 1024 else None
         return cls(body, compressed, weak_tag(body))
+
+    @classmethod
+    async def encode_async(cls, body: bytes) -> CachedRepresentation:
+        if len(body) > _ASYNC_ENCODE_THRESHOLD:
+            return await asyncio.to_thread(cls.encode, body)
+        return cls.encode(body)
 
     @property
     def size(self) -> int:
@@ -86,6 +100,10 @@ class ResponseCache:
         self._size += value.size
         while self._size > self.max_bytes or len(self._entries) > 512:
             self._size -= self._entries.popitem(last=False)[1].size
+
+    @staticmethod
+    def matches(header: str | None, tag: str) -> bool:
+        return matches(header, tag)
 
     def clear(self) -> None:
         self._entries.clear()

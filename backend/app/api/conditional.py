@@ -8,10 +8,10 @@ from app.core.response_cache import ReadRequest, accepts_gzip, matches, read_req
 
 # Only stable read models. Never tag exports, transient device state or streams.
 _READS = {
-    "list_items", "get_item", "get_item_facets", "get_review_items", "plan", "overview",
-    "list_todos", "replacements", "list_collections", "list_digests", "get_token_usage",
-    "get_knowledge_graph", "get_telemetry_analytics", "list_dossiers", "list_rules",
-    "get_settings_snapshot", "list_backups",
+    "list_items", "get_item", "get_item_facets", "get_item_snapshot", "get_review_items",
+    "plan", "overview", "list_todos", "replacements", "list_collections", "list_digests",
+    "get_token_usage", "get_knowledge_graph", "get_graph_neighbors", "get_telemetry_analytics",
+    "list_dossiers", "get_dossier", "list_rules", "get_settings_snapshot", "list_backups",
 }
 
 

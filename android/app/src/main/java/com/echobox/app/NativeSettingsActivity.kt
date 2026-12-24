@@ -12,6 +12,7 @@ import androidx.lifecycle.lifecycleScope
 import com.echobox.app.data.EchoBoxApiClient
 import com.echobox.app.data.ServerConfigStore
 import com.echobox.app.data.ServerTrust
+import com.echobox.app.data.ShareUploadCoordinator
 import com.echobox.app.widget.EchoBoxWidgetProvider
 import com.echobox.app.worker.OfflineSyncWorker
 import com.google.android.material.switchmaterial.SwitchMaterial
@@ -32,7 +33,7 @@ class NativeSettingsActivity : AppCompatActivity() {
     private val requestPictures = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
     ) { granted ->
-        store.screenshotHints = granted
+        store.screenshotHintsEnabled = granted
         findViewById<SwitchMaterial>(R.id.swScreenshotHints).isChecked = granted
         if (!granted) Toast.makeText(this, "仍可用附件选择单张图片", Toast.LENGTH_SHORT).show()
         setResult(RESULT_OK)
@@ -57,7 +58,7 @@ class NativeSettingsActivity : AppCompatActivity() {
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         setContentView(R.layout.activity_native_settings)
 
-        store = ServerConfigStore(this)
+        store = ServerConfigStore.getInstance(this)
         if (!store.storageAvailable) {
             Toast.makeText(this, "暂时无法访问安全存储，请解锁设备后再试", Toast.LENGTH_LONG).show()
             finish()
@@ -100,7 +101,13 @@ class NativeSettingsActivity : AppCompatActivity() {
                 Toast.makeText(this, "请检查 HTTPS 地址及系统安全存储状态", Toast.LENGTH_LONG).show()
                 return@setOnClickListener
             }
-            store.upsertAndActivateServer(etName.text.toString(), normalized, etToken.text.toString())
+            val profile = store.upsertAndActivateServer(etName.text.toString(), normalized, etToken.text.toString())
+            if (profile.accessToken.isNotBlank()) {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    store.resumeAuthorized(profile)
+                    ShareUploadCoordinator.kick(applicationContext)
+                }
+            }
             etUrl.setText(normalized)
             etToken.setText("")
             EchoBoxWidgetProvider.requestRefresh(applicationContext)
@@ -165,7 +172,13 @@ class NativeSettingsActivity : AppCompatActivity() {
                 withContext(Dispatchers.Main) {
                     btnClaimPair.isEnabled = true
                     if (ok && store.storageAvailable) {
-                        store.upsertAndActivateServer(etName.text.toString(), normalized, result)
+                        val profile = store.upsertAndActivateServer(etName.text.toString(), normalized, result)
+                        if (profile.accessToken.isNotBlank()) {
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                store.resumeAuthorized(profile)
+                                ShareUploadCoordinator.kick(applicationContext)
+                            }
+                        }
                         etUrl.setText(normalized)
                         etToken.setText("")
                         etPairCode.setText("")
@@ -182,21 +195,21 @@ class NativeSettingsActivity : AppCompatActivity() {
         }
 
         findViewById<SwitchMaterial>(R.id.swClipboardHints).apply {
-            isChecked = store.clipboardHints
+            isChecked = store.clipboardHintsEnabled
             setOnCheckedChangeListener { _, checked ->
-                store.clipboardHints = checked
+                store.clipboardHintsEnabled = checked
                 setResult(RESULT_OK)
             }
         }
         val mediaAccess = if (android.os.Build.VERSION.SDK_INT >= 33)
             android.Manifest.permission.READ_MEDIA_IMAGES else android.Manifest.permission.READ_EXTERNAL_STORAGE
         findViewById<SwitchMaterial>(R.id.swScreenshotHints).apply {
-            isChecked = store.screenshotHints && checkSelfPermission(mediaAccess) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            isChecked = store.screenshotHintsEnabled && checkSelfPermission(mediaAccess) == android.content.pm.PackageManager.PERMISSION_GRANTED
             setOnCheckedChangeListener { _, checked ->
                 if (checked && checkSelfPermission(mediaAccess) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
                     requestPictures.launch(mediaAccess)
                 } else {
-                    store.screenshotHints = checked
+                    store.screenshotHintsEnabled = checked
                     setResult(RESULT_OK)
                 }
             }
@@ -234,7 +247,8 @@ class NativeSettingsActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnCookieZhihu).setOnClickListener { openCookieLogin("zhihu") }
 
         findViewById<Button>(R.id.btnSyncOfflineNow).setOnClickListener {
-            OfflineSyncWorker.scheduleNow(applicationContext)
+            ShareUploadCoordinator.kick(applicationContext)
+            OfflineSyncWorker.scheduleNow(applicationContext, replace = true)
             Toast.makeText(this, "📡 已触发后台离线续传任务", Toast.LENGTH_SHORT).show()
         }
 
@@ -261,6 +275,13 @@ class NativeSettingsActivity : AppCompatActivity() {
 
         renderServers()
         refreshQueueCount()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::store.isInitialized && store.storageAvailable) {
+            refreshQueueCount()
+        }
     }
 
     private fun renderServers() {

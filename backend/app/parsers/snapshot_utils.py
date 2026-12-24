@@ -21,7 +21,10 @@ def _save_snapshot_sync(
     out_file = media_root / rel_path
     out_file.parent.mkdir(parents=True, exist_ok=True)
     tmp_file = out_file.with_name(out_file.name + ".tmp")
-    tmp_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_file.write_text(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
     os.replace(tmp_file, out_file)
     return rel_path.replace("\\", "/")
 

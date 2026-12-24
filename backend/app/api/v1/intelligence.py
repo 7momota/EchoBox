@@ -95,7 +95,7 @@ async def list_dossiers(
     response_model=DossierDetail,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_access_token)],
-    summary="一键生成跨源决策研报与观点冲突雷达（Decision Dossier）",
+    summary="一键生成跨源决策研报与观点冲突雷达（支持模式与自定义评判维度）",
 )
 async def generate_dossier(
     body: DossierGenerateRequest,
@@ -263,7 +263,11 @@ async def stream_events(
     container: AppContainer = Depends(get_container),
 ) -> StreamingResponse:
     # Reserve before sending headers, without an await between check and add.
-    events = container.event_bus.subscribe(latest_apk_code=get_latest_apk_code(container.settings.releases_path))
+    last_event_id = request.headers.get("last-event-id") if "headers" in request.scope else None
+    events = container.event_bus.subscribe(
+        latest_apk_code=get_latest_apk_code(container.settings.releases_path),
+        last_event_id=last_event_id,
+    )
     try:
         hello = await anext(events)
     except SubscriberLimitError as exc:

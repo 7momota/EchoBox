@@ -15,7 +15,11 @@ internal object PrivateSnapshots {
     private const val KEY = "echobox_private_snapshots_1"
     private const val LIMIT = 8 * 1024 * 1024
 
-    private fun secret(): SecretKey {
+    @Volatile private var cachedKey: SecretKey? = null
+
+    private fun secret(): SecretKey = cachedKey ?: loadKey().also { cachedKey = it }
+
+    private fun loadKey(): SecretKey {
         val keys = KeyStore.getInstance("AndroidKeyStore").also { it.load(null) }
         (keys.getKey(KEY, null) as? SecretKey)?.let { return it }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")

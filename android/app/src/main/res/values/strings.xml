@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">EchoBox</string>
+    <string name="quick_share_label">⚡ 极速收藏到 EchoBox</string>
     <string name="sc_ingest_short">随手投递</string>
     <string name="sc_ingest_long">⚡ 随手投递链接或想法</string>
     <string name="sc_voice_short">语音速记</string>

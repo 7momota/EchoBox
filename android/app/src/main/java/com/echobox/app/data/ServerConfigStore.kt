@@ -28,12 +28,18 @@ data class OfflineQueueEntry(
     val durationSec: Double,
     val createdAtMs: Long,
     val serverId: String = "",
+    val batchId: String = "",
+    val attempts: Int = 0,
+    val lastError: String = "",
+    val pausedAuth: Boolean = false,
 )
 
-class ServerConfigStore(private val context: Context) {
+class ServerConfigStore private constructor(context: Context) {
+    private val context = context.applicationContext
+    @Volatile private var servers: List<ServerProfile>? = null
+    @Volatile private var activeServerId: String? = null
 
-    private val encrypted: SharedPreferences? by lazy(LazyThreadSafetyMode.PUBLICATION) {
-        synchronized(LOCK) {
+    private val encrypted: SharedPreferences? by lazy(LOCK) {
             runCatching {
                 val masterKey = MasterKey.Builder(context)
                     .setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
@@ -43,7 +49,6 @@ class ServerConfigStore(private val context: Context) {
                     EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
                 ).also { migrateLegacy(it) }
             }.getOrNull()
-        }
     }
 
     val storageAvailable: Boolean get() = encrypted != null
@@ -81,7 +86,11 @@ class ServerConfigStore(private val context: Context) {
     val offlineQueueDir: File
         get() = File(context.filesDir, "offline_queue").apply { mkdirs() }
 
-    fun getServers(): List<ServerProfile> {
+    fun getServers(): List<ServerProfile> = synchronized(LOCK) {
+        servers ?: java.util.Collections.unmodifiableList(loadServers()).also { servers = it }
+    }
+
+    private fun loadServers(): List<ServerProfile> {
         if (!storageAvailable) return emptyList()
         val raw = prefs.getString(KEY_SERVERS, null)
         if (raw.isNullOrBlank()) {
@@ -123,7 +132,7 @@ class ServerConfigStore(private val context: Context) {
         }
     }
 
-    fun saveServers(list: List<ServerProfile>) {
+    private fun saveServers(list: List<ServerProfile>) {
         val arr = JSONArray()
         for (s in list) {
             arr.put(
@@ -135,21 +144,23 @@ class ServerConfigStore(private val context: Context) {
             )
         }
         prefs.edit().putString(KEY_SERVERS, arr.toString()).apply()
+        servers = null
     }
 
-    fun getActiveServer(): ServerProfile {
+    fun getActiveServer(): ServerProfile = synchronized(LOCK) {
         val servers = getServers()
-        val activeId = encrypted?.getString(KEY_ACTIVE_SERVER_ID, null)
+        val activeId = activeServerId ?: encrypted?.getString(KEY_ACTIVE_SERVER_ID, "")?.also { activeServerId = it }
         return servers.firstOrNull { it.id == activeId }
             ?: servers.firstOrNull()
             ?: ServerProfile("default_ecs", "EchoBox 云端默认", ServerTrust.DEFAULT, "")
     }
 
-    fun setActiveServerId(id: String) {
+    fun setActiveServerId(id: String) = synchronized(LOCK) {
         prefs.edit().putString(KEY_ACTIVE_SERVER_ID, id).apply()
+        activeServerId = id
     }
 
-    fun upsertAndActivateServer(name: String, baseUrl: String, accessToken: String): ServerProfile {
+    fun upsertAndActivateServer(name: String, baseUrl: String, accessToken: String): ServerProfile = synchronized(LOCK) {
         val cleanUrl = normalizeBaseUrl(baseUrl)
         require(ServerTrust.valid(cleanUrl))
         val cleanName = name.trim().ifEmpty { cleanUrl.removePrefix("https://").removePrefix("http://") }
@@ -187,26 +198,69 @@ class ServerConfigStore(private val context: Context) {
         true
     }
 
-    fun deleteServer(id: String) {
+    fun deleteServer(id: String): Unit = synchronized(LOCK) {
         val list = getServers().filterNot { it.id == id }
-        if (list.isEmpty()) return
+        if (list.isEmpty() || getOfflineQueue().any { it.serverId == id }) return
         saveServers(list)
         if (prefs.getString(KEY_ACTIVE_SERVER_ID, null) == id) {
             setActiveServerId(list.first().id)
         }
     }
 
+    @Volatile private var biometricLockEnabledCache: Boolean? = null
     var biometricLockEnabled: Boolean
-        get() = encrypted?.getBoolean(KEY_BIOMETRIC_LOCK, false) ?: true
-        set(value) = prefs.edit().putBoolean(KEY_BIOMETRIC_LOCK, value).apply()
+        get() = biometricLockEnabledCache ?: synchronized(LOCK) {
+            biometricLockEnabledCache ?: (encrypted?.getBoolean(KEY_BIOMETRIC_LOCK, false) ?: true)
+                .also { biometricLockEnabledCache = it }
+        }
+        set(value) = synchronized(LOCK) {
+            prefs.edit().putBoolean(KEY_BIOMETRIC_LOCK, value).apply()
+            biometricLockEnabledCache = value
+        }
 
-    var screenshotHints: Boolean
-        get() = encrypted?.getBoolean("suggest_recent_screens", false) == true
-        set(value) = prefs.edit().putBoolean("suggest_recent_screens", value).apply()
+    @Volatile private var screenshotHintsEnabledCache: Boolean? = null
+    var screenshotHintsEnabled: Boolean
+        get() = screenshotHintsEnabledCache ?: synchronized(LOCK) {
+            screenshotHintsEnabledCache ?: (encrypted?.getBoolean("suggest_recent_screens", false) ?: false)
+                .also { screenshotHintsEnabledCache = it }
+        }
+        set(value) = synchronized(LOCK) {
+            prefs.edit().putBoolean("suggest_recent_screens", value).apply()
+            screenshotHintsEnabledCache = value
+        }
 
-    var clipboardHints: Boolean
-        get() = encrypted?.getBoolean("suggest_clipboard_links", false) == true
-        set(value) = prefs.edit().putBoolean("suggest_clipboard_links", value).apply()
+    @Volatile private var clipboardHintsEnabledCache: Boolean? = null
+    var clipboardHintsEnabled: Boolean
+        get() = clipboardHintsEnabledCache ?: synchronized(LOCK) {
+            clipboardHintsEnabledCache ?: (encrypted?.getBoolean("suggest_clipboard_links", false) ?: false)
+                .also { clipboardHintsEnabledCache = it }
+        }
+        set(value) = synchronized(LOCK) {
+            prefs.edit().putBoolean("suggest_clipboard_links", value).apply()
+            clipboardHintsEnabledCache = value
+        }
+
+    @Volatile private var instantShareEnabledCache: Boolean? = null
+    var instantShareEnabled: Boolean
+        get() = instantShareEnabledCache ?: synchronized(LOCK) {
+            instantShareEnabledCache ?: (encrypted?.getBoolean("instant_share", true) ?: true)
+                .also { instantShareEnabledCache = it }
+        }
+        set(value) = synchronized(LOCK) {
+            prefs.edit().putBoolean("instant_share", value).apply()
+            instantShareEnabledCache = value
+        }
+
+    @Volatile private var autoSubmitShareEnabledCache: Boolean? = null
+    var autoSubmitShareEnabled: Boolean
+        get() = autoSubmitShareEnabledCache ?: synchronized(LOCK) {
+            autoSubmitShareEnabledCache ?: (encrypted?.getBoolean("auto_submit_share", false) ?: false)
+                .also { autoSubmitShareEnabledCache = it }
+        }
+        set(value) = synchronized(LOCK) {
+            prefs.edit().putBoolean("auto_submit_share", value).apply()
+            autoSubmitShareEnabledCache = value
+        }
 
     var lastPollIso: String?
         get() = encrypted?.getString(KEY_LAST_POLL_ISO, null)
@@ -216,17 +270,20 @@ class ServerConfigStore(private val context: Context) {
         get() = prefs.getString(KEY_LAST_CLIP_URL, "") ?: ""
         set(value) = prefs.edit().putString(KEY_LAST_CLIP_URL, value).apply()
 
-    fun isEventNotified(eventKey: String): Boolean {
-        val set = prefs.getStringSet(KEY_NOTIFIED_EVENTS, emptySet()) ?: emptySet()
-        return set.contains(eventKey)
+    private fun notifiedEvents(): List<String> {
+        val raw = prefs.getString("notified_order", null)
+            ?: return prefs.getStringSet(KEY_NOTIFIED_EVENTS, emptySet()).orEmpty().toList()
+        return runCatching {
+            val array = JSONArray(raw)
+            List(array.length()) { array.getString(it) }
+        }.getOrDefault(emptyList())
     }
 
-    fun markEventNotified(eventKey: String) {
-        val cur = (prefs.getStringSet(KEY_NOTIFIED_EVENTS, emptySet()) ?: emptySet()).toMutableSet()
-        cur.add(eventKey)
-        // Bound history size cleanly
-        val trimmed = if (cur.size > 120) cur.toList().takeLast(80).toSet() else cur
-        prefs.edit().putStringSet(KEY_NOTIFIED_EVENTS, trimmed).apply()
+    fun isEventNotified(eventKey: String) = synchronized(LOCK) { eventKey in notifiedEvents() }
+
+    fun markEventNotified(eventKey: String) = synchronized(LOCK) {
+        val ordered = (notifiedEvents() + eventKey).distinct().takeLast(80)
+        prefs.edit().remove(KEY_NOTIFIED_EVENTS).putString("notified_order", JSONArray(ordered).toString()).apply()
     }
 
     // ==================== Offline Cache (Feed / Details / Todos / Collections) ====================
@@ -281,8 +338,7 @@ class ServerConfigStore(private val context: Context) {
     }
 
     // ==================== Persistent Offline Ingest Queue ====================
-    @Synchronized
-    fun getOfflineQueue(): List<OfflineQueueEntry> {
+    fun getOfflineQueue(): List<OfflineQueueEntry> = synchronized(LOCK) {
         val raw = encrypted?.getString(KEY_OFFLINE_QUEUE, null) ?: return emptyList()
         val originalOwner = getActiveServer().id
         return try {
@@ -300,6 +356,10 @@ class ServerConfigStore(private val context: Context) {
                     mimeType = o.optString("mimeType", "application/octet-stream"),
                     durationSec = o.optDouble("durationSec", 0.0),
                     createdAtMs = o.optLong("createdAtMs", System.currentTimeMillis()),
+                    batchId = o.optString("batchId", ""),
+                    attempts = o.optInt("attempts", 0),
+                    lastError = o.optString("lastError", ""),
+                    pausedAuth = o.optBoolean("pausedAuth", false),
                     serverId = o.optString("serverId", "").ifBlank { originalOwner },
                 )
             }
@@ -314,26 +374,39 @@ class ServerConfigStore(private val context: Context) {
         if (entries.isNotEmpty() && runCatching {
             val rows = JSONArray(old)
             rows.length() == entries.size && (0 until rows.length()).any {
-                rows.getJSONObject(it).optString("serverId").isBlank()
+                rows.getJSONObject(it).optString("serverId").isBlank() || rows.getJSONObject(it).optString("id").isBlank()
             }
         }.getOrDefault(false)) saveOfflineQueue(entries)
     }
 
-    fun enqueueOffline(entry: OfflineQueueEntry) = synchronized(LOCK) {
-        val list = getOfflineQueue().toMutableList()
-        list.add(entry.copy(serverId = entry.serverId.ifBlank { getActiveServer().id }))
-        saveOfflineQueue(list)
+    fun enqueueOffline(entry: OfflineQueueEntry) = enqueueAll(listOf(entry), getActiveServer())
+
+    fun enqueueAll(entries: List<OfflineQueueEntry>, owner: ServerProfile) = synchronized(LOCK) {
+        check(owner == getActiveServer() && entries.all { it.serverId.isBlank() || it.serverId == owner.id })
+        saveOfflineQueue(getOfflineQueue() + entries.map { it.copy(serverId = owner.id) })
     }
 
-    fun removeOfflineEntry(id: String) = synchronized(LOCK) {
-        val cur = getOfflineQueue()
-        cur.firstOrNull { it.id == id }?.localFilePath?.takeIf { it.isNotBlank() }?.let { path ->
+    fun resumeAuthorized(server: ServerProfile) = synchronized(LOCK) {
+        if (server.accessToken.isBlank() || server !in getServers()) return@synchronized
+        val queue = getOfflineQueue()
+        if (queue.any { it.serverId == server.id && it.pausedAuth }) {
+            saveOfflineQueue(queue.map {
+                if (it.serverId == server.id) it.copy(pausedAuth = false) else it
+            })
+        }
+    }
+
+    // Apply only claimed rows so concurrent shares and other server queues survive.
+    fun settle(updates: Map<String, OfflineQueueEntry?>) = synchronized(LOCK) {
+        val current = getOfflineQueue()
+        saveOfflineQueue(current.mapNotNull { if (updates.containsKey(it.id)) updates[it.id] else it })
+        for (entry in current) {
+            if (entry.id !in updates || updates[entry.id] != null || entry.localFilePath.isBlank()) continue
             runCatching {
-                val owned = File(path).canonicalFile
-                if (owned.parentFile == offlineQueueDir.canonicalFile) owned.delete()
+                val file = File(entry.localFilePath).canonicalFile
+                if (file.parentFile == offlineQueueDir.canonicalFile) file.delete()
             }
         }
-        saveOfflineQueue(cur.filterNot { it.id == id })
     }
 
     private fun saveOfflineQueue(list: List<OfflineQueueEntry>) {
@@ -347,6 +420,10 @@ class ServerConfigStore(private val context: Context) {
                     .put("userNote", e.userNote)
                     .put("collectionId", e.collectionId)
                     .put("serverId", e.serverId)
+                    .put("batchId", e.batchId)
+                    .put("attempts", e.attempts)
+                    .put("lastError", e.lastError)
+                    .put("pausedAuth", e.pausedAuth)
                     .put("localFilePath", e.localFilePath)
                     .put("filename", e.filename)
                     .put("mimeType", e.mimeType)
@@ -354,10 +431,22 @@ class ServerConfigStore(private val context: Context) {
                     .put("createdAtMs", e.createdAtMs)
             )
         }
-        prefs.edit().putString(KEY_OFFLINE_QUEUE, arr.toString()).apply()
+        val previous = prefs.getString(KEY_OFFLINE_QUEUE, null)
+        if (!prefs.edit().putString(KEY_OFFLINE_QUEUE, arr.toString()).commit()) {
+            // SharedPreferences updates its memory map even on an unsuccessful disk write.
+            prefs.edit().putString(KEY_OFFLINE_QUEUE, previous).commit()
+            error("无法保存离线队列")
+        }
     }
 
     companion object {
+        @Volatile private var instance: ServerConfigStore? = null
+
+        fun getInstance(context: Context): ServerConfigStore =
+            instance ?: synchronized(LOCK) {
+                instance ?: ServerConfigStore(context.applicationContext).also { instance = it }
+            }
+
         private val LOCK = Any()
         private val CACHE_LOCK = Any()
         private val CACHE_KEY = Regex("[a-zA-Z0-9._-]{1,90}")

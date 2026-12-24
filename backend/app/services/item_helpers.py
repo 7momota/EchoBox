@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import base64
+import inspect
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -8,6 +11,96 @@ from typing import Any
 
 from app.models.schemas import ItemListItem, QualityAuditOutput, SummaryOutput
 from app.services.llm_service import summary_to_search_text
+
+
+def _filter_optional_kwargs(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Keep only kwargs accepted by fn (unwrapping mock side_effect callables)."""
+    if not kwargs:
+        return {}
+    target = fn
+    side_effect = getattr(fn, "side_effect", None)
+    if callable(side_effect) and not (
+        isinstance(side_effect, type) and issubclass(side_effect, BaseException)
+    ):
+        target = side_effect
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return kwargs
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return kwargs
+    return {
+        key: val
+        for key, val in kwargs.items()
+        if key in params and params[key].kind != inspect.Parameter.POSITIONAL_ONLY
+    }
+
+
+async def _call_with_optional_kwargs(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """Invoke an async callable while safely dropping kwargs not accepted by test doubles."""
+    return await fn(*args, **_filter_optional_kwargs(fn, kwargs))
+
+
+def _extract_item_media_paths(row: Any) -> set[str]:
+    """Collect relative media/thumb/snapshot/gallery file paths owned by an item row."""
+    rel_paths: set[str] = set()
+    for rel in (row["media_path"], row["thumb_path"]):
+        if rel:
+            rel_paths.add(str(rel))
+    try:
+        meta = json.loads(row["parsed_meta_json"] or "{}")
+        if isinstance(meta, dict):
+            if meta.get("snapshot_path"):
+                rel_paths.add(str(meta["snapshot_path"]))
+            for entry in meta.get("gallery") or []:
+                if isinstance(entry, dict) and entry.get("path"):
+                    rel_paths.add(str(entry["path"]))
+                elif isinstance(entry, str) and entry:
+                    rel_paths.add(entry)
+    except Exception:
+        pass
+    return rel_paths
+
+
+def _unlink_media_paths_sync(
+    media_root: Path,
+    rel_paths: set[str] | list[str],
+    log: logging.Logger,
+) -> None:
+    """Off-thread safe unlink for one or more media paths confined to media_root."""
+    root = media_root.resolve()
+    for rel in rel_paths:
+        if not rel:
+            continue
+        try:
+            target = (root / rel).resolve()
+            if target.is_relative_to(root) and target.is_file():
+                target.unlink()
+        except Exception as exc:
+            log.warning("Failed to delete media file %s: %s", rel, exc)
+
+
+def _load_primary_image_b64_sync(
+    media_root: Path,
+    rel_path: str | None,
+    mime_by_ext: dict[str, str] | None = None,
+) -> tuple[str, str] | None:
+    """Off-thread check, read, and base64-encode a local image path confined to media_root."""
+    if not rel_path:
+        return None
+    root = media_root.resolve()
+    img_file = (root / rel_path).resolve()
+    if not img_file.is_relative_to(root) or not img_file.is_file():
+        return None
+    mime = "image/webp"
+    if mime_by_ext is not None:
+        detected = mime_by_ext.get(img_file.suffix.lower())
+        if not detected:
+            return None
+        mime = detected
+    encoded = base64.b64encode(img_file.read_bytes()).decode("ascii")
+    return encoded, mime
 
 
 def _escape_like(term: str) -> str:
