@@ -365,6 +365,28 @@ CREATE TABLE IF NOT EXISTS radar_feeds (
 
 CREATE INDEX IF NOT EXISTS idx_radar_feeds_enabled ON radar_feeds(is_enabled, last_checked_at);
 
+-- V4.6 Multi-Platform Keyword Radar (HeyBox / PerfectWorld / Bilibili / Xiaohongshu / Douyin)
+CREATE TABLE IF NOT EXISTS radar_queries (
+    id                      TEXT PRIMARY KEY,
+    name                    TEXT NOT NULL,
+    keywords                TEXT NOT NULL,
+    keyword_exclude         TEXT NOT NULL DEFAULT '',
+    platforms_json          TEXT NOT NULL DEFAULT '["heybox","perfectworld","bilibili","xiaohongshu","douyin"]',
+    collection_id           TEXT,
+    is_enabled              INTEGER NOT NULL DEFAULT 1,
+    poll_interval_min       INTEGER NOT NULL DEFAULT 60,
+    max_items_per_platform  INTEGER NOT NULL DEFAULT 5,
+    last_checked_at         TEXT,
+    last_status             TEXT DEFAULT 'idle',
+    last_error              TEXT,
+    platform_status_json    TEXT NOT NULL DEFAULT '{}',
+    total_ingested          INTEGER NOT NULL DEFAULT 0,
+    created_at              TEXT NOT NULL,
+    updated_at              TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_radar_queries_enabled ON radar_queries(is_enabled, last_checked_at);
+
 -- V4.0 Smart Auto-Routing Rules Engine
 CREATE TABLE IF NOT EXISTS auto_rules (
     id              TEXT PRIMARY KEY,

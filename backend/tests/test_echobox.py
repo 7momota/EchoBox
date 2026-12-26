@@ -3150,7 +3150,7 @@ async def test_heybox_cookie_live_health_check_and_douyin_cookie(
             assert "盒友测试号" in r4["message"]
             assert "天" in r4["message"]
 
-            # 6. Douyin cookie update & check
+            # 6. Douyin cookie update & live account verification
             upd_dy = await client.put(
                 "/api/v1/settings/cookies",
                 headers=headers,
@@ -3158,8 +3158,14 @@ async def test_heybox_cookie_live_health_check_and_douyin_cookie(
             )
             assert upd_dy.status_code == 200
             assert upd_dy.json()["cookies"]["douyin_configured"] is True
+            respx_mock.get("https://www.douyin.com/passport/web/account/info/").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={"message": "success", "data": {"user_id": 10086, "screen_name": "抖音测试号"}},
+                )
+            )
             r_dy = (await client.post("/api/v1/settings/test", headers=headers, json={"target": "cookie_douyin"})).json()
-            assert r_dy["ok"] is True and "会话凭证" in r_dy["message"]
+            assert r_dy["ok"] is True and "抖音测试号" in r_dy["message"]
 
 
 @pytest.mark.asyncio

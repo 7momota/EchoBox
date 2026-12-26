@@ -5,7 +5,6 @@ import copy
 import json
 import re
 import struct
-import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -14,8 +13,6 @@ import httpx
 from app.core.config import Settings
 from app.core.crypto import CryptoManager, mask_secret
 from app.core.db import Database
-from app.core.http_client import get_shared_http_client
-from app.core.net_guard import sanitize_header_value
 from app.models.domain import utc_now_iso
 from app.models.schemas import (
     CookieSettingsUpdate,
@@ -27,20 +24,10 @@ from app.models.schemas import (
     PromptTuning,
     TestConnectionResponse,
 )
-from app.parsers.bilibili_parser import parse_bilibili_cookie_input
+from app.services.cookie_probe import _sanitize_error_detail, clear_probe_cache, probe_platform_cookie
 from app.services.kf_gate import KfGate
 from app.services.pair_gate import DevicePairGate
 from app.services.prompt_defaults import DEFAULT_PROMPTS, STUDIO_SCENARIO_LABELS
-
-
-def _sanitize_error_detail(exc: Exception | str) -> str:
-    # Strip request URLs and common credential formats before truncating.
-    prefix = f"{type(exc).__name__} " if isinstance(exc, Exception) else ""
-    text = re.sub(r"(?i)\bhttps?://[^\s]+", "[URL]", str(exc))
-    text = re.sub(r"(?i)\b(?:bearer\s+|sk-)[^\s]+", "[redacted]", text)
-    text = re.sub(r"(?i)\b(?:api[_-]?key|token|cookie|authorization)['\"]?\s*[:=].*",
-                  "[redacted]", text, flags=re.S)
-    return (prefix + " ".join(text.split()))[:160]
 
 
 def _validate_base_url(value: str) -> None:
@@ -342,6 +329,7 @@ class SettingsService:
         if payload.zhihu_cookie is not None:
             current["zhihu_cookie"] = payload.zhihu_cookie.strip()
         await self._set_raw("cookies", current, is_secret=True)
+        clear_probe_cache()
         return await self.get_masked_settings()
 
     async def update_prompts(self, payload: PromptSettingsUpdate) -> dict[str, Any]:
@@ -415,187 +403,10 @@ class SettingsService:
                 return TestConnectionResponse(ok=False, target=target,
                                               message=f"调用失败: {_sanitize_error_detail(exc)}")
 
-        if target == "cookie_bilibili":
-            cookies = await self.get_cookies()
-            sess = cookies.get("bilibili_sessdata", "")
-            if not sess:
-                return TestConnectionResponse(ok=False, target=target, message="尚未配置 B站 SESSDATA")
-            try:
-                parsed_cookies = parse_bilibili_cookie_input(sess)
-                cookie_header = "; ".join(f"{k}={v}" for k, v in parsed_cookies.items())
-                client = get_shared_http_client()
-                resp = await client.get(
-                    "https://api.bilibili.com/x/web-interface/nav",
-                    headers={
-                        "User-Agent": "Mozilla/5.0",
-                        "Referer": "https://www.bilibili.com/",
-                        "Cookie": cookie_header,
-                    },
-                    timeout=12.0,
-                )
-                data = resp.json().get("data") or {}
-                if data.get("isLogin"):
-                    uname = data.get("uname", "已登录用户")
-                    return TestConnectionResponse(
-                        ok=True,
-                        target=target,
-                        message=f"B站 Cookie 有效（当前账号: {uname}）",
-                    )
-                return TestConnectionResponse(
-                    ok=False,
-                    target=target,
-                    message="B站 Cookie 已失效，请重新粘贴 SESSDATA",
-                )
-            except Exception as exc:
-                return TestConnectionResponse(ok=False, target=target,
-                                              message=f"检测异常: {_sanitize_error_detail(exc)}")
-
-        if target == "cookie_heybox":
-            cookies = await self.get_cookies()
-            raw = sanitize_header_value(cookies.get("heybox_cookie", ""))
-            if raw.lower().startswith("cookie:"):
-                raw = raw.split(":", 1)[1].strip()
-            if not raw:
-                return TestConnectionResponse(ok=False, target=target, message="尚未配置小黑盒 Cookie")
-
-            cookie_keys: set[str] = set()
-            for pair in raw.split(";"):
-                if "=" in pair:
-                    k, v = pair.split("=", 1)
-                    if k.strip() and v.strip():
-                        cookie_keys.add(k.strip().lower())
-            has_pkey = bool(cookie_keys & {"user_pkey", "pkey"})
-
-            try:
-                client = get_shared_http_client()
-                resp = await client.get(
-                    "https://api.xiaoheihe.cn/account/restore_login",
-                    headers={
-                        "User-Agent": (
-                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                        ),
-                        "Origin": "https://www.xiaoheihe.cn",
-                        "Referer": "https://www.xiaoheihe.cn/",
-                        "Accept": "application/json, text/plain, */*",
-                        "Accept-Language": "zh-CN,zh;q=0.9",
-                        "Cookie": raw,
-                    },
-                    params={
-                        "app": "heybox",
-                        "os_type": "web",
-                        "x_app": "heybox_website",
-                        "x_client_type": "web",
-                        "x_os_type": "Windows",
-                    },
-                    timeout=12.0,
-                )
-                if resp.status_code != 200:
-                    return TestConnectionResponse(
-                        ok=False,
-                        target=target,
-                        message=f"小黑盒接口返回 HTTP {resp.status_code}，请稍后重试",
-                    )
-                payload = resp.json() if resp.content else {}
-                if not isinstance(payload, dict):
-                    return TestConnectionResponse(ok=False, target=target, message="小黑盒接口返回格式异常")
-
-                st = str(payload.get("status") or "").lower()
-                msg = str(payload.get("msg") or "").strip()
-                result = payload["result"] if isinstance(payload.get("result"), dict) else {}
-                acc = result["account_detail"] if isinstance(result.get("account_detail"), dict) else {}
-                prof = result["profile"] if isinstance(result.get("profile"), dict) else {}
-
-                if st == "ok" and (acc.get("userid") or acc.get("username")
-                                   or prof.get("heybox_id") or prof.get("nickname")):
-                    uname = str(acc.get("username") or prof.get("nickname") or "已登录用户").strip()
-                    exp_hint = ""
-                    exp_raw = result.get("expire_at")
-                    try:
-                        exp_ts = float(exp_raw) if exp_raw else 0.0
-                        if exp_ts > time.time() + 3600:
-                            days_left = max(1, int((exp_ts - time.time()) // 86400))
-                            exp_hint = f"，有效期剩余约 {days_left} 天"
-                    except (TypeError, ValueError):
-                        pass
-                    return TestConnectionResponse(
-                        ok=True,
-                        target=target,
-                        message=f"小黑盒 Cookie 有效（当前账号: {uname}{exp_hint}）",
-                    )
-                if st == "show_captcha" or "captcha" in st:
-                    return TestConnectionResponse(
-                        ok=False,
-                        target=target,
-                        message="小黑盒触发安全验证，请重新登录同步 Cookie 后再试",
-                    )
-                if not has_pkey:
-                    return TestConnectionResponse(
-                        ok=False,
-                        target=target,
-                        message="小黑盒 Cookie 未包含登录凭证（缺少 user_pkey，可能是未登录游客 Cookie），请先完成账号登录再同步",
-                    )
-                return TestConnectionResponse(
-                    ok=False,
-                    target=target,
-                    message=f"小黑盒 Cookie 已失效{f'（{_sanitize_error_detail(msg)}）' if msg else ''}，请重新登录同步",
-                )
-            except Exception as exc:
-                return TestConnectionResponse(ok=False, target=target,
-                                              message=f"小黑盒登录态检测异常: {_sanitize_error_detail(exc)}")
-
-        if target == "cookie_douyin":
-            cookies = await self.get_cookies()
-            raw = sanitize_header_value(cookies.get("douyin_cookie", ""))
-            if raw.lower().startswith("cookie:"):
-                raw = raw.split(":", 1)[1].strip()
-            if not raw:
-                return TestConnectionResponse(ok=False, target=target,
-                                              message="尚未配置抖音 Cookie（大多数公开视频无需 Cookie 即可解析）")
-            cookie_keys = {
-                pair.split("=", 1)[0].strip().lower()
-                for pair in raw.split(";")
-                if "=" in pair and pair.split("=", 1)[0].strip() and pair.split("=", 1)[1].strip()
-            }
-            if cookie_keys & {"sessionid", "sessionid_ss", "sid_tt", "sid_guard"}:
-                return TestConnectionResponse(
-                    ok=True,
-                    target=target,
-                    message="已保存抖音登录 Cookie（含账号会话凭证，将在下次抓取抖音视频/图文时生效）",
-                )
-            if cookie_keys & {"ttwid", "passport_csrf_token", "odin_tt"}:
-                return TestConnectionResponse(
-                    ok=True,
-                    target=target,
-                    message="已保存抖音访客/基础 Cookie（建议登录后同步以获得更高成功率）",
-                )
-            return TestConnectionResponse(
-                ok=False,
-                target=target,
-                message="抖音 Cookie 格式似乎不完整（未检测到 sessionid / ttwid），请重新复制或一键登录同步",
-            )
-
-        if target == "cookie_xiaohongshu":
-            cookies = await self.get_cookies()
-            raw = cookies.get("xiaohongshu_cookie", "")
-            if not raw:
-                return TestConnectionResponse(ok=False, target=target, message="尚未配置小红书 Cookie")
-            return TestConnectionResponse(
-                ok=True,
-                target=target,
-                message="已保存小红书 Cookie（将在下次抓取小红书笔记时生效）",
-            )
-
-        if target == "cookie_zhihu":
-            cookies = await self.get_cookies()
-            raw = cookies.get("zhihu_cookie", "")
-            if not raw:
-                return TestConnectionResponse(ok=False, target=target, message="尚未配置知乎 Cookie")
-            return TestConnectionResponse(
-                ok=True,
-                target=target,
-                message="已保存知乎 Cookie（将在下次抓取知乎回答/专栏时生效）",
-            )
+        if target.startswith("cookie_"):
+            platform = target.removeprefix("cookie_")
+            key = "bilibili_sessdata" if platform == "bilibili" else f"{platform}_cookie"
+            return await probe_platform_cookie(platform, (await self.get_cookies()).get(key, ""))
 
         if target == "asr":
             asr = await self.get_asr_config()

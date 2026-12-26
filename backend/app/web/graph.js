@@ -39,6 +39,8 @@
       edges: [],
       adj: new Map(),
       nodeById: new Map(),
+      hitGrid: null,
+      hitCell: 64,
       physics: null,
       rect: null,
       camX: 0,
@@ -147,6 +149,7 @@
         const ring = n.kind === 'entity' ? radiusBase * 0.52 : radiusBase * (0.78 + (idx % 3) * 0.14);
         return {
           ...n,
+          _idx: idx,
           x: Math.cos(angle) * ring + (Math.sin(idx * 17) * 18),
           y: Math.sin(angle) * ring + (Math.cos(idx * 13) * 18),
           vx: 0,
@@ -169,6 +172,7 @@
       });
       _graphSim.nodes = nodes;
       _graphSim.nodeById = nodeMap;
+      _graphSim.hitGrid = null;
       _graphSim.draggingNode = null;
       _graphSim.panning = false;
       _graphSim.hoverId = null;
@@ -199,11 +203,14 @@
         // one dense grid cell, retaining the loop cursors across frames.
         if (sim.rect && sim.physics && !sim.draggingNode) {
           const deadline = performance.now() + 3.5;
+          let stepped = false;
           while (performance.now() < deadline) {
+            stepped = true;
             if (!sim.physics.next().done) continue;
             sim.physics = ++sim.ticks < sim.maxTicks ? tickForceLayout() : null;
             break;
           }
+          if (stepped) sim.hitGrid = null;
         }
         drawForceGraph(Boolean(sim.physics));
         if (sim.rect && sim.physics && !sim.draggingNode) scheduleGraphDraw();
@@ -444,13 +451,44 @@
       };
     }
 
-    function _findGraphNodeAt(wx, wy) {
-      for (let i = _graphSim.nodes.length - 1; i >= 0; i--) {
-        const nd = _graphSim.nodes[i];
-        const hitR = nd.r + 7 / _graphSim.scale;
-        if ((nd.x - wx) ** 2 + (nd.y - wy) ** 2 <= hitR * hitR) return nd;
+    function _rebuildGraphHitGrid() {
+      const cell = _graphSim.hitCell || 64;
+      const grid = new Map();
+      const nodes = _graphSim.nodes;
+      for (let i = 0; i < nodes.length; i++) {
+        const nd = nodes[i];
+        const key = Math.floor(nd.x / cell) * 65536 + Math.floor(nd.y / cell);
+        let bucket = grid.get(key);
+        if (!bucket) { bucket = []; grid.set(key, bucket); }
+        bucket.push(nd);
       }
-      return null;
+      _graphSim.hitGrid = grid;
+    }
+
+    function _findGraphNodeAt(wx, wy) {
+      if (!Number.isFinite(wx) || !Number.isFinite(wy) || !_graphSim.nodes.length) return null;
+      if (!_graphSim.hitGrid) _rebuildGraphHitGrid();
+      const cell = _graphSim.hitCell || 64;
+      const cx = Math.floor(wx / cell), cy = Math.floor(wy / cell);
+      const pad = 7 / _graphSim.scale;
+      let best = null, bestIdx = -1;
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          const bucket = _graphSim.hitGrid.get((cx + dx) * 65536 + (cy + dy));
+          if (!bucket) continue;
+          for (let i = bucket.length - 1; i >= 0; i--) {
+            const nd = bucket[i];
+            if (nd._idx <= bestIdx) break;
+            const hitR = nd.r + pad;
+            if ((nd.x - wx) ** 2 + (nd.y - wy) ** 2 <= hitR * hitR) {
+              best = nd;
+              bestIdx = nd._idx;
+              break;
+            }
+          }
+        }
+      }
+      return best;
     }
 
     function bindForceGraphEvents() {
@@ -501,6 +539,7 @@
           const w = _graphScreenToWorld(canvas, e.clientX, e.clientY);
           _graphSim.draggingNode.x = w.x;
           _graphSim.draggingNode.y = w.y;
+          _graphSim.hitGrid = null;
           scheduleGraphDraw();
           return;
         }
@@ -532,6 +571,7 @@
         const dragged = _graphSim.draggingNode;
         _graphSim.draggingNode = null;
         _graphSim.panning = false;
+        if (dragged) _graphSim.hitGrid = null;
         scheduleGraphDraw();
         if (moved < 6) {
           const w = _graphScreenToWorld(canvas, e.clientX, e.clientY);
@@ -718,16 +758,12 @@
       showToast('⚡ AI 正在交叉比对多条情报，生成决策研报...');
       const epoch = sessionEpoch;
       try {
-        const detail = await apiFetch('/api/v1/intelligence/dossiers/generate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            topic: finalTopic.trim(),
-            item_ids: ids,
-            dossier_mode: effMode,
-            include_quarantined: true,
-            max_items: Math.min(20, Math.max(2, ids.length)),
-          }),
+        const detail = await apiJson('/api/v1/intelligence/dossiers/generate', 'POST', {
+          topic: finalTopic.trim(),
+          item_ids: ids,
+          dossier_mode: effMode,
+          include_quarantined: true,
+          max_items: Math.min(20, Math.max(2, ids.length)),
         });
         if (epoch !== sessionEpoch || !state.token) return null;
         if (state.currentDetailId && typeof closeDetail === 'function') closeDetail();
@@ -755,10 +791,8 @@
       const btn = document.getElementById('btnGenDossier');
       if (btn) { btn.disabled = true; btn.textContent = '⚡ 跨源交叉研判中...'; }
       try {
-        const detail = await apiFetch('/api/v1/intelligence/dossiers/generate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ topic, collection_id: colId || null, include_quarantined: includeQ, max_items: 12 }),
+        const detail = await apiJson('/api/v1/intelligence/dossiers/generate', 'POST', {
+          topic, collection_id: colId || null, include_quarantined: includeQ, max_items: 12,
         });
         showToast(`✅ 决策研报已生成（交叉比对 ${detail.item_count} 条情报，检出 ${detail.conflict_count} 项冲突）`);
         _lruSet(state.dossierCache, detail.id, detail, 30);
@@ -908,18 +942,31 @@
       if (dir !== 0) playGeminiSlideIn(pane, dir);
     }
 
+    async function apiAction(url, opts, okMsg, afterDone) {
+      try {
+        const res = typeof opts === 'string'
+          ? await apiJson(url, opts)
+          : (opts && 'json' in opts ? await apiJson(url, opts.method || 'POST', opts.json) : await apiFetch(url, opts));
+        const msg = typeof okMsg === 'function' ? okMsg(res) : okMsg;
+        if (msg) showToast(msg);
+        if (typeof afterDone === 'function') await afterDone(res);
+        return res;
+      } catch (e) {
+        showToast('❌ ' + e.message);
+        return null;
+      }
+    }
+
     async function deleteDossier(id) {
       if (!confirm('确认删除这份决策研报？')) return;
-      try {
-        await apiFetch('/api/v1/intelligence/dossiers/' + encodeURIComponent(id), { method: 'DELETE' });
+      await apiAction('/api/v1/intelligence/dossiers/' + encodeURIComponent(id), 'DELETE', '🗑️ 已删除研报', () => {
         state.dossierCache.delete(id);
         if (state.activeDossierId === id) {
           state.activeDossierId = null;
           document.getElementById('dossierDetailPane').innerHTML = '<div class="card empty">已删除，请选择其他研报或新建</div>';
         }
-        showToast('🗑️ 已删除研报');
         loadDossiers();
-      } catch (e) { showToast('❌ ' + e.message); }
+      });
     }
 
     function exportDossierFile(id, fmt) {
@@ -927,72 +974,317 @@
     }
 
     async function addDossierStepToTodo(step, priority) {
-      try {
-        await apiFetch('/api/v1/todos', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ title: step, priority: ['low', 'normal', 'high'].includes(priority) ? priority : 'normal' }),
-        });
-        showToast('✅ 已加入待办清单');
-      } catch (e) { showToast('❌ ' + e.message); }
+      await apiAction('/api/v1/todos', {
+        method: 'POST',
+        json: { title: step, priority: ['low', 'normal', 'high'].includes(priority) ? priority : 'normal' },
+      }, '✅ 已加入待办清单');
     }
 
-    // ---- 3. Signal Radar (RSS / Atom / GitHub Releases) ----
+    // ---- 3. Signal Radar (Multi-Platform Keyword Probe + RSS / Atom / GitHub Releases) ----
+    const _DEFAULT_RADAR_PLATFORMS = [
+      { id: 'heybox', label: '小黑盒', icon: '🎮', description: '游戏社区热帖与攻略', needs_cookie: true, cookie_configured: false },
+      { id: 'perfectworld', label: '完美世界竞技', icon: '🎯', description: 'CS2 赛事、更新与竞技动态', needs_cookie: false, cookie_configured: false },
+      { id: 'bilibili', label: 'B站', icon: '📺', description: '综合搜索最新视频与动态', needs_cookie: false, cookie_configured: false },
+      { id: 'xiaohongshu', label: '小红书', icon: '📕', description: '图文笔记与经验分享', needs_cookie: true, cookie_configured: false },
+      { id: 'douyin', label: '抖音', icon: '🎵', description: '短视频与实时热榜', needs_cookie: true, cookie_configured: false },
+    ];
+
+    function _radarPlatformMeta(pid) {
+      const list = state.radarPlatforms?.length ? state.radarPlatforms : _DEFAULT_RADAR_PLATFORMS;
+      return list.find(p => p.id === pid) || _DEFAULT_RADAR_PLATFORMS.find(p => p.id === pid) || { id: pid, label: pid, icon: '📡', needs_cookie: false, cookie_configured: false };
+    }
+
+    function renderRadarPlatformPicker() {
+      const picker = document.getElementById('radarPlatformPicker');
+      if (!picker) return;
+      const plats = state.radarPlatforms?.length ? state.radarPlatforms : _DEFAULT_RADAR_PLATFORMS;
+      if (!Array.isArray(state.radarSelectedPlatforms) || !state.radarSelectedPlatforms.length) {
+        state.radarSelectedPlatforms = plats.map(p => p.id);
+      }
+      const selected = new Set(state.radarSelectedPlatforms);
+      picker.innerHTML = plats.map(p => {
+        const on = selected.has(p.id);
+        const needCk = Boolean(p.needs_cookie && !p.cookie_configured);
+        const hint = needCk
+          ? `<span class="radar-ck-dot" title="建议在「设置 → 平台登录凭证」配置 ${esc(p.label)} Cookie">需Cookie</span>`
+          : (p.cookie_configured ? `<span class="radar-ck-ok" title="已配置 Cookie">✓</span>` : '');
+        return `<button type="button" class="radar-plat-chip${on ? ' active' : ''}" data-action="radar-toggle-plat" data-plat="${esc(p.id)}" aria-pressed="${on}" title="${esc(p.description || p.label)}"><span>${esc(p.icon || '')} ${esc(p.label)}</span>${hint}</button>`;
+      }).join('');
+    }
+
+    function toggleRadarPlatform(platId) {
+      if (!platId) return;
+      const cur = new Set(state.radarSelectedPlatforms || _DEFAULT_RADAR_PLATFORMS.map(p => p.id));
+      if (cur.has(platId)) {
+        if (cur.size <= 1) return showToast('请至少保留 1 个探测平台');
+        cur.delete(platId);
+      } else {
+        cur.add(platId);
+      }
+      state.radarSelectedPlatforms = [...cur];
+      renderRadarPlatformPicker();
+    }
+
+    function syncRadarFreqPills(minutes) {
+      const val = Number(minutes);
+      document.querySelectorAll('#intel-sub-radar .radar-freq-pill').forEach(btn => {
+        const active = Number(btn.dataset.min) === val;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', String(active));
+      });
+    }
+
+    function setRadarFrequencyPreset(minutes) {
+      const val = Math.max(5, Math.min(1440, Math.round(Number(minutes) || 60)));
+      const inp = document.getElementById('rqIntervalInput');
+      if (inp) inp.value = String(val);
+      syncRadarFreqPills(val);
+    }
+
+    function applyRadarQueryPreset(idx) {
+      const p = (state.radarQueryPresets || [])[idx];
+      if (!p) return;
+      const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+      setVal('rqNameInput', p.name || '');
+      setVal('rqKeywordsInput', p.keywords || '');
+      setVal('rqExcludeInput', p.keyword_exclude || '');
+      if (p.poll_interval_min) setRadarFrequencyPreset(p.poll_interval_min);
+      if (Array.isArray(p.platforms) && p.platforms.length) {
+        state.radarSelectedPlatforms = [...p.platforms];
+        renderRadarPlatformPicker();
+      }
+      showToast(`🔥 已填入预设「${p.name}」，可按需调整后点「+ 添加关键词探测」`);
+    }
+
+    function renderRadarQueryList(listEl) {
+      if (!listEl) return;
+      const list = state.radarQueries || [];
+      if (!list.length) {
+        listEl.innerHTML = '<div class="card empty">🔥 尚未配置关键词探测任务。在上方输入关键词、勾选小黑盒 / 完美世界竞技 / B站 / 小红书 / 抖音并设定频率，即可自动追踪全网最新消息！</div>';
+        return;
+      }
+      listEl.innerHTML = list.map(q => {
+        const stCls = !q.is_enabled ? 'radar-st-paused' : (q.last_status === 'error' ? 'b-failed' : (q.last_status === 'partial' ? 'b-degraded' : 'radar-st-active'));
+        const stTxt = !q.is_enabled ? '已暂停' : (q.last_status === 'error' ? '异常' : (q.last_status === 'partial' ? '部分异常' : '探测中'));
+        const kwChips = String(q.keywords || '').split(/[,，|;；\r\n]+/).map(s => s.trim()).filter(Boolean)
+          .map(kw => `<span class="radar-kw-chip"># ${esc(kw)}</span>`).join('');
+        const pStatusMap = q.platform_status || {};
+        const platStrip = (q.platforms || []).map(pid => {
+          const meta = _radarPlatformMeta(pid);
+          const st = pStatusMap[pid];
+          if (st) {
+            if (st.ok) {
+              const ing = Number(st.ingested || 0);
+              const cls = ing > 0 ? 'radar-pstat has-new' : 'radar-pstat ok';
+              const tip = `抓取 ${Number(st.fetched || 0)} · 命中 ${Number(st.matched || 0)} · 新增 ${ing} · 去重 ${Number(st.skipped_duplicates || 0)}`;
+              return `<span class="${cls}" title="${esc(tip)}">${esc(meta.icon)} ${esc(meta.label)} · ${ing > 0 ? '+' + ing : '0'}</span>`;
+            }
+            const errMsg = String(st.error || '探测异常');
+            const shortHint = /cookie|登录|风控|验证/i.test(errMsg) ? '需Cookie' : '异常';
+            return `<span class="radar-pstat err" title="${esc(errMsg)}">${esc(meta.icon)} ${esc(meta.label)} · ${shortHint}</span>`;
+          }
+          if (meta.needs_cookie && !meta.cookie_configured) {
+            return `<span class="radar-pstat warn" title="建议在「设置 → 平台登录凭证」配置 ${esc(meta.label)} Cookie">${esc(meta.icon)} ${esc(meta.label)} · 需Cookie</span>`;
+          }
+          return `<span class="radar-pstat idle" title="尚未探测">${esc(meta.icon)} ${esc(meta.label)} · 待探测</span>`;
+        }).join('');
+        return `
+          <div class="radar-query-card">
+            <div class="row" style="justify-content:space-between;margin-bottom:6px;gap:8px;">
+              <div class="row" style="gap:6px;min-width:0;">
+                <span class="badge ${stCls}">${stTxt}</span>
+                <b style="font-size:14.5px;overflow-wrap:anywhere;">${esc(q.name || q.keywords)}</b>
+                <span class="badge radar-warm-badge mono">每 ${Number(q.poll_interval_min || 60)} 分钟</span>
+              </div>
+              <div class="row" style="gap:5px;flex-shrink:0;">
+                <button type="button" class="btn btn-xs btn-primary" data-action="radar-probe-one" data-id="${esc(q.id)}">⚡ 立即探测</button>
+                <button type="button" class="btn btn-xs" data-action="radar-edit-freq" data-id="${esc(q.id)}" data-interval="${Number(q.poll_interval_min || 60)}">⏱ 调频率</button>
+                <button type="button" class="btn btn-xs" data-action="radar-query-toggle" data-id="${esc(q.id)}" data-next="${q.is_enabled ? '0' : '1'}">${q.is_enabled ? '暂停' : '启用'}</button>
+                <button type="button" class="btn btn-xs btn-danger" data-action="radar-query-delete" data-id="${esc(q.id)}">删除</button>
+              </div>
+            </div>
+            <div class="row" style="gap:5px;margin-bottom:6px;">${kwChips}</div>
+            <div class="radar-pstat-strip">${platStrip}</div>
+            <div class="row sub" style="margin-top:7px;gap:10px;font-size:12px;">
+              <span class="mono">累计捕获: <b>${Number(q.total_ingested || 0)}</b> 条</span>
+              <span>上次探测: ${q.last_checked_at ? esc(formatLocalTime(q.last_checked_at)) : '尚未探测'}</span>
+              ${q.keyword_exclude ? `<span>🚫 排除: <b>${esc(q.keyword_exclude)}</b></span>` : ''}
+            </div>
+            ${q.last_error ? `<div class="sub" style="color:var(--red);margin-top:4px;overflow-wrap:anywhere;">⚠️ ${esc(q.last_error)}</div>` : ''}
+          </div>
+        `;
+      }).join('');
+    }
+
+    function renderRadarFeedList(listEl) {
+      if (!listEl) return;
+      if (!state.radarFeeds.length) {
+        listEl.innerHTML = '<div class="card empty">📡 尚未配置 RSS / Atom 订阅源，可点上方预设或粘贴任意订阅链接自动巡检。</div>';
+        return;
+      }
+      listEl.innerHTML = state.radarFeeds.map(f => {
+        const stCls = f.last_status === 'error' ? 'b-failed' : (f.is_enabled ? 'radar-st-active' : 'radar-st-paused');
+        const stTxt = f.last_status === 'error' ? '异常' : (f.is_enabled ? '巡检中' : '已暂停');
+        return `
+          <div class="radar-card">
+            <div class="row" style="justify-content:space-between;margin-bottom:6px;">
+              <div class="row" style="gap:7px;">
+                <span class="badge ${stCls}">${stTxt}</span>
+                <b style="font-size:14.5px;">${esc(f.name)}</b>
+                <span class="badge radar-warm-badge mono">${esc(f.feed_type)}</span>
+              </div>
+              <div class="row" style="gap:6px;">
+                <button class="btn btn-xs btn-primary" data-action="radar-poll-one" data-id="${esc(f.id)}">⚡ 立即巡检</button>
+                <button class="btn btn-xs" data-action="radar-toggle" data-id="${esc(f.id)}" data-next="${f.is_enabled ? '0' : '1'}">${f.is_enabled ? '暂停' : '启用'}</button>
+                <button class="btn btn-xs btn-danger" data-action="radar-delete" data-id="${esc(f.id)}">删除</button>
+              </div>
+            </div>
+            <div class="sub mono" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(f.feed_url)}</div>
+            <div class="row sub" style="margin-top:6px;gap:10px;font-size:12px;">
+              <span class="mono">已捕获: <b>${Number(f.total_ingested || 0)}</b> 条</span>
+              <span class="mono">频率: 每 ${Number(f.poll_interval_min || 60)} 分钟</span>
+              <span>上次巡检: ${f.last_checked_at ? esc(formatLocalTime(f.last_checked_at)) : '未巡检'}</span>
+              ${f.keyword_include ? `<span>🎯 包含: <b>${esc(f.keyword_include)}</b></span>` : ''}
+              ${f.keyword_exclude ? `<span>🚫 排除: <b>${esc(f.keyword_exclude)}</b></span>` : ''}
+            </div>
+            ${f.last_error ? `<div class="sub" style="color:var(--red);margin-top:4px;">⚠️ ${esc(f.last_error)}</div>` : ''}
+          </div>
+        `;
+      }).join('');
+    }
+
     async function loadRadar() {
+      const qListEl = document.getElementById('radarQueryList');
       const listEl = document.getElementById('radarFeedList');
       const presetEl = document.getElementById('radarPresetsStrip');
+      const qPresetEl = document.getElementById('radarQueryPresetsStrip');
+      if (!document.getElementById('radarPlatformPicker')?.childElementCount) renderRadarPlatformPicker();
       try {
-        const [feeds, presets] = await Promise.all([
+        const [queries, platforms, qPresets, feeds, presets] = await Promise.all([
+          tabRead('/api/v1/radar/queries', 'radar'),
+          tabRead('/api/v1/radar/platforms', 'radar'),
+          state.radarQueryPresets.length ? Promise.resolve(state.radarQueryPresets) : tabRead('/api/v1/radar/query-presets', 'radar'),
           tabRead('/api/v1/radar/feeds', 'radar'),
           state.radarPresets.length ? Promise.resolve(state.radarPresets) : tabRead('/api/v1/radar/presets', 'radar'),
         ]);
-        if (unchanged('Radar', [feeds, presets])) return;
+        if (unchanged('Radar', [queries, platforms, qPresets, feeds, presets])) return;
+        state.radarQueries = queries || [];
+        state.radarPlatforms = (Array.isArray(platforms) && platforms.length) ? platforms : _DEFAULT_RADAR_PLATFORMS;
+        state.radarQueryPresets = qPresets || [];
         state.radarFeeds = feeds || [];
         state.radarPresets = presets || [];
-        if (presetEl) {
-          presetEl.innerHTML = state.radarPresets.map((p, idx) =>
-            `<button class="pill" data-action="radar-apply-preset" data-idx="${idx}" title="${esc(p.description || '')}">+ ${esc(p.name)}</button>`
+        renderRadarPlatformPicker();
+        if (qPresetEl) {
+          qPresetEl.innerHTML = state.radarQueryPresets.map((p, idx) =>
+            `<button type="button" class="pill" data-action="radar-apply-qpreset" data-idx="${idx}" title="${esc(p.description || p.keywords || '')}">🔥 ${esc(p.name)}</button>`
           ).join('');
         }
-        if (!listEl) return;
-        if (!state.radarFeeds.length) {
-          listEl.innerHTML = '<div class="card empty">📡 尚未配置任何情报雷达，点击上方精选预设或粘贴任意 RSS / Atom / GitHub Releases 链接即可自动巡检！</div>';
-          return;
+        renderRadarQueryList(qListEl);
+        if (presetEl) {
+          presetEl.innerHTML = state.radarPresets.map((p, idx) =>
+            `<button type="button" class="pill" data-action="radar-apply-preset" data-idx="${idx}" title="${esc(p.description || '')}">+ ${esc(p.name)}</button>`
+          ).join('');
         }
-        listEl.innerHTML = state.radarFeeds.map(f => {
-          const stCls = f.last_status === 'error' ? 'b-failed' : (f.is_enabled ? 'b-q-high' : 'b-heybox');
-          const stTxt = f.last_status === 'error' ? '异常' : (f.is_enabled ? '巡检中' : '已暂停');
-          return `
-            <div class="radar-card">
-              <div class="row" style="justify-content:space-between;margin-bottom:6px;">
-                <div class="row" style="gap:7px;">
-                  <span class="badge ${stCls}">${stTxt}</span>
-                  <b style="font-size:14.5px;">${esc(f.name)}</b>
-                  <span class="badge b-github mono">${esc(f.feed_type)}</span>
-                </div>
-                <div class="row" style="gap:6px;">
-                  <button class="btn btn-xs btn-primary" data-action="radar-poll-one" data-id="${esc(f.id)}">⚡ 立即巡检</button>
-                  <button class="btn btn-xs" data-action="radar-toggle" data-id="${esc(f.id)}" data-next="${f.is_enabled ? '0' : '1'}">${f.is_enabled ? '暂停' : '启用'}</button>
-                  <button class="btn btn-xs btn-danger" data-action="radar-delete" data-id="${esc(f.id)}">删除</button>
-                </div>
-              </div>
-              <div class="sub mono" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(f.feed_url)}</div>
-              <div class="row sub" style="margin-top:6px;gap:10px;font-size:12px;">
-                <span class="mono">已捕获: <b>${Number(f.total_ingested || 0)}</b> 条</span>
-                <span class="mono">频率: 每 ${Number(f.poll_interval_min || 60)} 分钟</span>
-                <span>上次巡检: ${f.last_checked_at ? esc(formatLocalTime(f.last_checked_at)) : '未巡检'}</span>
-                ${f.keyword_include ? `<span>🎯 包含: <b>${esc(f.keyword_include)}</b></span>` : ''}
-                ${f.keyword_exclude ? `<span>🚫 排除: <b>${esc(f.keyword_exclude)}</b></span>` : ''}
-              </div>
-              ${f.last_error ? `<div class="sub" style="color:var(--red);margin-top:4px;">⚠️ ${esc(f.last_error)}</div>` : ''}
-            </div>
-          `;
-        }).join('');
+        renderRadarFeedList(listEl);
       } catch (e) {
         if (e.name === 'AbortError' || !state.token || signatures.has('Radar')) return;
-
+        if (qListEl) qListEl.innerHTML = `<div class="card empty">加载关键词探测失败：${esc(e.message)}</div>`;
         if (listEl) listEl.innerHTML = `<div class="card empty">加载情报雷达失败：${esc(e.message)}</div>`;
       }
+    }
+
+    async function createRadarQuery() {
+      const keywords = (document.getElementById('rqKeywordsInput')?.value || '').trim();
+      const name = (document.getElementById('rqNameInput')?.value || '').trim();
+      const keyword_exclude = (document.getElementById('rqExcludeInput')?.value || '').trim();
+      const platforms = (state.radarSelectedPlatforms || []).filter(Boolean);
+      const collection_id = document.getElementById('rqColSelect')?.value || null;
+      const poll_interval_min = Math.max(5, Math.min(1440, Math.round(Number(document.getElementById('rqIntervalInput')?.value || 60))));
+      const max_items_per_platform = Math.max(1, Math.min(15, Math.round(Number(document.getElementById('rqMaxPerPlatInput')?.value || 5))));
+      if (!keywords) return showToast('请填写要探测的关键词');
+      if (!platforms.length) return showToast('请至少选择 1 个探测平台');
+      await apiAction('/api/v1/radar/queries', {
+        method: 'POST',
+        json: { name, keywords, keyword_exclude, platforms, collection_id, poll_interval_min, max_items_per_platform },
+      }, '🔥 已添加关键词探测任务', () => {
+        ['rqKeywordsInput', 'rqNameInput', 'rqExcludeInput'].forEach(id => {
+          const el = document.getElementById(id);
+          if (el) el.value = '';
+        });
+        loadRadar();
+      });
+    }
+
+    async function probeRadarQuery(id, btnEl = null) {
+      if (btnEl) { btnEl.disabled = true; btnEl.textContent = '探测中...'; }
+      showToast('🔥 正在跨平台探测最新消息...');
+      try {
+        await apiAction(
+          `/api/v1/radar/queries/${encodeURIComponent(id)}/probe`,
+          'POST',
+          res => res.ok
+            ? `✅ 探测完成：共抓取 ${Number(res.total_fetched || 0)} 条，新入库 ${Number(res.total_ingested || 0)} 条（去重 ${Number(res.skipped_duplicates || 0)}）`
+            : '⚠️ 探测部分受限：' + (res.error || '请查看各平台状态提示'),
+          res => {
+            if (Number(res?.total_ingested || 0) > 0 && typeof queueLiveRefresh === 'function') queueLiveRefresh();
+            loadRadar();
+          }
+        );
+      } finally {
+        if (btnEl && btnEl.isConnected) { btnEl.disabled = false; btnEl.textContent = '⚡ 立即探测'; }
+      }
+    }
+
+    async function probeAllRadarQueries() {
+      const btn = document.getElementById('btnRadarProbeAll');
+      if (btn) { btn.disabled = true; btn.textContent = '🔥 探测中...'; }
+      try {
+        await apiAction(
+          '/api/v1/radar/queries/probe-all?force_all=true',
+          'POST',
+          results => {
+            const list = Array.isArray(results) ? results : [];
+            const totalNew = list.reduce((acc, r) => acc + Number(r.total_ingested || 0), 0);
+            return `🔥 已探测 ${list.length} 个关键词任务，新捕获入库 ${totalNew} 条热讯`;
+          },
+          results => {
+            if ((results || []).some(r => Number(r.total_ingested || 0) > 0) && typeof queueLiveRefresh === 'function') queueLiveRefresh();
+            loadRadar();
+          }
+        );
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '⚡ 立即探测全部'; }
+      }
+    }
+
+    async function editRadarQueryInterval(id, curInterval = 60) {
+      const val = await openInputDialog({
+        title: '⏱ 调整探测频率（分钟）',
+        placeholder: '输入 5–1440 的整数（如 15 / 30 / 60 / 180 / 360 / 1440）',
+        defaultValue: String(curInterval || 60),
+        confirmText: '保存频率',
+      });
+      if (!val) return;
+      const mins = Math.round(Number(val));
+      if (!Number.isFinite(mins) || mins < 5 || mins > 1440) {
+        return showToast('请输入 5 到 1440 之间的有效分钟数');
+      }
+      await apiAction(`/api/v1/radar/queries/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        json: { poll_interval_min: mins },
+      }, `⏱ 探测频率已更新为每 ${mins} 分钟`, () => loadRadar());
+    }
+
+    async function toggleRadarQuery(id, enabled) {
+      await apiAction(`/api/v1/radar/queries/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        json: { is_enabled: enabled },
+      }, enabled ? '✅ 已恢复定时探测' : '⏸️ 已暂停该探测任务', () => loadRadar());
+    }
+
+    async function deleteRadarQuery(id) {
+      if (!confirm('确认删除该关键词探测任务？')) return;
+      await apiAction(`/api/v1/radar/queries/${encodeURIComponent(id)}`, 'DELETE', '🗑️ 已删除探测任务', () => loadRadar());
     }
 
     function applyRadarPreset(idx) {
@@ -1014,67 +1306,58 @@
       const collection_id = document.getElementById('radarColSelect')?.value || null;
       const poll_interval_min = Math.max(15, Number(document.getElementById('radarIntervalInput')?.value || 60));
       if (!name || !feed_url) return showToast('请填写订阅源名称与 URL');
-      try {
-        await apiFetch('/api/v1/radar/feeds', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name, feed_url, feed_type, keyword_include, keyword_exclude, collection_id, poll_interval_min }),
+      await apiAction('/api/v1/radar/feeds', {
+        method: 'POST',
+        json: { name, feed_url, feed_type, keyword_include, keyword_exclude, collection_id, poll_interval_min },
+      }, '✅ 已添加情报雷达订阅源', () => {
+        ['radarNameInput', 'radarUrlInput', 'radarIncInput', 'radarExcInput'].forEach(id => {
+          const el = document.getElementById(id);
+          if (el) el.value = '';
         });
-        document.getElementById('radarNameInput').value = '';
-        document.getElementById('radarUrlInput').value = '';
-        document.getElementById('radarIncInput').value = '';
-        document.getElementById('radarExcInput').value = '';
-        showToast('✅ 已添加情报雷达订阅源');
         loadRadar();
-      } catch (e) { showToast('❌ ' + e.message); }
+      });
     }
 
     async function pollRadarFeed(id) {
       showToast('📡 正在巡检订阅源...');
-      try {
-        const res = await apiFetch(`/api/v1/radar/feeds/${encodeURIComponent(id)}/poll?force=true`, { method: 'POST' });
-        if (res.ok) {
-          showToast(`✅ 巡检完成：抓取 ${res.fetched_entries} 条，命中入库 ${res.ingested_count} 条（去重 ${res.skipped_duplicates}）`);
-        } else {
-          showToast('❌ 巡检异常：' + (res.error || '未知错误'));
-        }
-        loadRadar();
-      } catch (e) { showToast('❌ ' + e.message); }
+      await apiAction(
+        `/api/v1/radar/feeds/${encodeURIComponent(id)}/poll?force=true`,
+        'POST',
+        res => res.ok
+          ? `✅ 巡检完成：抓取 ${res.fetched_entries} 条，命中入库 ${res.ingested_count} 条（去重 ${res.skipped_duplicates}）`
+          : '❌ 巡检异常：' + (res.error || '未知错误'),
+        () => loadRadar()
+      );
     }
 
     async function pollAllRadarFeeds() {
       const btn = document.getElementById('btnRadarPollAll');
       if (btn) { btn.disabled = true; btn.textContent = '📡 巡检中...'; }
       try {
-        const results = await apiFetch('/api/v1/radar/poll-all?force_all=true', { method: 'POST' });
-        const totalNew = (results || []).reduce((acc, r) => acc + Number(r.ingested_count || 0), 0);
-        showToast(`✅ 已巡检 ${(results || []).length} 个订阅源，新捕获入库 ${totalNew} 条情报`);
-        loadRadar();
-      } catch (e) { showToast('❌ ' + e.message); }
-      finally {
+        await apiAction(
+          '/api/v1/radar/poll-all?force_all=true',
+          'POST',
+          results => {
+            const totalNew = (results || []).reduce((acc, r) => acc + Number(r.ingested_count || 0), 0);
+            return `✅ 已巡检 ${(results || []).length} 个订阅源，新捕获入库 ${totalNew} 条情报`;
+          },
+          () => loadRadar()
+        );
+      } finally {
         if (btn) { btn.disabled = false; btn.textContent = '⚡ 立即巡检全部'; }
       }
     }
 
     async function toggleRadarFeed(id, enabled) {
-      try {
-        await apiFetch(`/api/v1/radar/feeds/${encodeURIComponent(id)}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ is_enabled: enabled }),
-        });
-        showToast(enabled ? '✅ 已恢复巡检' : '⏸️ 已暂停该订阅源');
-        loadRadar();
-      } catch (e) { showToast('❌ ' + e.message); }
+      await apiAction(`/api/v1/radar/feeds/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        json: { is_enabled: enabled },
+      }, enabled ? '✅ 已恢复巡检' : '⏸️ 已暂停该订阅源', () => loadRadar());
     }
 
     async function deleteRadarFeed(id) {
       if (!confirm('确认删除该情报雷达订阅源？')) return;
-      try {
-        await apiFetch(`/api/v1/radar/feeds/${encodeURIComponent(id)}`, { method: 'DELETE' });
-        showToast('🗑️ 已删除订阅源');
-        loadRadar();
-      } catch (e) { showToast('❌ ' + e.message); }
+      await apiAction(`/api/v1/radar/feeds/${encodeURIComponent(id)}`, 'DELETE', '🗑️ 已删除订阅源', () => loadRadar());
     }
 
     // ---- 4. Executive Telemetry Analytics (SNR Leaderboard + 30d Heatmap) ----
@@ -1230,53 +1513,38 @@
       if (!colId && !tags.length && !setStar && !setArch && !pushWecom) {
         return showToast('请至少勾选或填写一项执行动作');
       }
-      try {
-        await apiFetch('/api/v1/intelligence/rules', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name,
-            conditions: {
-              source_types: src ? [src] : [],
-              quality_levels: qual ? [qual] : [],
-              keywords: kws,
-            },
-            actions: {
-              add_collection_id: colId || null,
-              add_tags: tags,
-              set_starred: setStar ? true : null,
-              set_archived: setArch ? true : null,
-              push_wecom: pushWecom,
-            },
-          }),
-        });
-        document.getElementById('ruleNameInput').value = '';
-        document.getElementById('ruleKwInput').value = '';
-        document.getElementById('ruleTagsInput').value = '';
-        document.getElementById('ruleActStar').checked = false;
-        document.getElementById('ruleActArchive').checked = false;
-        document.getElementById('ruleActWecom').checked = false;
-        showToast('✅ 自动整理规则已创建并立即生效');
+      await apiAction('/api/v1/intelligence/rules', {
+        method: 'POST',
+        json: {
+          name,
+          conditions: {
+            source_types: src ? [src] : [],
+            quality_levels: qual ? [qual] : [],
+            keywords: kws,
+          },
+          actions: {
+            add_collection_id: colId || null,
+            add_tags: tags,
+            set_starred: setStar ? true : null,
+            set_archived: setArch ? true : null,
+            push_wecom: pushWecom,
+          },
+        },
+      }, '✅ 自动整理规则已创建并立即生效', () => {
+        ['ruleNameInput', 'ruleKwInput', 'ruleTagsInput'].forEach(id => { document.getElementById(id).value = ''; });
+        ['ruleActStar', 'ruleActArchive', 'ruleActWecom'].forEach(id => { document.getElementById(id).checked = false; });
         loadRules();
-      } catch (e) { showToast('❌ ' + e.message); }
+      });
     }
 
     async function toggleAutoRule(id, enabled) {
-      try {
-        await apiFetch('/api/v1/intelligence/rules/' + encodeURIComponent(id), {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ is_enabled: enabled }),
-        });
-        loadRules();
-      } catch (e) { showToast('❌ ' + e.message); }
+      await apiAction('/api/v1/intelligence/rules/' + encodeURIComponent(id), {
+        method: 'PATCH',
+        json: { is_enabled: enabled },
+      }, null, () => loadRules());
     }
 
     async function deleteAutoRule(id) {
       if (!confirm('确认删除该自动整理规则？')) return;
-      try {
-        await apiFetch('/api/v1/intelligence/rules/' + encodeURIComponent(id), { method: 'DELETE' });
-        showToast('🗑️ 已删除规则');
-        loadRules();
-      } catch (e) { showToast('❌ ' + e.message); }
+      await apiAction('/api/v1/intelligence/rules/' + encodeURIComponent(id), 'DELETE', '🗑️ 已删除规则', () => loadRules());
     }

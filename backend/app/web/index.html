@@ -613,7 +613,7 @@
     }
     .textarea { resize: vertical; min-height: 76px; }
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 14px; }
     .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
     .digest-layout { display: grid; grid-template-columns: 310px minmax(0, 1fr); gap: 16px; align-items: start; }
 
@@ -1162,7 +1162,6 @@
       gap: 8px;
       flex-wrap: wrap;
     }
-    .kp-item { display: flex; gap: 9px; margin-bottom: 7px; font-size: 14px; line-height: 1.55; }
     .kp-num {
       width: 21px;
       height: 21px;
@@ -1795,9 +1794,6 @@
       flex-wrap: wrap;
       box-shadow: none;
     }
-    .intel-hero::before {
-      display: none;
-    }
     .graph-shell {
       display: grid;
       grid-template-columns: minmax(0, 1fr) 310px;
@@ -1875,6 +1871,280 @@
       padding: 14px 16px;
       margin-bottom: 10px;
       box-shadow: none;
+    }
+
+    /* Warm Amber-Terracotta Scoped Theme for Keyword & Signal Radar */
+    #intel-sub-radar {
+      --radar-bg: #fffaf3;
+      --radar-card: #fff7ec;
+      --radar-surface: #faeee0;
+      --radar-border: rgba(194, 114, 48, 0.22);
+      --radar-accent: #c76222;
+      --radar-accent-hover: #a84e15;
+      --radar-accent-soft: #fde8d2;
+      --radar-accent-on: #5c2808;
+      --radar-grad: linear-gradient(135deg, #de7a34 0%, #c85b2c 100%);
+    }
+    :root[data-theme="dark"] #intel-sub-radar {
+      --radar-bg: #201c18;
+      --radar-card: #26211c;
+      --radar-surface: #302922;
+      --radar-border: rgba(242, 178, 108, 0.22);
+      --radar-accent: #f2ae63;
+      --radar-accent-hover: #f8c68c;
+      --radar-accent-soft: rgba(242, 174, 99, 0.18);
+      --radar-accent-on: #ffdfb8;
+      --radar-grad: linear-gradient(135deg, #d97834 0%, #c0592b 100%);
+    }
+    #intel-sub-radar .card,
+    #intel-sub-radar .radar-card,
+    #intel-sub-radar .radar-query-card {
+      background: var(--radar-card);
+      border: 1px solid var(--radar-border);
+      border-radius: 20px;
+    }
+    #intel-sub-radar .radar-hero-card {
+      background: var(--radar-bg);
+      border-color: var(--radar-border);
+      box-shadow: 0 2px 14px rgba(194, 114, 48, 0.08);
+    }
+    :root[data-theme="dark"] #intel-sub-radar .radar-hero-card {
+      box-shadow: 0 4px 18px rgba(0, 0, 0, 0.28);
+    }
+    #intel-sub-radar .radar-query-card {
+      padding: 14px 16px;
+      margin-bottom: 10px;
+    }
+    #intel-sub-radar .input,
+    #intel-sub-radar .select {
+      background: var(--radar-surface);
+      border-color: var(--radar-border);
+    }
+    #intel-sub-radar .input:focus,
+    #intel-sub-radar .select:focus {
+      border-color: var(--radar-accent);
+      background: var(--radar-bg);
+      box-shadow: 0 0 0 3px rgba(199, 98, 34, 0.18);
+    }
+    #intel-sub-radar .btn:not(.btn-primary):not(.btn-danger) {
+      background: var(--radar-surface);
+      border-color: var(--radar-border);
+      color: var(--text);
+    }
+    #intel-sub-radar .btn:not(.btn-primary):not(.btn-danger):hover {
+      background: var(--radar-accent-soft);
+      color: var(--radar-accent-on);
+      border-color: var(--radar-accent);
+    }
+    #intel-sub-radar .btn-primary {
+      background: var(--radar-grad);
+      color: #fffaf3;
+      border-color: transparent;
+      font-weight: 600;
+      box-shadow: 0 2px 8px rgba(199, 98, 34, 0.24);
+    }
+    #intel-sub-radar .btn-primary:hover {
+      filter: brightness(1.06);
+      box-shadow: 0 3px 12px rgba(199, 98, 34, 0.34);
+    }
+    #intel-sub-radar .pill {
+      background: var(--radar-surface);
+      border-color: var(--radar-border);
+      color: var(--text-soft);
+    }
+    #intel-sub-radar .pill:hover {
+      background: var(--radar-accent-soft);
+      border-color: var(--radar-accent);
+      color: var(--radar-accent-on);
+    }
+    .radar-warm-badge {
+      background: var(--radar-accent-soft);
+      color: var(--radar-accent-on);
+      border: 1px solid var(--radar-border);
+    }
+    .radar-st-active {
+      background: var(--radar-accent-soft);
+      color: var(--radar-accent-on);
+      border: 1px solid var(--radar-accent);
+      font-weight: 600;
+    }
+    .radar-st-paused {
+      background: var(--radar-surface);
+      color: var(--muted);
+      border: 1px solid var(--radar-border);
+    }
+    .radar-plat-picker {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 6px;
+    }
+    .radar-plat-chip {
+      border: 1px solid var(--radar-border);
+      background: var(--radar-surface);
+      color: var(--text-soft);
+      border-radius: var(--radius-pill);
+      padding: 6px 12px;
+      min-height: 32px;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      max-width: 100%;
+      transition: background 0.15s, border-color 0.15s, color 0.15s;
+    }
+    .radar-plat-chip:hover {
+      border-color: var(--radar-accent);
+      color: var(--text);
+    }
+    .radar-plat-chip.active {
+      background: var(--radar-accent-soft);
+      border-color: var(--radar-accent);
+      color: var(--radar-accent-on);
+      font-weight: 600;
+    }
+    .radar-ck-dot {
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: var(--radius-pill);
+      background: rgba(199, 98, 34, 0.16);
+      color: var(--radar-accent);
+      font-weight: 600;
+    }
+    .radar-ck-ok {
+      font-size: 11px;
+      color: var(--green);
+      font-weight: 700;
+    }
+    .radar-freq-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      margin-top: 6px;
+    }
+    .radar-freq-pill {
+      border: 1px solid var(--radar-border);
+      background: var(--radar-surface);
+      color: var(--text-soft);
+      border-radius: var(--radius-pill);
+      padding: 5px 11px;
+      min-height: 30px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.14s, border-color 0.14s, color 0.14s;
+    }
+    .radar-freq-pill:hover {
+      border-color: var(--radar-accent);
+      color: var(--radar-accent-on);
+    }
+    .radar-freq-pill.active {
+      background: var(--radar-accent-soft);
+      border-color: var(--radar-accent);
+      color: var(--radar-accent-on);
+      font-weight: 600;
+    }
+    .radar-kw-chip {
+      font-size: 12px;
+      padding: 2px 9px;
+      border-radius: var(--radius-pill);
+      background: var(--radar-accent-soft);
+      color: var(--radar-accent-on);
+      font-weight: 500;
+      max-width: 100%;
+      overflow-wrap: anywhere;
+    }
+    .radar-pstat-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: 6px;
+    }
+    .radar-pstat {
+      font-size: 11.5px;
+      padding: 3px 9px;
+      border-radius: var(--radius-pill);
+      background: var(--radar-surface);
+      border: 1px solid var(--radar-border);
+      color: var(--text-soft);
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      max-width: 100%;
+    }
+    .radar-pstat.ok {
+      border-color: rgba(20, 108, 46, 0.28);
+      color: var(--green);
+    }
+    .radar-pstat.has-new {
+      background: var(--radar-accent-soft);
+      border-color: var(--radar-accent);
+      color: var(--radar-accent-on);
+      font-weight: 600;
+    }
+    .radar-pstat.warn {
+      border-color: rgba(199, 98, 34, 0.36);
+      color: var(--radar-accent);
+    }
+    .radar-pstat.err {
+      background: rgba(179, 38, 30, 0.09);
+      border-color: rgba(179, 38, 30, 0.3);
+      color: var(--red);
+    }
+    .radar-rss-fold {
+      margin-top: 14px;
+    }
+    .radar-rss-fold > summary {
+      cursor: pointer;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 14.5px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .radar-rss-fold > summary::-webkit-details-marker { display: none; }
+    .radar-rss-fold[open] > summary { margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px dashed var(--radar-border); }
+    .radar-controls-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .cookie-probe-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 4px 10px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-soft);
+      max-width: 100%;
+    }
+    .cookie-probe-pill.ok {
+      background: rgba(20, 108, 46, 0.11);
+      border-color: rgba(20, 108, 46, 0.28);
+      color: var(--green);
+    }
+    .cookie-probe-pill.warn {
+      background: rgba(217, 119, 6, 0.11);
+      border-color: rgba(217, 119, 6, 0.28);
+      color: var(--amber);
+    }
+    .cookie-probe-pill.err {
+      background: rgba(179, 38, 30, 0.1);
+      border-color: rgba(179, 38, 30, 0.28);
+      color: var(--red);
     }
     .cmd-backdrop { z-index: 100; align-items: flex-start; padding-top: 10vh; }
     .cmd-box {
@@ -2267,12 +2537,15 @@
       .studio-grid { grid-template-columns: minmax(0, 1fr); gap: 8px; }
       .studio-preset-btn { padding: 5px 10px; font-size: 12px; }
       .directive-chip { padding: 3px 8px; font-size: 11.5px; }
+      .radar-plat-chip { padding: 5px 9px; font-size: 12px; }
+      .radar-freq-pill { padding: 4px 9px; font-size: 11.5px; }
+      #intel-sub-radar .radar-query-card { padding: 12px 13px; }
     }
     /* ECHOBOX_STUDY_STYLE */
     .topbar { background: var(--bg); }
     .graph-stat-chip { background: var(--surface); }
     #feedList .feed-card, .feed-collapsed, .todo-record, #todoList > .card, .radar-card,
-    .rule-card, .chat-msg, .iq-card, .study-entry, #digestList .feed-card, #dossierList .feed-card,
+    .radar-query-card, .rule-card, .chat-msg, .iq-card, .study-entry, #digestList .feed-card, #dossierList .feed-card,
     #tab-settings > .card, #tab-settings > details.card {
       content-visibility: auto;
       contain: layout style paint;
@@ -2687,12 +2960,71 @@
           </div>
         </div>
 
-        <!-- 3. 订阅雷达 (RSS / Atom / GitHub Releases) -->
+        <!-- 3. 关键词探测 & 订阅雷达 (暖色调专区) -->
         <div id="intel-sub-radar" class="hidden">
-          <div class="card">
+          <div class="card radar-hero-card">
             <div class="card-title">
-              <span>订阅更新</span>
-              <button class="btn btn-primary btn-sm" id="btnRadarPollAll" data-action="radar-poll-all">立即巡检全部</button>
+              <div class="row" style="gap:7px;">
+                <span>🔥 全网关键词热讯探测</span>
+                <span class="badge radar-warm-badge">5 大平台实时追踪</span>
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" id="btnRadarProbeAll" data-action="radar-probe-all">⚡ 立即探测全部</button>
+            </div>
+            <div class="grid-2" style="gap:10px;margin-bottom:10px;">
+              <div>
+                <label class="sub" for="rqKeywordsInput">探测关键词（必填，逗号或 | 分隔）</label>
+                <input id="rqKeywordsInput" class="input" style="margin-top:4px;" placeholder="CS2, 完美世界, 显卡降价, AI Agent" />
+              </div>
+              <div>
+                <label class="sub" for="rqNameInput">任务名称（选填，留空自动用关键词命名）</label>
+                <input id="rqNameInput" class="input" style="margin-top:4px;" placeholder="例如：CS2 赛事与皮肤热讯" />
+              </div>
+              <div>
+                <label class="sub" for="rqExcludeInput">排除关键词（选填）</label>
+                <input id="rqExcludeInput" class="input" style="margin-top:4px;" placeholder="广告, 抽奖, 代练" />
+              </div>
+              <div>
+                <label class="sub" for="rqColSelect">自动归入专题（选填）</label>
+                <select id="rqColSelect" class="select" style="margin-top:4px;padding:9px 10px;"></select>
+              </div>
+            </div>
+            <div style="margin-bottom:10px;">
+              <div class="sub">探测平台（默认全选，点击切换）：</div>
+              <div id="radarPlatformPicker" class="radar-plat-picker" role="group" aria-label="关键词探测平台"></div>
+            </div>
+            <div style="margin-bottom:10px;">
+              <div class="sub">探测频率：</div>
+              <div class="radar-freq-row" role="group" aria-label="探测频率预设">
+                <button type="button" class="radar-freq-pill" data-action="radar-set-freq" data-min="15" aria-pressed="false">15分钟</button>
+                <button type="button" class="radar-freq-pill" data-action="radar-set-freq" data-min="30" aria-pressed="false">30分钟</button>
+                <button type="button" class="radar-freq-pill active" data-action="radar-set-freq" data-min="60" aria-pressed="true">1小时</button>
+                <button type="button" class="radar-freq-pill" data-action="radar-set-freq" data-min="180" aria-pressed="false">3小时</button>
+                <button type="button" class="radar-freq-pill" data-action="radar-set-freq" data-min="360" aria-pressed="false">6小时</button>
+                <button type="button" class="radar-freq-pill" data-action="radar-set-freq" data-min="1440" aria-pressed="false">24小时</button>
+              </div>
+            </div>
+            <div class="radar-controls-row">
+              <div class="row" style="gap:10px;">
+                <label class="row sub" style="gap:4px;">自定义间隔 <input id="rqIntervalInput" type="number" min="5" max="1440" value="60" class="input" style="width:74px;padding:6px 8px;" /> 分钟</label>
+                <label class="row sub" style="gap:4px;">每平台上限 <input id="rqMaxPerPlatInput" type="number" min="1" max="15" value="5" class="input" style="width:62px;padding:6px 8px;" /> 条</label>
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" data-action="radar-query-create">+ 添加关键词探测</button>
+            </div>
+            <div style="border-top:1px dashed var(--radar-border);padding-top:9px;margin-top:10px;">
+              <div class="sub" style="margin-bottom:6px;">一键填入热门探测模板：</div>
+              <div id="radarQueryPresetsStrip" class="facets-strip-row"></div>
+            </div>
+          </div>
+          <div id="radarQueryList"></div>
+
+          <details class="card radar-rss-fold" open>
+            <summary>
+              <span>📡 RSS / Atom / GitHub Releases 订阅源</span>
+              <span class="sub">展开 / 收起</span>
+            </summary>
+            <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+              <span class="sub">支持任意博客 RSS、Atom 与 GitHub Releases 自动巡检</span>
+              <button class="btn btn-primary btn-sm" id="btnRadarPollAll" data-action="radar-poll-all">⚡ 立即巡检全部</button>
             </div>
             <div class="grid-2" style="gap:10px;margin-bottom:10px;">
               <div>
@@ -2724,12 +3056,12 @@
               </div>
               <button class="btn btn-primary btn-sm" data-action="radar-create">+ 添加雷达订阅</button>
             </div>
-            <div style="border-top:1px dashed var(--border);padding-top:9px;">
+            <div style="border-top:1px dashed var(--radar-border);padding-top:9px;margin-bottom:10px;">
               <div class="sub" style="margin-bottom:6px;">一键填入精选高信噪比预设：</div>
               <div id="radarPresetsStrip" class="facets-strip-row"></div>
             </div>
-          </div>
-          <div id="radarFeedList"></div>
+            <div id="radarFeedList"></div>
+          </details>
         </div>
 
         <!-- 4. 收藏统计 -->
@@ -3047,8 +3379,12 @@
           <div class="row" style="margin-top:10px;justify-content:flex-end;">
             <button class="btn btn-sm" data-ui-click="testConn4">检测 B站状态</button>
             <button class="btn btn-sm" data-ui-click="testConn5">检测小黑盒状态</button>
+            <button class="btn btn-sm" data-ui-click="testConnXhs">检测小红书状态</button>
+            <button class="btn btn-sm" data-ui-click="testConnDouyin">检测抖音状态</button>
+            <button class="btn btn-sm" id="btnTestAllCookies" data-ui-click="testAllCookies">一键检测全部</button>
             <button class="btn btn-primary btn-sm" data-ui-click="saveCookieSettings">更新 Cookie</button>
           </div>
+          <div id="cookieProbeResults" class="row" style="gap:6px;margin-top:8px;flex-wrap:wrap;" aria-live="polite"></div>
         </details>
         <details class="card settings-fold">
           <summary>日报定时与微信推送<span class="badge" id="scheduleBadge"></span></summary>
@@ -3548,6 +3884,12 @@
       activeDossierId: null,
       radarFeeds: [],
       radarPresets: [],
+      radarQueries: [],
+      radarPlatforms: [],
+      radarQueryPresets: [],
+      radarSelectedPlatforms: ['heybox', 'perfectworld', 'bilibili', 'xiaohongshu', 'douyin'],
+      cookieProbeMap: {},
+      configuredCookies: null,
       autoRules: [],
       graphData: null,
       graphSelectedId: null,
@@ -3679,11 +4021,7 @@
       pairIssueButton.disabled = pairCancelButton.disabled = true;
       const epoch = sessionEpoch;
       try {
-        const res = await apiFetch('/api/v1/settings/pair', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ action }),
-        });
+        const res = await apiJson('/api/v1/settings/pair', 'POST', { action });
         if (epoch !== sessionEpoch) return;
         clearPairCode();
         if (action === 'cancel') {
@@ -4327,17 +4665,13 @@
           ingestRes = await apiFetch('/api/v1/ingest/media', { method: 'POST', body: fd });
           clearSelectedFile();
         } else {
-          const res = await apiFetch('/api/v1/ingest', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              connector: isAndroidNative() ? 'android_app' : 'web_console',
-              raw_text: rawText,
-              user_note: userNote || null,
-              collection_id: state.collectionId || null,
-              force_duplicate: Boolean(extraOpts.forceDuplicate),
-              append_note_on_duplicate: Boolean(extraOpts.appendNote),
-            }),
+          const res = await apiJson('/api/v1/ingest', 'POST', {
+            connector: isAndroidNative() ? 'android_app' : 'web_console',
+            raw_text: rawText,
+            user_note: userNote || null,
+            collection_id: state.collectionId || null,
+            force_duplicate: Boolean(extraOpts.forceDuplicate),
+            append_note_on_duplicate: Boolean(extraOpts.appendNote),
           });
           if (res && res.deduplicated) {
             if (res.note_appended) {
@@ -4641,11 +4975,7 @@
       btnW.disabled = true;
       showToast(`✨ 正在生成${dtype === 'daily' ? '今日日报' : '本周周报'}...`);
       try {
-        const d = await apiFetch('/api/v1/digests/generate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ digest_type: dtype, force: true }),
-        });
+        const d = await apiJson('/api/v1/digests/generate', 'POST', { digest_type: dtype, force: true });
         state.digestType = dtype;
         document.querySelectorAll('#digestTypePills .pill').forEach(x => x.classList.toggle('active', x.dataset.dtype === dtype));
         _lruSet(state.digestCache, d.id, d, 30);
@@ -4813,11 +5143,11 @@
       el.disabled = true;
       try {
         if (action === 'keep-todo') {
-          await apiFetch('/api/v1/todos/' + id, {method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify({keep:true})});
+          await apiJson('/api/v1/todos/' + id, 'PATCH', { keep: true });
         } else if (action === 'restore-todo') {
-          await apiFetch('/api/v1/todos/replacements/' + id + '/restore', {method:'POST'});
+          await apiJson('/api/v1/todos/replacements/' + id + '/restore', 'POST');
         } else {
-          await apiFetch('/api/v1/todos/replacements/' + id, {method:'DELETE'});
+          await apiJson('/api/v1/todos/replacements/' + id, 'DELETE');
         }
         if (epoch !== sessionEpoch) return;
         showToast(action === 'keep-todo' ? '已保留，重新分析不会再覆盖' : action === 'restore-todo' ? '已放回待完成清单' : '已移除找回记录');
@@ -4923,11 +5253,7 @@
       state.creatingTodo = true;
       if (btn) btn.disabled = true;
       try {
-        await apiFetch('/api/v1/todos', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ title, due_hint: due || null }),
-        });
+        await apiJson('/api/v1/todos', 'POST', { title, due_hint: due || null });
         document.getElementById('newTodoTitle').value = '';
         document.getElementById('newTodoDue').value = '';
         showToast('✅ 已添加待办');
@@ -4963,11 +5289,7 @@
       const prevDetailDone = detailTodo ? detailTodo.is_completed : null;
       if (detailTodo) detailTodo.is_completed = done;
       try {
-        await apiFetch('/api/v1/todos/' + encodeURIComponent(id), {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ is_completed: done }),
-        });
+        await apiJson('/api/v1/todos/' + encodeURIComponent(id), 'PATCH', { is_completed: done });
         if (epoch !== sessionEpoch || _todoToggleSeq.get(id) !== seq) return;
         try { window.EchoBoxNative?.refreshWidgets(); } catch {}
         if (inDetail && state.currentDetailId) {
@@ -5006,7 +5328,7 @@
     async function deleteTodo(id) {
       if (!confirm('删除这条待办？手动删除后不能从「找回」恢复。')) return;
       try {
-        await apiFetch('/api/v1/todos/' + encodeURIComponent(id), { method: 'DELETE' });
+        await apiJson('/api/v1/todos/' + encodeURIComponent(id), 'DELETE');
         try { window.EchoBoxNative?.refreshWidgets(); } catch {}
         loadTodos();
       } catch (e) { showToast('❌ ' + e.message); }
@@ -5198,6 +5520,13 @@
           llm.asr?.is_configured ? `（已启用：${llm.asr.api_key_masked}）` : '（未启用，可选）';
 
         const ck = cfg.cookies || {};
+        state.configuredCookies = {
+          cookie_bilibili: Boolean(ck.bilibili_configured),
+          cookie_heybox: Boolean(ck.heybox_configured),
+          cookie_xiaohongshu: Boolean(ck.xiaohongshu_configured),
+          cookie_douyin: Boolean(ck.douyin_configured),
+          cookie_zhihu: Boolean(ck.zhihu_configured),
+        };
         const count = ['bilibili','heybox','douyin','xiaohongshu','zhihu'].filter(name => ck[name + '_configured']).length;
         document.getElementById('cookieBadge').textContent = '已配 ' + count + '/5 平台';
         document.getElementById('cookieStatusHint').textContent =
@@ -5259,11 +5588,7 @@
         if (tk) payload.text.api_key = tk;
         if (vk) payload.vision.api_key = vk;
         if (ak) payload.asr.api_key = ak;
-        await apiFetch('/api/v1/settings/llm', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
+        await apiJson('/api/v1/settings/llm', 'PUT', payload);
         document.getElementById('cfgTextKey').value = '';
         document.getElementById('cfgVisionKey').value = '';
         document.getElementById('cfgAsrKey').value = '';
@@ -5287,11 +5612,7 @@
       if (x) payload.xiaohongshu_cookie = x;
       if (z) payload.zhihu_cookie = z;
       try {
-        await apiFetch('/api/v1/settings/cookies', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
+        await apiJson('/api/v1/settings/cookies', 'PUT', payload);
         document.getElementById('cfgBiliCookie').value = '';
         document.getElementById('cfgHeyboxCookie').value = '';
         if (document.getElementById('cfgDouyinCookie')) document.getElementById('cfgDouyinCookie').value = '';
@@ -5362,20 +5683,16 @@
         return Number.isFinite(n) ? Math.max(0, Math.min(23, Math.round(n))) : fallback;
       };
       try {
-        const updated = await apiFetch('/api/v1/settings/digest_schedule', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            daily_enabled: document.getElementById('cfgDailyOn').checked,
-            daily_hour: parseHour('cfgDailyHour', cur.daily_hour ?? 22),
-            daily_minute: Number.isFinite(Number(cur.daily_minute)) ? Number(cur.daily_minute) : 0,
-            weekly_enabled: document.getElementById('cfgWeeklyOn').checked,
-            weekly_day_of_week: cur.weekly_day_of_week || 'sun',
-            weekly_hour: parseHour('cfgWeeklyHour', cur.weekly_hour ?? 22),
-            weekly_minute: Number.isFinite(Number(cur.weekly_minute)) ? Number(cur.weekly_minute) : 0,
-            wecom_push_enabled: document.getElementById('cfgWecomPushOn').checked,
-            wecom_push_url: document.getElementById('cfgWecomPushUrl').value.trim(),
-          }),
+        const updated = await apiJson('/api/v1/settings/digest_schedule', 'PUT', {
+          daily_enabled: document.getElementById('cfgDailyOn').checked,
+          daily_hour: parseHour('cfgDailyHour', cur.daily_hour ?? 22),
+          daily_minute: Number.isFinite(Number(cur.daily_minute)) ? Number(cur.daily_minute) : 0,
+          weekly_enabled: document.getElementById('cfgWeeklyOn').checked,
+          weekly_day_of_week: cur.weekly_day_of_week || 'sun',
+          weekly_hour: parseHour('cfgWeeklyHour', cur.weekly_hour ?? 22),
+          weekly_minute: Number.isFinite(Number(cur.weekly_minute)) ? Number(cur.weekly_minute) : 0,
+          wecom_push_enabled: document.getElementById('cfgWecomPushOn').checked,
+          wecom_push_url: document.getElementById('cfgWecomPushUrl').value.trim(),
         });
         state.schedule = (updated && updated.digest_schedule) ? updated.digest_schedule : updated;
         showToast('✅ 定时计划与微信推送已生效');
@@ -5520,11 +5837,7 @@
       box.textContent = '⏳ 正在本地生成 0 Token 提示词预览...';
       const epoch = sessionEpoch;
       try {
-        const res = await apiFetch('/api/v1/settings/prompt-studio/preview', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ scenario, tuning, user_profile: userProfile }),
-        });
+        const res = await apiJson('/api/v1/settings/prompt-studio/preview', 'POST', { scenario, tuning, user_profile: userProfile });
         if (epoch !== sessionEpoch || !state.token) return;
         const hashShort = String(res.prompt_hash || '').slice(0, 12);
         box.textContent =
@@ -5550,11 +5863,7 @@
           global_tuning: collectPromptStudioTuning(),
           user_profile: (document.getElementById('studioUserProfile')?.value || '').trim(),
         };
-        const updated = await apiFetch('/api/v1/settings/prompt-studio', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
+        const updated = await apiJson('/api/v1/settings/prompt-studio', 'PUT', payload);
         if (epoch !== sessionEpoch || !state.token) return;
         const cfg = updated?.config || updated;
         state.promptStudio = { ...(state.promptStudio || {}), config: cfg };
@@ -5571,11 +5880,7 @@
       if (!confirm('确认将提示词工坊风格、偏好与个人背景恢复为默认配置？')) return;
       const epoch = sessionEpoch;
       try {
-        const updated = await apiFetch('/api/v1/settings/prompt-studio/reset', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ scenario: null }),
-        });
+        const updated = await apiJson('/api/v1/settings/prompt-studio/reset', 'POST', { scenario: null });
         if (epoch !== sessionEpoch || !state.token) return;
         const cfg = updated?.config || updated;
         state.promptStudio = { ...(state.promptStudio || {}), config: cfg };
@@ -5593,11 +5898,7 @@
       const val = document.getElementById('promptEditor').value.trim();
       if (!val) return showToast('提示词不能为空，如需恢复请点「恢复默认」');
       try {
-        await apiFetch('/api/v1/settings/prompts', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompts: { [key]: val } }),
-        });
+        await apiJson('/api/v1/settings/prompts', 'PUT', { prompts: { [key]: val } });
         showToast('✅ 提示词已保存');
         loadSettings();
       } catch (e) { showToast('❌ ' + e.message); }
@@ -5607,26 +5908,111 @@
       const key = document.getElementById('promptSelect').value;
       if (!confirm('确认将该来源的提示词恢复为内置默认规则？')) return;
       try {
-        await apiFetch('/api/v1/settings/prompts', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompts: { [key]: '' } }),
-        });
+        await apiJson('/api/v1/settings/prompts', 'PUT', { prompts: { [key]: '' } });
         showToast('✅ 已恢复默认提示词');
         loadSettings();
       } catch (e) { showToast('❌ ' + e.message); }
     }
 
+    const _COOKIE_PROBE_LABELS = {
+      cookie_bilibili: 'B站',
+      cookie_heybox: '小黑盒',
+      cookie_xiaohongshu: '小红书',
+      cookie_douyin: '抖音',
+      cookie_zhihu: '知乎',
+    };
+
+    function _cookieProbePillFromRes(target, res) {
+      const name = _COOKIE_PROBE_LABELS[target] || target;
+      const msg = String(res?.message || '');
+      if (res?.ok) {
+        if (/访客|基础|游客/.test(msg)) return { cls: 'warn', label: `⚠️ ${name}访客态`, message: msg };
+        return { cls: 'ok', label: `✅ ${name}有效`, message: msg };
+      }
+      if (/尚未配置/.test(msg)) return { cls: 'warn', label: `⚪ ${name}未配置`, message: msg };
+      return { cls: 'err', label: `❌ ${name}已失效`, message: msg || '检测失败' };
+    }
+
+    function renderCookieProbeResults() {
+      const box = document.getElementById('cookieProbeResults');
+      if (!box) return;
+      const map = state.cookieProbeMap || {};
+      const keys = Object.keys(_COOKIE_PROBE_LABELS).filter(k => map[k]);
+      if (!keys.length) { box.innerHTML = ''; return; }
+      box.innerHTML = keys.map(k => {
+        const it = map[k];
+        return `<span class="cookie-probe-pill ${esc(it.cls || '')}" title="${esc(it.message || '')}">${esc(it.label)}</span>`;
+      }).join('');
+    }
+
     async function testConn(target) {
+      const isCookie = String(target || '').startsWith('cookie_');
+      if (isCookie) {
+        const name = _COOKIE_PROBE_LABELS[target] || target;
+        state.cookieProbeMap[target] = { cls: '', label: `⏳ ${name}检测中...`, message: '' };
+        renderCookieProbeResults();
+      }
       showToast('正在测试连接...');
       try {
-        const res = await apiFetch('/api/v1/settings/test', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ target }),
-        });
+        const res = await apiJson('/api/v1/settings/test', 'POST', { target });
+        if (isCookie) {
+          state.cookieProbeMap[target] = _cookieProbePillFromRes(target, res);
+          renderCookieProbeResults();
+        }
         showToast((res.ok ? '✅ ' : '❌ ') + res.message);
-      } catch (e) { showToast('❌ ' + e.message); }
+      } catch (e) {
+        if (isCookie) {
+          const name = _COOKIE_PROBE_LABELS[target] || target;
+          state.cookieProbeMap[target] = { cls: 'err', label: `❌ ${name}异常`, message: e.message || '' };
+          renderCookieProbeResults();
+        }
+        showToast('❌ ' + e.message);
+      }
+    }
+
+    async function testAllCookies() {
+      const btn = document.getElementById('btnTestAllCookies');
+      const allKeys = Object.keys(_COOKIE_PROBE_LABELS);
+      const cfg = state.configuredCookies;
+      const targets = cfg ? allKeys.filter(k => cfg[k]) : ['cookie_bilibili', 'cookie_heybox', 'cookie_xiaohongshu', 'cookie_douyin'];
+      if (!targets.length) {
+        for (const k of allKeys) {
+          state.cookieProbeMap[k] = { cls: 'warn', label: `⚪ ${_COOKIE_PROBE_LABELS[k]}未配置`, message: '尚未配置该平台 Cookie' };
+        }
+        renderCookieProbeResults();
+        return showToast('尚未配置任何平台 Cookie，请先粘贴并保存');
+      }
+      if (btn) { btn.disabled = true; btn.textContent = '⏳ 检测中...'; }
+      for (const k of allKeys) {
+        const name = _COOKIE_PROBE_LABELS[k];
+        if (targets.includes(k)) {
+          state.cookieProbeMap[k] = { cls: '', label: `⏳ ${name}检测中...`, message: '' };
+        } else if (cfg) {
+          state.cookieProbeMap[k] = { cls: 'warn', label: `⚪ ${name}未配置`, message: '尚未配置该平台 Cookie' };
+        }
+      }
+      renderCookieProbeResults();
+      const epoch = sessionEpoch;
+      try {
+        const results = await Promise.all(targets.map(async target => {
+          try {
+            const res = await apiJson('/api/v1/settings/test', 'POST', { target });
+            return { target, res };
+          } catch (e) {
+            return { target, res: { ok: false, message: e.message || '检测异常' } };
+          }
+        }));
+        if (epoch !== sessionEpoch || !state.token) return;
+        let okCnt = 0, errCnt = 0;
+        for (const { target, res } of results) {
+          state.cookieProbeMap[target] = _cookieProbePillFromRes(target, res);
+          if (res.ok) okCnt++; else errCnt++;
+        }
+        renderCookieProbeResults();
+        showToast(errCnt ? `检测完成：${okCnt} 项有效，${errCnt} 项异常` : `✅ 全部 ${okCnt} 项已配置 Cookie 状态正常`);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '一键检测全部'; }
+      }
     }
 
     (function bindLightboxGestures() {
@@ -6229,6 +6615,33 @@
         case 'dossier-step-todo':
           if (el.dataset.step) addDossierStepToTodo(el.dataset.step, el.dataset.prio || 'normal');
           break;
+        case 'radar-toggle-plat':
+          if (el.dataset.plat) toggleRadarPlatform(el.dataset.plat);
+          break;
+        case 'radar-set-freq':
+          setRadarFrequencyPreset(Number(el.dataset.min || 60));
+          break;
+        case 'radar-apply-qpreset':
+          applyRadarQueryPreset(Number(el.dataset.idx || 0));
+          break;
+        case 'radar-query-create':
+          createRadarQuery();
+          break;
+        case 'radar-probe-one':
+          if (el.dataset.id) probeRadarQuery(el.dataset.id, el);
+          break;
+        case 'radar-probe-all':
+          probeAllRadarQueries();
+          break;
+        case 'radar-edit-freq':
+          if (el.dataset.id) editRadarQueryInterval(el.dataset.id, Number(el.dataset.interval || 60));
+          break;
+        case 'radar-query-toggle':
+          if (el.dataset.id) toggleRadarQuery(el.dataset.id, el.dataset.next === '1');
+          break;
+        case 'radar-query-delete':
+          if (el.dataset.id) deleteRadarQuery(el.dataset.id);
+          break;
         case 'radar-apply-preset':
           applyRadarPreset(Number(el.dataset.idx || 0));
           break;
@@ -6307,11 +6720,7 @@
           batchAddCollection();
           break;
         case 'batch-dossier':
-          if (typeof runCrossItemDossier === 'function') {
-            runCrossItemDossier(Array.from(state.selectedBatchIds || []));
-          } else {
-            batchSynthesizeDossier();
-          }
+          runCrossItemDossier(Array.from(state.selectedBatchIds || []));
           break;
         case 'switch-lens':
           if (typeof switchDetailLens === 'function' && el.dataset.id) {
@@ -6577,12 +6986,10 @@
         { group: '快捷动作', label: '研读本 · 回看自己的理解', hint: '回忆', run: () => document.getElementById('btnStudyHistory').click() },
         { group: '快捷动作', label: '🕸️ 打开知识星图', hint: '情报台', run: () => { switchTab('intel'); switchIntelSub('graph'); } },
         { group: '快捷动作', label: '📑 打开综合研报 & 观点冲突雷达', hint: '情报台', run: () => { switchTab('intel'); switchIntelSub('dossiers'); } },
-        { group: '快捷动作', label: '📡 打开订阅雷达（RSS / Atom / GitHub）', hint: '情报台', run: () => { switchTab('intel'); switchIntelSub('radar'); } },
+        { group: '快捷动作', label: '📡 打开关键词探测 & 订阅雷达', hint: '情报台', run: () => { switchTab('intel'); switchIntelSub('radar'); } },
         { group: '快捷动作', label: '📊 查看收藏质量和活跃日历', hint: '情报台', run: () => { switchTab('intel'); switchIntelSub('analytics'); } },
         { group: '快捷动作', label: '⚡ 管理自动整理规则', hint: '情报台', run: () => { switchTab('intel'); switchIntelSub('rules'); } },
-        { group: '快捷动作', label: '长期问题', hint: '线索、反方推演与判断时间线', run: () => Inquiry.open() },
-      { group: '快捷动作', label: '今日研读', hint: '复习和对读', run: () => Study.start() },
-        { group: '快捷动作', label: '研读本', hint: '我的复述与行动', run: () => Study.history() },
+        { group: '快捷动作', label: '今日研读', hint: '复习和对读', run: () => Study.start() },
         { group: '快捷动作', label: '✏️ 快速新建随手投递', hint: 'Ingest', run: () => { switchTab('feed'); const cd = document.getElementById('composerDetails'); if (cd) cd.open = true; setTimeout(() => document.getElementById('ingestText')?.focus(), 60); } },
         { group: '快捷动作', label: '✨ 智能聚簇推荐专题（零 Token 自动整理）', hint: 'Clusters', run: () => openSmartClustersModal() },
         { group: '快捷动作', label: '🧠 启动艾宾浩斯闪卡速览复习', hint: 'Flash', run: () => openFlashReview() },
@@ -7307,11 +7714,7 @@
         if (!confirm(`确定彻底删除已选中的 ${ids.length} 条情报吗？关联媒体也会一并清理，不可恢复。`)) return;
       }
       try {
-        const res = await apiFetch('/api/v1/items/batch', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ item_ids: ids, action: op }),
-        });
+        const res = await apiJson('/api/v1/items/batch', 'POST', { item_ids: ids, action: op });
         ids.forEach(id => invalidateDetailCache(id));
         Study.invalidate();
         const opLabels = { read: '标为已读', unread: '标为未读', star: '标星', unstar: '取消标星', archive: '归档', unarchive: '取消归档', delete: '删除' };
@@ -7351,11 +7754,7 @@
           colId = match.id;
         } else {
           try {
-            const created = await apiFetch('/api/v1/collections', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ name: trimmed, description: '', color: '#1a73e8' }),
-            });
+            const created = await apiJson('/api/v1/collections', 'POST', { name: trimmed, description: '', color: '#1a73e8' });
             colId = created.id;
           } catch (e) {
             return showToast('❌ 创建专题失败：' + e.message);
@@ -7363,11 +7762,7 @@
         }
       }
       try {
-        const res = await apiFetch('/api/v1/items/batch', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ item_ids: ids, action: 'add_collection', collection_id: colId }),
-        });
+        const res = await apiJson('/api/v1/items/batch', 'POST', { item_ids: ids, action: 'add_collection', collection_id: colId });
         ids.forEach(id => invalidateDetailCache(id));
         showToast(`✅ 已将 ${res.affected} 条情报加入专题`);
         toggleBatchMode(false);
@@ -7376,10 +7771,6 @@
       } catch (e) {
         showToast('❌ ' + e.message);
       }
-    }
-
-    async function batchSynthesizeDossier() {
-      return runCrossItemDossier(Array.from(state.selectedBatchIds || []));
     }
 
     async function openSmartClustersModal() {
@@ -7448,15 +7839,11 @@
       const c = (state.smartClusters || [])[idx];
       if (!c || c.already_exists) return;
       try {
-        const created = await apiFetch('/api/v1/collections/apply-suggestion', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name: c.name,
-            description: c.description || '',
-            color: c.color || '#1a73e8',
-            item_ids: c.item_ids || [],
-          }),
+        const created = await apiJson('/api/v1/collections/apply-suggestion', 'POST', {
+          name: c.name,
+          description: c.description || '',
+          color: c.color || '#1a73e8',
+          item_ids: c.item_ids || [],
         });
         c.already_exists = true;
         renderSmartClusters();
@@ -7714,6 +8101,9 @@
       openNativeCookieHelper5(event) { openNativeCookieHelper('zhihu') },
       testConn4(event) { testConn('cookie_bilibili') },
       testConn5(event) { testConn('cookie_heybox') },
+      testConnXhs(event) { testConn('cookie_xiaohongshu') },
+      testConnDouyin(event) { testConn('cookie_douyin') },
+      testAllCookies(event) { testAllCookies() },
       saveCookieSettings(event) { saveCookieSettings() },
       setThemeMode(event) { setThemeMode('auto') },
       setThemeMode2(event) { setThemeMode('light') },
@@ -7753,6 +8143,9 @@
     bindControls('change', {
       onPickMediaFile(event) { onPickMediaFile(event) },
       renderSelectedPrompt(event) { renderSelectedPrompt() },
+    });
+    document.getElementById('rqIntervalInput')?.addEventListener('input', (e) => {
+      syncRadarFreqPills(e.target.value);
     });
     document.addEventListener('click', event => {
       if (event.target.closest('[data-search-expand]')) runSemanticSearch();

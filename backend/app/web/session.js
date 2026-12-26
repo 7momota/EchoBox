@@ -135,7 +135,8 @@
       document.querySelectorAll('input[type=password], #mainApp textarea, #mainApp input:not([type]), #mainApp input[type=text], #mainApp input[type=search], #mainApp input[type=url], #mainApp input[type=file], #promptModalInput, #cmdPaletteInput, #searchInput, #ingestText, #ingestNote')
         .forEach(el => { el.value = ''; });
       ['graphHubsStrip','graphTelemetryHud','graphInspectorPane','dossierList','dossierDetailPane',
-       'radarFeedList','analyticsContainer','rulesList','llmStatusHint','asrStatusHint','cookieStatusHint',
+       'radarQueryList','radarPlatformPicker','radarQueryPresetsStrip','radarFeedList','cookieProbeResults',
+       'analyticsContainer','rulesList','llmStatusHint','asrStatusHint','cookieStatusHint',
        'sysStatusText','dbDiagBox','mcpConfigPreview','smartClusterBody','flashReviewBody','lightboxCaption','lightboxCounter','detailPagerIdx','studioPreviewBox','studioPresetDesc','promptBadge',
        'cmdPaletteList','nativeScreenshotsStrip','clipboardBanner','selectedDocBadge',
        'uTodayTok','uTodayCost','uMonthTok','uMonthCost','uAllTok','uAllCost',
@@ -247,10 +248,12 @@
       document.querySelectorAll('#settingsOverview span, .settings-fold summary .badge').forEach(el => { el.textContent = ''; });
       document.querySelectorAll('#modelPresets button').forEach(el => el.removeAttribute('aria-pressed'));
       document.getElementById('promptSelect').replaceChildren();
-      for (const id of ['kbCollectionSelect','graphCollectionFilter','dossierColSelect','radarColSelect','ruleColSelect']) {
+      for (const id of ['kbCollectionSelect','graphCollectionFilter','dossierColSelect','radarColSelect','rqColSelect','ruleColSelect']) {
         document.getElementById(id)?.replaceChildren();
       }
       state.radarPresets = [];
+      state.radarQueryPresets = [];
+      state.radarPlatforms = [];
       state.facets = null;
       state.tagFilter = state.categoryFilter = null;
       state.viewFilter = 'active';
@@ -329,6 +332,12 @@
       state.dossiers = [];
       state.activeDossierId = null;
       state.radarFeeds = [];
+      state.radarQueries = [];
+      state.radarPlatforms = [];
+      state.radarQueryPresets = [];
+      state.radarSelectedPlatforms = ['heybox', 'perfectworld', 'bilibili', 'xiaohongshu', 'douyin'];
+      state.cookieProbeMap = {};
+      state.configuredCookies = null;
       state.autoRules = [];
       state.graphData = state.graphSelectedId = null;
       state.cmdPaletteEntries = [];
@@ -383,6 +392,7 @@
       if (typeof pauseGraphSimulation === 'function') pauseGraphSimulation();
       _graphSim.nodes = []; _graphSim.edges = []; _graphSim.adj.clear();
       _graphSim.nodeById.clear();
+      _graphSim.hitGrid = null;
       _graphSim.physics = null;
       _graphSim.rect = null;
       _graphSim.draggingNode = null; _graphSim.hoverId = null;
@@ -466,6 +476,15 @@
         if (result && typeof result === 'object') responseTags.set(result, tag);
       }
       return result;
+    }
+
+    function apiJson(path, method = 'POST', body) {
+      const opts = { method };
+      if (body !== undefined) {
+        opts.headers = { 'Content-Type': 'application/json' };
+        opts.body = JSON.stringify(body);
+      }
+      return apiFetch(path, opts);
     }
 
     async function downloadProtectedFile(url, fallbackName = 'download.bin') {
@@ -599,10 +618,7 @@
       connect.disabled = gateMethod.disabled = true;
       try {
         if (pairMode) {
-          const device = await apiFetch('/api/v1/settings/pair/claim', {
-            method:'POST', headers:{'Content-Type':'application/json'},
-            body:JSON.stringify({code, label:'浏览器'})
-          });
+          const device = await apiJson('/api/v1/settings/pair/claim', 'POST', { code, label: '浏览器' });
           val = device.access_token;
           if (!val) throw new Error('未取得设备密钥');
         }
@@ -654,7 +670,7 @@
       if (document.getElementById('promptModal')?.classList.contains('open')) return true;
       if (document.getElementById('cmdPaletteModal')?.classList.contains('open')) return true;
       if (document.getElementById('lightboxModal')?.classList.contains('open')) return true;
-      const dirtyIds = ['ingestText', 'ingestNote', 'kbInput', 'newTodoTitle', 'dossierTopicInput', 'radarNameInput', 'radarUrlInput', 'ruleNameInput'];
+      const dirtyIds = ['ingestText', 'ingestNote', 'kbInput', 'newTodoTitle', 'dossierTopicInput', 'rqKeywordsInput', 'rqNameInput', 'rqExcludeInput', 'radarNameInput', 'radarUrlInput', 'ruleNameInput'];
       for (const id of dirtyIds) {
         if ((document.getElementById(id)?.value || '').trim()) return true;
       }
@@ -817,9 +833,7 @@
       const seq = state.feedSeq, epoch = sessionEpoch;
       state.liveUpdating = true;
       try {
-        const cards = await apiFetch('/api/v1/items/cards', {
-          method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify([...target.keys()]),
-        });
+        const cards = await apiJson('/api/v1/items/cards', 'POST', [...target.keys()]);
         if (epoch !== sessionEpoch || state.tab !== 'feed') return;
         if (seq !== state.feedSeq) {
           for (const id of target.keys()) if (state.feedIndex.has(id)) queueLiveRefresh(id);
@@ -973,6 +987,14 @@
       listen('radar_polled', d => {
         if (d.ingested_count > 0) {
           showToast('📡 情报雷达「' + (d.feed_name || '') + '」自动捕获 ' + d.ingested_count + ' 条新情报');
+          if (!state.pendingNewCount) queueLiveRefresh();
+          if (state.tab === 'intel' && state.intelSub === 'radar') loadRadar();
+        }
+      });
+      listen('radar_query_probed', d => {
+        const cnt = Number(d.total_ingested || d.ingested_count || 0);
+        if (cnt > 0) {
+          showToast('🔥 关键词探测「' + (d.query_name || '') + '」捕获 ' + cnt + ' 条新热讯');
           if (!state.pendingNewCount) queueLiveRefresh();
           if (state.tab === 'intel' && state.intelSub === 'radar') loadRadar();
         }

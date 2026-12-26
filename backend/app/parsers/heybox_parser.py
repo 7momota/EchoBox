@@ -14,10 +14,17 @@ from app.core.http_client import get_shared_http_client
 from app.core.net_guard import (
     host_matches_domain,
     safe_http_get,
-    sanitize_header_value,
 )
 from app.models.domain import ParsedContent, SourceType
 from app.parsers.base import BaseParser, ParseInput, ParserContext
+from app.parsers.common import (
+    _sanitize_error_detail,
+    clean_cookie_header,
+    elem_text as _elem_text,
+    parse_lxml_html as _parse_lxml_html,
+    replace_element_with_text as _replace_element_with_text,
+    safe_int as _safe_int,
+)
 from app.parsers.media_utils import (
     ArticleImageCandidate,
     download_and_store_article_images,
@@ -60,34 +67,6 @@ _MAX_HEYBOX_HTML_BYTES = 5 * 1024 * 1024
 _SKIP_IMG_ANCESTOR_RE = re.compile(r"comment|reply|avatar|header|nav|footer", re.IGNORECASE)
 
 
-def _parse_lxml_html(html_text: str) -> lxml.html.HtmlElement | None:
-    if not html_text or not html_text.strip():
-        return None
-    raw = html_text.encode("utf-8", errors="replace")
-    parser = lxml.html.HTMLParser(encoding="utf-8", recover=True, remove_comments=True)
-    try:
-        doc = lxml.html.fromstring(raw, parser=parser)
-    except Exception:
-        return None
-    return doc if isinstance(doc, lxml.html.HtmlElement) else None
-
-
-def _elem_text(node: lxml.html.HtmlElement, sep: str = " ") -> str:
-    return sep.join(t.strip() for t in node.itertext() if t and t.strip()).strip()
-
-
-def _replace_element_with_text(elem: lxml.html.HtmlElement, replacement: str) -> None:
-    parent = elem.getparent()
-    if parent is None:
-        return
-    combined = f"{replacement}{elem.tail or ''}"
-    prev = elem.getprevious()
-    if prev is not None:
-        prev.tail = (prev.tail or "") + combined
-    else:
-        parent.text = (parent.text or "") + combined
-    parent.remove(elem)
-
 def extract_heybox_link_id(url: str) -> str | None:
     if not url:
         return None
@@ -114,13 +93,6 @@ def canonicalize_heybox_url(url: str) -> tuple[str, str | None]:
     if link_id and host_matches_domain(url or "", "xiaoheihe.cn", "heybox.cn"):
         return f"https://www.xiaoheihe.cn/app/bbs/link/{link_id}", link_id
     return url, link_id
-
-
-def _safe_int(val: Any) -> int:
-    try:
-        return int(float(str(val).strip()))
-    except (TypeError, ValueError):
-        return 0
 
 
 def _register_image_candidate(
@@ -262,7 +234,7 @@ def _extract_from_link_tree_json_with_images(
 
     Returns: (title, body, comments, author, degraded_reason, api_message, image_candidates)
     """
-    status = str(tree_json.get("status") or "").lower()
+    status = str(tree_json.get("status") or "").strip().lower()
     msg = str(tree_json.get("msg") or "").strip()
     result = tree_json.get("result") if isinstance(tree_json.get("result"), dict) else {}
 
@@ -279,11 +251,13 @@ def _extract_from_link_tree_json_with_images(
 
     seen_keys: dict[str, int] = {}
     images: list[ArticleImageCandidate] = []
-    body = _extract_rich_text_and_images(link.get("text"), seen_keys, images)
-    if len(body) < 15:
-        desc = _extract_rich_text_and_images(link.get("description"), seen_keys, images)
-        if len(desc) > len(body):
-            body = desc
+    body = ""
+    for key in ("text", "content", "article", "description"):
+        candidate = _extract_rich_text_and_images(link.get(key), seen_keys, images)
+        if len(candidate) > len(body):
+            body = candidate
+        if len(body) >= 15:
+            break
 
     # Also harvest standalone image arrays if present on certain post schemas
     for list_key in ("imgs", "images", "img_list", "pics"):
@@ -567,9 +541,7 @@ class HeyboxParser(BaseParser):
         extra = data.extra_meta or {}
         card_title = extra.get("card_title") or ""
         card_desc = extra.get("card_description") or ""
-        cookie_header = sanitize_header_value(ctx.cookies.get("heybox_cookie") or "")
-        if cookie_header.lower().startswith("cookie:"):
-            cookie_header = cookie_header.split(":", 1)[1].strip()
+        cookie_header = clean_cookie_header(ctx.cookies.get("heybox_cookie") or "")
 
         headers = dict(_BROWSER_HEADERS)
         if cookie_header and host_matches_domain(url, "xiaoheihe.cn", "heybox.cn"):
@@ -602,7 +574,7 @@ class HeyboxParser(BaseParser):
                     if len(body) >= 80 and not hit_captcha:
                         image_candidates = parsed_imgs
             except Exception as exc:
-                logger.warning("HeyBox fast fetch error for %s: %s", url, exc)
+                logger.warning("HeyBox fast fetch error: %s", type(exc).__name__)
 
         # Step 2: Lazy Playwright SPA render + official link/tree JSON interception
         if url and (len(body) < 80 or hit_captcha) and ctx.settings.enable_playwright:
@@ -621,7 +593,7 @@ class HeyboxParser(BaseParser):
                     ) = await asyncio.to_thread(_extract_from_link_tree_json_with_images, rendered.tree_json)
                     if j_degraded:
                         degraded_reason = j_degraded
-                        api_message = j_msg
+                        api_message = _sanitize_error_detail(j_msg, raw_cookie=cookie_header) if j_msg else None
                         if j_degraded == "heybox_captcha_required":
                             hit_captcha = True
                     else:

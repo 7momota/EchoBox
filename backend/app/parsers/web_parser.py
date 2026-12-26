@@ -21,6 +21,12 @@ from app.core.net_guard import (
 from app.models.domain import ParsedContent, SourceType
 from app.parsers.base import BaseParser, ParseInput, ParserContext
 from app.parsers.image_parser import ImageParser
+from app.parsers.common import (
+    elem_text as _elem_text,
+    parse_lxml_html as _parse_lxml_html,
+    make_headers,
+    safe_int,
+)
 from app.parsers.media_utils import (
     ArticleImageCandidate,
     download_and_store_article_images,
@@ -34,13 +40,7 @@ from app.parsers.snapshot_utils import save_offline_snapshot
 logger = logging.getLogger(__name__)
 
 MAX_WEB_DOWNLOAD_BYTES = 12 * 1024 * 1024  # 12 MB (also covers direct image URLs)
-_WEB_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    ),
-    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-}
+_WEB_HEADERS = make_headers(extra={"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"})
 _BINARY_CT_PREFIXES = ("application/pdf", "application/zip", "application/octet-stream", "video/", "audio/")
 _META_CHARSET_RE = re.compile(rb'charset=["\']?\s*([a-zA-Z0-9._-]+)', re.IGNORECASE)
 _WECHAT_CAPTCHA_HINTS = ("环境异常", "wappoc_appmsgcaptcha", "完成验证后即可继续访问")
@@ -94,22 +94,6 @@ def _decode_html_bytes(raw_bytes: bytes, content_type: str = "") -> str:
         except UnicodeDecodeError:
             continue
     return raw_bytes.decode("utf-8", errors="replace")
-
-
-def _parse_lxml_html(html_text: str) -> lxml.html.HtmlElement | None:
-    if not html_text or not html_text.strip():
-        return None
-    raw = html_text.encode("utf-8", errors="replace")
-    parser = lxml.html.HTMLParser(encoding="utf-8", recover=True, remove_comments=True)
-    try:
-        doc = lxml.html.fromstring(raw, parser=parser)
-    except Exception:
-        return None
-    return doc if isinstance(doc, lxml.html.HtmlElement) else None
-
-
-def _elem_text(node: lxml.html.HtmlElement, sep: str = " ") -> str:
-    return sep.join(t.strip() for t in node.itertext() if t and t.strip()).strip()
 
 
 def _unescape_wx_js(raw: str) -> str:
@@ -372,12 +356,12 @@ class WebParser(BaseParser):
                 else:
                     degraded_reason = f"web_http_{resp.status_code}"
             except UnsafeUrlError as exc:
-                logger.warning("WebParser blocked unsafe URL %s: %s", url, exc)
+                logger.warning("WebParser blocked unsafe URL: %s", type(exc).__name__)
                 degraded_reason = "web_unsafe_url"
             except ResponseTooLargeError:
                 degraded_reason = "web_response_too_large"
             except Exception as exc:
-                logger.warning("WebParser failed for %s: %s", url, exc)
+                logger.warning("WebParser failed: %s", type(exc).__name__)
                 degraded_reason = "web_fetch_error"
 
         stored_images = []
@@ -476,10 +460,7 @@ class WebParser(BaseParser):
             container = bodies[0] if bodies else doc
 
         def _parse_int(val: object) -> int:
-            try:
-                return int(float(str(val).replace("px", "").strip()))
-            except (TypeError, ValueError):
-                return 0
+            return safe_int(str(val).strip().removesuffix("px"))
 
         if container is not None:
             for img in container.xpath(".//img"):

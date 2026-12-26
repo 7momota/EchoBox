@@ -14,10 +14,17 @@ from app.core.net_guard import (
     UnsafeUrlError,
     host_matches_domain,
     safe_http_get,
-    sanitize_header_value,
 )
 from app.models.domain import ParsedContent, SourceType
 from app.parsers.base import BaseParser, ParseInput, ParserContext
+from app.parsers.common import (
+    clean_cookie_header,
+    elem_text as _elem_text,
+    parse_lxml_html as _parse_lxml_html,
+    replace_element_with_text as _replace_element_with_text,
+    make_headers,
+    safe_int,
+)
 from app.parsers.media_utils import (
     ArticleImageCandidate,
     download_and_store_article_images,
@@ -33,43 +40,7 @@ _ZHIHU_ANS_RE = re.compile(r"/question/(\d+)/answer/(\d+)")
 _ZHIHU_ARTICLE_RE = re.compile(r"zhuanlan\.zhihu\.com/p/(\d+)")
 _MAX_ZHIHU_BYTES = 10 * 1024 * 1024
 
-_ZHIHU_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    ),
-    "Accept-Language": "zh-CN,zh;q=0.9",
-    "Referer": "https://www.zhihu.com/",
-}
-
-
-def _parse_lxml_html(html_text: str) -> lxml.html.HtmlElement | None:
-    if not html_text or not html_text.strip():
-        return None
-    raw = html_text.encode("utf-8", errors="replace")
-    parser = lxml.html.HTMLParser(encoding="utf-8", recover=True, remove_comments=True)
-    try:
-        doc = lxml.html.fromstring(raw, parser=parser)
-    except Exception:
-        return None
-    return doc if isinstance(doc, lxml.html.HtmlElement) else None
-
-
-def _elem_text(node: lxml.html.HtmlElement, sep: str = " ") -> str:
-    return sep.join(t.strip() for t in node.itertext() if t and t.strip()).strip()
-
-
-def _replace_element_with_text(elem: lxml.html.HtmlElement, replacement: str) -> None:
-    parent = elem.getparent()
-    if parent is None:
-        return
-    combined = f"{replacement}{elem.tail or ''}"
-    prev = elem.getprevious()
-    if prev is not None:
-        prev.tail = (prev.tail or "") + combined
-    else:
-        parent.text = (parent.text or "") + combined
-    parent.remove(elem)
+_ZHIHU_HEADERS = make_headers("https://www.zhihu.com/")
 
 
 def _extract_rich_node_and_images(
@@ -163,7 +134,7 @@ def extract_zhihu_from_html(
                         q = ans.get("question") if isinstance(ans.get("question"), dict) else {}
                         title = str(q.get("title") or "").strip()
                         author = str((ans.get("author") or {}).get("name") or "").strip()
-                        voteups = int(ans.get("voteupCount") or ans.get("voteup_count") or 0)
+                        voteups = safe_int(ans.get("voteupCount") or ans.get("voteup_count") or 0)
                         body, images = _extract_rich_html_and_images(str(ans.get("content") or ""), final_url)
                 elif art_m:
                     pid = art_m.group(1)
@@ -172,7 +143,7 @@ def extract_zhihu_from_html(
                     if isinstance(art, dict):
                         title = str(art.get("title") or "").strip()
                         author = str((art.get("author") or {}).get("name") or "").strip()
-                        voteups = int(art.get("voteupCount") or art.get("voteup_count") or 0)
+                        voteups = safe_int(art.get("voteupCount") or art.get("voteup_count") or 0)
                         body, images = _extract_rich_html_and_images(str(art.get("content") or ""), final_url)
             except Exception:
                 pass
@@ -234,9 +205,7 @@ class ZhihuParser(BaseParser):
         url = (data.raw_url or "").strip()
         extra = data.extra_meta or {}
         card_title = str(extra.get("card_title") or "").strip()
-        cookie_header = sanitize_header_value(ctx.cookies.get("zhihu_cookie") or "")
-        if cookie_header.lower().startswith("cookie:"):
-            cookie_header = cookie_header.split(":", 1)[1].strip()
+        cookie_header = clean_cookie_header(ctx.cookies.get("zhihu_cookie") or "")
 
         req_headers = dict(_ZHIHU_HEADERS)
         if cookie_header and host_matches_domain(url, "zhihu.com"):
@@ -274,12 +243,12 @@ class ZhihuParser(BaseParser):
                         q_info = payload.get("question") if isinstance(payload.get("question"), dict) else {}
                         title = str(payload.get("title") or q_info.get("title") or "").strip()
                         author = str((payload.get("author") or {}).get("name") or "").strip()
-                        voteups = int(payload.get("voteup_count") or 0)
+                        voteups = safe_int(payload.get("voteup_count") or 0)
                         body, image_candidates = await asyncio.to_thread(
                             _extract_rich_html_and_images, str(payload["content"]), url
                         )
             except Exception as exc:
-                logger.debug("Zhihu API fast path skipped for %s: %s", url, exc)
+                logger.debug("Zhihu API fast path skipped: %s", type(exc).__name__)
 
         # Step 2: HTML fetch fallback
         if url and len(body) < 40:
@@ -313,7 +282,7 @@ class ZhihuParser(BaseParser):
             except ResponseTooLargeError:
                 degraded_reason = "web_response_too_large"
             except Exception as exc:
-                logger.warning("ZhihuParser fetch failed for %s: %s", url, exc)
+                logger.warning("ZhihuParser fetch failed: %s", type(exc).__name__)
                 degraded_reason = "zhihu_fetch_error"
 
         # Step 3: Optional Playwright fallback when login/anti-bot wall blocks HTTP
@@ -346,7 +315,7 @@ class ZhihuParser(BaseParser):
                         hit_login = p_login
                         degraded_reason = None
             except Exception as exc:
-                logger.debug("Zhihu Playwright fallback skipped: %s", exc)
+                logger.debug("Zhihu Playwright fallback skipped: %s", type(exc).__name__)
 
         stored_images = []
         thumb_rel: str | None = None

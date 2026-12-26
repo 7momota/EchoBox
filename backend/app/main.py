@@ -57,7 +57,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "4.5.0"
+APP_VERSION = "4.6.0"
 
 _GZIP_BYPASS_PREFIXES = (
     "/api/v1/media/",
@@ -204,6 +204,7 @@ def build_container(settings: Settings) -> AppContainer:
         settings=settings,
         item_service=item_service,
         event_bus=event_bus,
+        settings_service=settings_service,
     )
     queue_worker.add_post_hook(intelligence_service.on_item_completed)
     item_service.set_entity_sync_hook(intelligence_service.sync_item_entities,

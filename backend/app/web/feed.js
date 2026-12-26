@@ -112,17 +112,17 @@
           state.collectionId = null;
         }
         renderCollectionsNav();
-        const colOptsHtml = '<option value="">全部收藏 / 不指定专题</option>' +
-          state.collections.map(c => `<option value="${esc(c.id)}">🏷️ ${esc(c.name)} (${Number(c.item_count || 0)})</option>`).join('');
-        ['kbCollectionSelect', 'graphCollectionFilter', 'dossierColSelect', 'radarColSelect', 'ruleColSelect'].forEach(selId => {
+        const colItemsHtml = state.collections.map(c =>
+          `<option value="${esc(c.id)}">🏷️ ${esc(c.name)} (${Number(c.item_count || 0)})</option>`
+        ).join('');
+        const colOptsHtml = '<option value="">全部收藏 / 不指定专题</option>' + colItemsHtml;
+        const kbOptsHtml = '<option value="">全部收藏</option>' + colItemsHtml;
+        ['kbCollectionSelect', 'graphCollectionFilter', 'dossierColSelect', 'radarColSelect', 'rqColSelect', 'ruleColSelect'].forEach(selId => {
           const selEl = document.getElementById(selId);
           if (!selEl) return;
           const prev = selEl.value;
-          selEl.innerHTML = selId === 'kbCollectionSelect'
-            ? '<option value="">全部收藏</option>' + state.collections.map(c => `<option value="${esc(c.id)}">🏷️ ${esc(c.name)} (${Number(c.item_count || 0)})</option>`).join('')
-            : colOptsHtml;
-          if (prev && state.collections.some(c => c.id === prev)) selEl.value = prev;
-          else selEl.value = '';
+          selEl.innerHTML = selId === 'kbCollectionSelect' ? kbOptsHtml : colOptsHtml;
+          selEl.value = prev && state.collections.some(c => c.id === prev) ? prev : '';
         });
       } catch {}
     }
@@ -230,16 +230,22 @@
       `;
     }
 
+    const _SIDE_VIEWS = [
+      ['sideActive', 'active'], ['sideUnread', 'unread'], ['sideStarred', 'starred'],
+      ['sideQuarantine', 'quarantine'], ['sideArchived', 'archived'],
+    ];
+    function _syncSideViews(activeVf = null) {
+      for (const [id, vf] of _SIDE_VIEWS) {
+        document.getElementById(id)?.classList.toggle('active', activeVf === vf);
+      }
+    }
+
     function setViewFilter(vf, options) {
       closeMobileSidebar();
       if (state.tab !== 'feed') applyTabUi('feed');
       state.viewFilter = vf;
       state.collectionId = null;
-      document.getElementById('sideActive')?.classList.toggle('active', vf === 'active');
-      document.getElementById('sideUnread')?.classList.toggle('active', vf === 'unread');
-      document.getElementById('sideStarred')?.classList.toggle('active', vf === 'starred');
-      document.getElementById('sideQuarantine')?.classList.toggle('active', vf === 'quarantine');
-      document.getElementById('sideArchived')?.classList.toggle('active', vf === 'archived');
+      _syncSideViews(vf);
       const tBtn = document.getElementById('btnTrustedOnly');
       if (tBtn) {
         tBtn.classList.toggle('hidden', vf === 'quarantine');
@@ -256,11 +262,7 @@
       closeMobileSidebar();
       if (state.tab !== 'feed') applyTabUi('feed');
       state.collectionId = cid;
-      document.getElementById('sideActive')?.classList.remove('active');
-      document.getElementById('sideUnread')?.classList.remove('active');
-      document.getElementById('sideStarred')?.classList.remove('active');
-      document.getElementById('sideQuarantine')?.classList.remove('active');
-      document.getElementById('sideArchived')?.classList.remove('active');
+      _syncSideViews(null);
       document.getElementById('btnTrustedOnly')?.classList.remove('hidden');
       updateWorkspaceHeader();
       renderCollectionsNav();
@@ -283,11 +285,7 @@
       });
       if (!name || !name.trim()) return;
       try {
-        await apiFetch('/api/v1/collections', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: name.trim() }),
-        });
+        await apiJson('/api/v1/collections', 'POST', { name: name.trim() });
         showToast('✅ 专题已创建');
         await loadCollections();
       } catch (e) {
@@ -298,7 +296,7 @@
     async function deleteCollection(cid) {
       if (!confirm('确认删除这个专题合集？（不会删除里面的情报）')) return;
       try {
-        await apiFetch('/api/v1/collections/' + encodeURIComponent(cid), { method: 'DELETE' });
+        await apiJson('/api/v1/collections/' + encodeURIComponent(cid), 'DELETE');
         state.collectionId = null;
         showToast('🗑️ 专题已删除');
         await loadCollections();
@@ -394,11 +392,7 @@
         const body = spacedNext
           ? { clear_reminder: true, spaced_next: true }
           : (snoozeHours ? { clear_reminder: false, snooze_hours: Number(snoozeHours) } : { clear_reminder: true });
-        const res = await apiFetch(`/api/v1/items/${encodeURIComponent(itemId)}/reviewed`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        });
+        const res = await apiJson(`/api/v1/items/${encodeURIComponent(itemId)}/reviewed`, 'POST', body);
         if (!silent) {
           if (spacedNext) {
             const cnt = Number(res?.review_count || 1);

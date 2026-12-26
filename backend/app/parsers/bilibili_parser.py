@@ -27,6 +27,7 @@ from app.core.net_guard import (
 from app.models.domain import ImageAttachment, ParsedContent, SourceType
 from app.parsers.asr_utils import transcribe_audio_bytes
 from app.parsers.base import BaseParser, ParseInput, ParserContext
+from app.parsers.common import DESKTOP_CHROME_UA, clean_cookie_header, make_headers, safe_int
 from app.parsers.image_parser import normalize_pil_mode
 
 logger = logging.getLogger(__name__)
@@ -49,15 +50,8 @@ _MIXIN_KEY_ENC_TAB = [
     36, 20, 34, 44, 52,
 ]
 
-_DEFAULT_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    ),
-    "Referer": "https://www.bilibili.com/",
-    "Origin": "https://www.bilibili.com",
-    "Accept-Language": "zh-CN,zh;q=0.9",
-}
+_BILI_ORIGIN = "https://www.bilibili.com"
+_DEFAULT_HEADERS = make_headers(_BILI_ORIGIN + "/", {"Origin": _BILI_ORIGIN, "User-Agent": DESKTOP_CHROME_UA})
 
 
 def parse_bilibili_cookie_input(raw: str) -> dict[str, str]:
@@ -65,21 +59,25 @@ def parse_bilibili_cookie_input(raw: str) -> dict[str, str]:
     cleaned = (raw or "").strip()
     if not cleaned:
         return {}
-    if cleaned.lower().startswith("cookie:"):
-        cleaned = cleaned.split(":", 1)[1].strip()
-    if "=" not in cleaned:
+    # Preserve raw values for callers inspecting pasted input. Sanitize each pair before sending.
+    if cleaned.isascii() and "\r" not in cleaned and "\n" not in cleaned:
+        cleaned = clean_cookie_header(cleaned)
+    elif cleaned[:7].lower() == "cookie:":
+        cleaned = cleaned[7:].strip()
+    known = ("SESSDATA=", "buvid3=", "bili_jct=", "DedeUserID=")
+    if "=" not in cleaned or (";" not in cleaned and not any(key in cleaned for key in known)):
         return {"SESSDATA": cleaned}
-    # If there are multiple pairs or known cookie names, parse as full Cookie header
-    if ";" in cleaned or any(k in cleaned for k in ("SESSDATA=", "buvid3=", "bili_jct=", "DedeUserID=")):
-        cookies: dict[str, str] = {}
-        for part in cleaned.split(";"):
-            if "=" in part:
-                k, v = part.split("=", 1)
-                k, v = k.strip(), v.strip()
-                if k:
-                    cookies[k] = v
-        return cookies
-    return {"SESSDATA": cleaned}
+    return {key.strip(): value.strip() for key, sep, value in
+            (part.partition("=") for part in cleaned.split(";")) if sep and key.strip()}
+
+
+def _sanitize_bili_cookies(pairs: dict[str, str]) -> dict[str, str]:
+    return {k: v for key, value in pairs.items()
+            if (k := sanitize_header_value(key)) and (v := sanitize_header_value(value))}
+
+
+def _video_headers(bvid, headers):
+    return {**(headers or _DEFAULT_HEADERS), "Referer": f"{_BILI_ORIGIN}/video/{bvid}/"}
 
 
 def format_timestamp(seconds: float) -> str:
@@ -143,8 +141,11 @@ def extract_page_number(url: str) -> int:
     try:
         qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
         raw_p = (qs.get("p") or ["1"])[0]
-        p = int(str(raw_p).strip())
-        return max(1, p)
+        # Page numbers must be integers, even though safe_int also accepts decimal fractions.
+        page = str(raw_p).strip()
+        if not re.fullmatch(r"[+-]?\d++(?:_\d++)*+", page):
+            return 1
+        return max(1, safe_int(page, 1))
     except (TypeError, ValueError):
         return 1
 
@@ -280,6 +281,42 @@ def _safe_json(resp: httpx.Response) -> dict[str, Any] | None:
         return None
 
 
+async def _api_json(client, path, headers, params=None, *, timeout=20.0) -> dict[str, Any]:
+    """Only fixed API paths receive the caller's per-request Bilibili headers."""
+    url = "https://api.bilibili.com/x/" + path
+    options = {"params": params} if params is not None else {}
+    response = await client.get(url, headers=headers or _DEFAULT_HEADERS, timeout=timeout, **options)
+    return _safe_json(response) or {}
+
+
+async def _download_image(client, url) -> bytes | None:
+    # Cover and sprite URLs are external. Never forward authenticated API headers.
+    try:
+        response = await safe_http_get(client, url, max_bytes=MAX_BILI_FETCH_BYTES,
+                                       headers=_DEFAULT_HEADERS, raise_on_too_large=False, timeout=15.0)
+        if response.status_code == 200 and response.content:
+            return response.content
+    except Exception as exc:
+        logger.debug("Bilibili image download skipped: %s", type(exc).__name__)
+    return None
+
+
+async def _optional(label, task, default):
+    if task is not None:
+        try:
+            return await task
+        except Exception as exc:
+            logger.debug("Bilibili %s task failed: %s", label, type(exc).__name__)
+    return default
+
+
+def _sample_positions(total, count):
+    if count == total:
+        return range(total)
+    step = (total - 1) / max(1, count - 1)
+    return dict.fromkeys(round(i * step) for i in range(count))
+
+
 def _is_blank_tile(tile: Image.Image) -> bool:
     """Detect solid black or empty trailing tiles in Bilibili videoshot sprite sheets."""
     stat = ImageStat.Stat(tile.convert("L"))
@@ -381,14 +418,8 @@ def compose_videoshot_sheets(
     target_frames = min(len(slots), target_grids * per_grid)
 
     # Pass 2: sample ONLY the 12-18 target indices BEFORE cropping / grayscale / ImageStat
-    if target_frames == len(slots):
-        initial_idxs = list(range(len(slots)))
-    else:
-        step = (len(slots) - 1) / max(1, target_frames - 1)
-        initial_idxs = list(dict.fromkeys(round(i * step) for i in range(target_frames)))
-
     by_sheet: dict[int, list[int]] = {}
-    for pos in initial_idxs:
+    for pos in _sample_positions(len(slots), target_frames):
         s_idx = slots[pos][0]
         by_sheet.setdefault(s_idx, []).append(pos)
 
@@ -429,13 +460,8 @@ def compose_videoshot_sheets(
         valid_total = effective_max_pos + 1
         desired_total = min(target_frames, valid_total)
         if len(picked_map) < desired_total:
-            if desired_total == valid_total:
-                refill_all = list(range(valid_total))
-            else:
-                step = (valid_total - 1) / max(1, desired_total - 1)
-                refill_all = list(dict.fromkeys(round(i * step) for i in range(desired_total)))
             extra_by_sheet: dict[int, list[int]] = {}
-            for pos in refill_all:
+            for pos in _sample_positions(valid_total, desired_total):
                 if pos not in picked_map:
                     extra_by_sheet.setdefault(slots[pos][0], []).append(pos)
             for sheet_idx, positions in extra_by_sheet.items():
@@ -547,15 +573,7 @@ class BilibiliParser(BaseParser):
     async def parse(self, data: ParseInput, ctx: ParserContext) -> ParsedContent:
         url = (data.raw_url or "").strip()
         raw_cookie_str = (ctx.cookies.get("bilibili_sessdata") or "").strip()
-        raw_cookies = parse_bilibili_cookie_input(raw_cookie_str)
-        # Keep sanitized Bilibili cookies strictly in a per-request header dict sent ONLY to api.bilibili.com
-        cookies_dict: dict[str, str] = {}
-        for ck_k, ck_v in raw_cookies.items():
-            sk = sanitize_header_value(ck_k)
-            sv = sanitize_header_value(ck_v)
-            if sk and sv:
-                cookies_dict[sk] = sv
-
+        cookies_dict = _sanitize_bili_cookies(parse_bilibili_cookie_input(raw_cookie_str))
         cookie_hash = hashlib.sha256(raw_cookie_str.encode("utf-8")).hexdigest()[:16] if raw_cookie_str else "anon"
         client = get_shared_http_client()
 
@@ -610,97 +628,35 @@ class BilibiliParser(BaseParser):
                 if len(pages) > 1:
                     part_title = str(selected_page.get("part") or "").strip()
 
-        # 2. Fetch independent metadata & visual assets concurrently (subtitles, AI conclusion, comments, tags, cover, keyframes)
-        async def _empty_str() -> str:
-            return ""
-
-        async def _empty_concl() -> tuple[str, str, str]:
-            return "", "", ""
-
-        async def _empty_comm() -> tuple[str, list[str]]:
-            return "", []
-
-        async def _empty_shots() -> tuple[list[ImageAttachment], list[dict[str, Any]]]:
-            return [], []
-
-        sub_res, concl_res, comm_res, tags_res, thumb_res, shots_res = await asyncio.gather(
-            self._fetch_subtitles(
-                client,
-                bvid,
-                cid,
-                wbi_keys=wbi_keys,
-                aid=aid,
-                duration=duration,
-                bili_headers=bili_headers,
-            )
-            if cid
-            else _empty_str(),
-            self._fetch_ai_conclusion(client, bvid, cid, up_mid, wbi_keys, bili_headers=bili_headers)
-            if (cid and wbi_keys)
-            else _empty_concl(),
-            self._fetch_comments(client, aid, wbi_keys=wbi_keys, limit=10, bili_headers=bili_headers)
-            if aid
-            else _empty_comm(),
-            self._fetch_tags(client, bvid, bili_headers=bili_headers),
-            self._save_cover_thumb(client, cover_url, data.item_id, ctx.media_root),
-            self._fetch_videoshot_keyframes(
-                client,
-                bvid=bvid,
-                cid=cid,
-                item_id=data.item_id,
-                media_root=ctx.media_root,
-                max_sheets=min(ctx.max_article_images, 3),
-                bili_headers=bili_headers,
-            )
-            if (cid and ctx.max_article_images > 0)
-            else _empty_shots(),
-            return_exceptions=True,
+        # Fetch independently so a failed optional endpoint cannot discard other metadata.
+        subtitles = self._fetch_subtitles(
+            client, bvid, cid, wbi_keys=wbi_keys, aid=aid, duration=duration, bili_headers=bili_headers,
+        ) if cid else None
+        conclusion = self._fetch_ai_conclusion(
+            client, bvid, cid, up_mid, wbi_keys, bili_headers=bili_headers,
+        ) if cid and wbi_keys else None
+        comments = self._fetch_comments(
+            client, aid, wbi_keys=wbi_keys, limit=10, bili_headers=bili_headers,
+        ) if aid else None
+        shots = self._fetch_videoshot_keyframes(
+            client, bvid=bvid, cid=cid, item_id=data.item_id, media_root=ctx.media_root,
+            max_sheets=min(ctx.max_article_images, 3), bili_headers=bili_headers,
+        ) if cid and ctx.max_article_images > 0 else None
+        subtitle_text, official, replies, video_tags, thumb_rel, frames = await asyncio.gather(
+            _optional("subtitles", subtitles, ""),
+            _optional("AI conclusion", conclusion, ("", "", "")),
+            _optional("comments", comments, ("", [])),
+            _optional("tags", self._fetch_tags(client, bvid, bili_headers=bili_headers), []),
+            _optional("cover", self._save_cover_thumb(client, cover_url, data.item_id, ctx.media_root), None),
+            _optional("videoshot", shots, ([], [])),
         )
-
-        # Unpack concurrent results safely
-        subtitle_text = ""
-        subtitle_source = ""
-        if isinstance(sub_res, Exception):
-            logger.debug("Bilibili subtitles task failed for %s: %s", bvid, sub_res)
-        elif sub_res:
-            subtitle_text = sub_res
-            subtitle_source = "bilibili_subtitle"
-
-        official_summary, official_outline, conclusion_transcript = "", "", ""
-        if isinstance(concl_res, Exception):
-            logger.debug("Bilibili AI conclusion task failed for %s: %s", bvid, concl_res)
-        else:
-            official_summary, official_outline, conclusion_transcript = concl_res
-
+        pinned_comment, hot_comments = replies
+        keyframe_attachments, keyframe_gallery = frames
+        official_summary, official_outline, conclusion_transcript = official
+        subtitle_source = "bilibili_subtitle" if subtitle_text else ""
         if not subtitle_text and conclusion_transcript and is_meaningful_transcript_text(conclusion_transcript):
             subtitle_text = conclusion_transcript
             subtitle_source = "bilibili_ai_conclusion"
-
-        pinned_comment = ""
-        hot_comments: list[str] = []
-        if isinstance(comm_res, Exception):
-            logger.debug("Bilibili comments task failed for %s: %s", bvid, comm_res)
-        else:
-            pinned_comment, hot_comments = comm_res
-
-        video_tags: list[str] = []
-        if isinstance(tags_res, Exception):
-            logger.debug("Bilibili tags task failed for %s: %s", bvid, tags_res)
-        else:
-            video_tags = tags_res
-
-        thumb_rel: str | None = None
-        if isinstance(thumb_res, Exception):
-            logger.debug("Bilibili cover task failed for %s: %s", bvid, thumb_res)
-        else:
-            thumb_rel = thumb_res
-
-        keyframe_attachments: list[ImageAttachment] = []
-        keyframe_gallery: list[dict[str, Any]] = []
-        if isinstance(shots_res, Exception):
-            logger.debug("Bilibili videoshot task failed for %s: %s", bvid, shots_res)
-        else:
-            keyframe_attachments, keyframe_gallery = shots_res
 
         # 3. Tier 3: Optional ASR Audio Transcription Fallback only when both subtitle & AI conclusion transcript are empty
         if not subtitle_text and cid and ctx.asr_config and (ctx.asr_config.get("api_key") or "").strip():
@@ -801,29 +757,15 @@ class BilibiliParser(BaseParser):
             return
         try:
             headers = self._build_bili_headers(cookies_dict)
-            resp = await client.get(
-                "https://api.bilibili.com/x/frontend/finger/spi",
-                headers=headers,
-                timeout=15.0,
-            )
-            payload = _safe_json(resp)
-            data = (payload or {}).get("data") or {}
-            buvid_vals: dict[str, str] = {}
-            if data.get("b_3"):
-                b3 = sanitize_header_value(str(data["b_3"]))
-                if b3:
-                    buvid_vals["buvid3"] = b3
-            if data.get("b_4"):
-                b4 = sanitize_header_value(str(data["b_4"]))
-                if b4:
-                    buvid_vals["buvid4"] = b4
+            payload = await _api_json(client, "frontend/finger/spi", headers, timeout=15.0)
+            data = payload.get("data") or {}
+            buvid_vals = {}
+            for key, name in (("b_3", "buvid3"), ("b_4", "buvid4")):
+                if data.get(key) and (value := sanitize_header_value(str(data[key]))):
+                    buvid_vals[name] = value
             if buvid_vals:
-                self._put_bounded(
-                    self._buvid_cache,
-                    cookie_hash,
-                    time.monotonic() + _BUVID_CACHE_TTL_SEC,
-                    buvid_vals,
-                )
+                self._put_bounded(self._buvid_cache, cookie_hash, time.monotonic() + _BUVID_CACHE_TTL_SEC,
+                                  buvid_vals)
                 cookies_dict.update(buvid_vals)
         except Exception as exc:
             logger.debug("Bilibili spi buvid bootstrap skipped: %s", exc)
@@ -865,13 +807,7 @@ class BilibiliParser(BaseParser):
         bili_headers: dict[str, str] | None = None,
     ) -> dict[str, Any] | None:
         try:
-            resp = await client.get(
-                "https://api.bilibili.com/x/web-interface/view",
-                params={"bvid": bvid},
-                headers=bili_headers or _DEFAULT_HEADERS,
-                timeout=20.0,
-            )
-            payload = _safe_json(resp)
+            payload = await _api_json(client, "web-interface/view", bili_headers, {"bvid": bvid})
             if payload and payload.get("code") == 0:
                 return payload.get("data")
         except Exception as exc:
@@ -888,12 +824,7 @@ class BilibiliParser(BaseParser):
         if cached is not None and time.monotonic() < cached[0]:
             return cached[1]
         try:
-            resp = await client.get(
-                "https://api.bilibili.com/x/web-interface/nav",
-                headers=bili_headers or _DEFAULT_HEADERS,
-                timeout=15.0,
-            )
-            payload = _safe_json(resp)
+            payload = await _api_json(client, "web-interface/nav", bili_headers, timeout=15.0)
             data = (payload or {}).get("data") or {}
             wbi_img = data.get("wbi_img") or {}
             img_url = wbi_img.get("img_url", "")
@@ -902,12 +833,7 @@ class BilibiliParser(BaseParser):
                 img_key = img_url.rsplit("/", 1)[-1].split(".")[0]
                 sub_key = sub_url.rsplit("/", 1)[-1].split(".")[0]
                 keys = (img_key, sub_key)
-                self._put_bounded(
-                    self._wbi_cache,
-                    cookie_hash,
-                    time.monotonic() + _WBI_CACHE_TTL_SEC,
-                    keys,
-                )
+                self._put_bounded(self._wbi_cache, cookie_hash, time.monotonic() + _WBI_CACHE_TTL_SEC, keys)
                 return keys
         except Exception as exc:
             logger.debug("Bilibili WBI nav fetch failed: %s", exc)
@@ -925,23 +851,14 @@ class BilibiliParser(BaseParser):
     ) -> str:
         # Try both endpoints: player/v2 avoids cloud IP 412 while player/wbi/v2 covers WBI-only cases.
         # Every candidate track is verified against Bilibili's honeypot poisoned subtitle URLs & duration.
-        req_headers = {**(bili_headers or _DEFAULT_HEADERS), "Referer": f"https://www.bilibili.com/video/{bvid}/"}
-        attempts: list[tuple[str, dict[str, str]]] = [
-            ("https://api.bilibili.com/x/player/v2", {"bvid": bvid, "cid": str(cid)}),
-        ]
+        req_headers = _video_headers(bvid, bili_headers)
+        attempts = [("player/v2", {"bvid": bvid, "cid": str(cid)})]
         if wbi_keys:
-            attempts.append(
-                (
-                    "https://api.bilibili.com/x/player/wbi/v2",
-                    sign_wbi_params({"bvid": bvid, "cid": cid}, wbi_keys[0], wbi_keys[1]),
-                )
-            )
-
+            attempts.append(("player/wbi/v2", sign_wbi_params({"bvid": bvid, "cid": cid}, *wbi_keys)))
         seen_urls: set[str] = set()
         for endpoint, params in attempts:
             try:
-                resp = await client.get(endpoint, params=params, headers=req_headers, timeout=20.0)
-                payload = _safe_json(resp)
+                payload = await _api_json(client, endpoint, req_headers, params)
                 if not payload or payload.get("code") != 0:
                     continue
                 found = ((payload.get("data") or {}).get("subtitle") or {}).get("subtitles") or []
@@ -1024,13 +941,7 @@ class BilibiliParser(BaseParser):
             if up_mid:
                 raw_params["up_mid"] = up_mid
             params = sign_wbi_params(raw_params, wbi_keys[0], wbi_keys[1])
-            resp = await client.get(
-                "https://api.bilibili.com/x/web-interface/view/conclusion/get",
-                params=params,
-                headers=bili_headers or _DEFAULT_HEADERS,
-                timeout=20.0,
-            )
-            payload = _safe_json(resp)
+            payload = await _api_json(client, "web-interface/view/conclusion/get", bili_headers, params)
             if not payload or payload.get("code") != 0:
                 return "", "", ""
             model_result = (payload.get("data") or {}).get("model_result") or {}
@@ -1047,27 +958,15 @@ class BilibiliParser(BaseParser):
         limit: int = 10,
         bili_headers: dict[str, str] | None = None,
     ) -> tuple[str, list[str]]:
+        base = {"type": 1, "oid": aid, "mode": 3, "ps": limit}
         attempts: list[tuple[str, dict[str, Any]]] = []
         if wbi_keys:
-            attempts.append(
-                (
-                    "https://api.bilibili.com/x/v2/reply/wbi/main",
-                    sign_wbi_params({"type": 1, "oid": aid, "mode": 3, "ps": limit}, wbi_keys[0], wbi_keys[1]),
-                )
-            )
-        attempts.append(
-            (
-                "https://api.bilibili.com/x/v2/reply/main",
-                {"type": 1, "oid": aid, "mode": 3, "ps": limit},
-            )
-        )
-
-        data: dict[str, Any] | None = None
-        req_headers = bili_headers or _DEFAULT_HEADERS
+            attempts.append(("v2/reply/wbi/main", sign_wbi_params(base, *wbi_keys)))
+        attempts.append(("v2/reply/main", base))
+        data = None
         for endpoint, params in attempts:
             try:
-                resp = await client.get(endpoint, params=params, headers=req_headers, timeout=20.0)
-                payload = _safe_json(resp)
+                payload = await _api_json(client, endpoint, bili_headers, params)
                 if payload and payload.get("code") == 0:
                     data = payload.get("data") or {}
                     break
@@ -1124,19 +1023,10 @@ class BilibiliParser(BaseParser):
         bili_headers: dict[str, str] | None = None,
     ) -> list[str]:
         try:
-            resp = await client.get(
-                "https://api.bilibili.com/x/tag/archive/tags",
-                params={"bvid": bvid},
-                headers=bili_headers or _DEFAULT_HEADERS,
-                timeout=15.0,
-            )
-            payload = _safe_json(resp)
-            if payload and payload.get("code") == 0 and isinstance(payload.get("data"), list):
-                return [
-                    str(t.get("tag_name") or "").strip()
-                    for t in payload["data"]
-                    if isinstance(t, dict) and str(t.get("tag_name") or "").strip()
-                ]
+            payload = await _api_json(client, "tag/archive/tags", bili_headers, {"bvid": bvid}, timeout=15.0)
+            if payload.get("code") == 0 and isinstance(payload.get("data"), list):
+                return [name for tag in payload["data"] if isinstance(tag, dict)
+                        and (name := str(tag.get("tag_name") or "").strip())]
         except Exception as exc:
             logger.debug("Bilibili tags fetch skipped for %s: %s", bvid, exc)
         return []
@@ -1174,20 +1064,12 @@ class BilibiliParser(BaseParser):
         elif url.startswith("http://"):
             url = "https://" + url[len("http://") :]
         try:
-            resp = await safe_http_get(
-                client,
-                url,
-                max_bytes=MAX_BILI_FETCH_BYTES,
-                headers=_DEFAULT_HEADERS,
-                raise_on_too_large=False,
-                timeout=15.0,
-            )
-            if resp.status_code != 200 or not resp.content:
-                return None
-            return await asyncio.to_thread(self._save_cover_thumb_sync, resp.content, item_id, media_root)
+            raw = await _download_image(client, url)
+            if raw:
+                return await asyncio.to_thread(self._save_cover_thumb_sync, raw, item_id, media_root)
         except Exception as exc:
-            logger.debug("Bilibili cover thumbnail download skipped: %s", exc)
-            return None
+            logger.debug("Bilibili cover thumbnail skipped: %s", type(exc).__name__)
+        return None
 
     async def _fetch_videoshot_keyframes(
         self,
@@ -1200,13 +1082,8 @@ class BilibiliParser(BaseParser):
         bili_headers: dict[str, str] | None = None,
     ) -> tuple[list[ImageAttachment], list[dict[str, Any]]]:
         try:
-            resp = await client.get(
-                "https://api.bilibili.com/x/player/videoshot",
-                params={"bvid": bvid, "cid": cid, "index": 1},
-                headers=bili_headers or _DEFAULT_HEADERS,
-                timeout=20.0,
-            )
-            payload = _safe_json(resp)
+            payload = await _api_json(client, "player/videoshot", bili_headers,
+                                      {"bvid": bvid, "cid": cid, "index": 1})
             if not payload or payload.get("code") != 0:
                 return [], []
             vdata = payload.get("data") or {}
@@ -1228,36 +1105,13 @@ class BilibiliParser(BaseParser):
                 chosen_urls = [raw_urls[i] for i in idxs]
                 timestamps = []  # Non-contiguous sprites -> omit exact index mapping
 
-            async def _dl_sprite(raw_u: str) -> bytes | None:
-                full_u = ("https:" + raw_u) if raw_u.startswith("//") else raw_u
-                try:
-                    img_resp = await safe_http_get(
-                        client,
-                        full_u,
-                        max_bytes=MAX_BILI_FETCH_BYTES,
-                        headers=_DEFAULT_HEADERS,
-                        raise_on_too_large=False,
-                        timeout=15.0,
-                    )
-                    if img_resp.status_code == 200 and img_resp.content:
-                        return img_resp.content
-                except Exception as exc:
-                    logger.debug("Bilibili videoshot sprite fetch failed (%s): %s", full_u, exc)
-                return None
-
-            downloaded = await asyncio.gather(*(_dl_sprite(str(u)) for u in chosen_urls))
-            sheet_bytes: list[bytes] = []
-            partial_failure = False
-            for raw_sheet in downloaded:
-                if raw_sheet:
-                    sheet_bytes.append(raw_sheet)
-                else:
-                    partial_failure = True
-
+            urls = [str(u) for u in chosen_urls]
+            downloaded = await asyncio.gather(*(
+                _download_image(client, "https:" + url if url.startswith("//") else url) for url in urls))
+            sheet_bytes = [sheet for sheet in downloaded if sheet]
             if not sheet_bytes:
                 return [], []
-
-            if partial_failure:
+            if len(sheet_bytes) != len(downloaded):
                 # Avoid shifting timestamps onto later sprite frames when an earlier sprite failed
                 timestamps = []
 
@@ -1297,21 +1151,12 @@ class BilibiliParser(BaseParser):
             base_params: dict[str, Any] = {"bvid": bvid, "cid": cid, "fnval": 16}
             play_attempts: list[tuple[str, dict[str, Any]]] = []
             if wbi_keys:
-                play_attempts.append(
-                    ("https://api.bilibili.com/x/player/wbi/playurl", sign_wbi_params(base_params, wbi_keys[0], wbi_keys[1]))
-                )
-            play_attempts.append(("https://api.bilibili.com/x/player/playurl", base_params))
-
-            play_headers = {**(bili_headers or _DEFAULT_HEADERS), "Referer": f"https://www.bilibili.com/video/{bvid}/"}
+                play_attempts.append(("player/wbi/playurl", sign_wbi_params(base_params, *wbi_keys)))
+            play_attempts.append(("player/playurl", base_params))
+            play_headers = _video_headers(bvid, bili_headers)
             audios: list[dict[str, Any]] = []
             for ep, ep_params in play_attempts:
-                resp = await client.get(
-                    ep,
-                    params=ep_params,
-                    headers=play_headers,
-                    timeout=20.0,
-                )
-                payload = _safe_json(resp)
+                payload = await _api_json(client, ep, play_headers, ep_params)
                 cand_audios = (((payload or {}).get("data") or {}).get("dash") or {}).get("audio") or []
                 if isinstance(cand_audios, list) and cand_audios:
                     audios = cand_audios
@@ -1320,8 +1165,8 @@ class BilibiliParser(BaseParser):
                 return ""
 
             # Pick lowest-bandwidth audio track to keep download tiny & fast
-            audios_sorted = sorted(audios, key=lambda a: int(a.get("bandwidth") or 9999999))
-            audio_url = str(audios_sorted[0].get("baseUrl") or audios_sorted[0].get("base_url") or "").strip()
+            audio = min(audios, key=lambda a: int(a.get("bandwidth") or 9999999))
+            audio_url = str(audio.get("baseUrl") or audio.get("base_url") or "").strip()
             if not audio_url:
                 return ""
 

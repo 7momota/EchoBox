@@ -165,7 +165,7 @@ class DigestService:
         if self.radar_service is not None:
             self.scheduler.add_job(
                 self._scheduled_radar_patrol,
-                trigger=IntervalTrigger(minutes=15, timezone=tz),
+                trigger=IntervalTrigger(minutes=5, timezone=tz),
                 id="echobox_radar_patrol",
                 replace_existing=True,
                 max_instances=1,
@@ -230,7 +230,21 @@ class DigestService:
                 logger.info("Scheduled Signal Radar patrol ingested %d new items across %d feeds",
                             ingested, len(results))
         except Exception as exc:
-            logger.warning("Scheduled Signal Radar patrol failed: %s", exc)
+            logger.warning("Scheduled Signal Radar feed patrol failed: %s", exc)
+
+        probe_fn = getattr(self.radar_service, "probe_due_queries", None)
+        if callable(probe_fn):
+            try:
+                q_results = await probe_fn(force_all=False)
+                q_ingested = sum(r.total_ingested for r in q_results)
+                if q_ingested:
+                    logger.info(
+                        "Scheduled Keyword Radar patrol ingested %d new items across %d queries",
+                        q_ingested,
+                        len(q_results),
+                    )
+            except Exception as exc:
+                logger.warning("Scheduled Keyword Radar patrol failed: %s", exc)
 
     async def push_digest_to_wecom(
         self, digest: DigestDetail, custom_url: str | None = None,

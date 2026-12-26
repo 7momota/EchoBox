@@ -215,10 +215,11 @@ class CookieLoginActivity : AppCompatActivity() {
                     "https://douyin.com/",
                     "https://www.iesdouyin.com/",
                     "https://sso.douyin.com/",
+                    "https://creator.douyin.com/",
                 ),
                 userAgent = MOBILE_CHROME_UA,
                 requiredAnyKeys = setOf("sessionid", "sessionid_ss", "sid_tt", "ttwid", "passport_csrf_token"),
-                hint = "完成抖音账号登录后点击下方按钮同步（大多数公开视频无需 Cookie 即可解析）",
+                hint = "完成抖音账号登录后点击下方按钮同步，将自动检测抖音登录态是否有效",
                 missingAuthMsg = "尚未检测到抖音 Cookie，请等待页面加载或完成登录后重试",
                 verifyAfterSync = true,
             )
@@ -232,9 +233,9 @@ class CookieLoginActivity : AppCompatActivity() {
                 ),
                 userAgent = MOBILE_CHROME_UA,
                 requiredAnyKeys = setOf("web_session", "a1"),
-                hint = "完成小红书登录后点击下方按钮一键同步到云端",
-                missingAuthMsg = "尚未检测到小红书登录 Cookie（web_session / a1），请先完成登录",
-                verifyAfterSync = false,
+                hint = "完成小红书登录后点击下方按钮同步，将自动检测小红书登录态是否有效",
+                missingAuthMsg = "尚未检测到小红书登录 Cookie（web_session / a1），请先完成账号登录",
+                verifyAfterSync = true,
             )
             "zhihu" -> PlatformSpec(
                 title = "📘 登录知乎同步 Cookie",
@@ -367,9 +368,8 @@ class CookieLoginActivity : AppCompatActivity() {
                 return@evaluateJavascript
             }
 
-            val presentKeysLower = mergedMap.keys.map { it.lowercase() }.toSet()
-            val requiredLower = spec.requiredAnyKeys.map { it.lowercase() }.toSet()
-            if (requiredLower.isNotEmpty() && presentKeysLower.none { it in requiredLower }) {
+            val requiredLower = spec.requiredAnyKeys.mapTo(hashSetOf<String>()) { it.lowercase() }
+            if (requiredLower.isNotEmpty() && mergedMap.keys.none { it.lowercase() in requiredLower }) {
                 btnSync.isEnabled = true
                 Toast.makeText(this, spec.missingAuthMsg, Toast.LENGTH_LONG).show()
                 return@evaluateJavascript
@@ -378,32 +378,18 @@ class CookieLoginActivity : AppCompatActivity() {
             val cookieHeader = mergedMap.entries.joinToString("; ") { "${it.key}=${it.value}" }
             lifecycleScope.launch(Dispatchers.IO) {
                 val (savedOk, saveMsg) = api.updatePlatformCookie(platform, cookieHeader)
-                if (!savedOk) {
-                    withContext(Dispatchers.Main) {
-                        btnSync.isEnabled = true
-                        Toast.makeText(this@CookieLoginActivity, "❌ $saveMsg", Toast.LENGTH_LONG).show()
+                val (doneOk, prefix, displayMsg) = when {
+                    !savedOk -> Triple(false, "❌ ", saveMsg)
+                    spec.verifyAfterSync -> {
+                        val (testOk, testMsg) = api.testPlatformCookie(platform)
+                        Triple(testOk, if (testOk) "✅ " else "⚠️ ", testMsg)
                     }
-                    return@launch
+                    else -> Triple(true, "✅ ", saveMsg)
                 }
-
-                if (spec.verifyAfterSync) {
-                    val (testOk, testMsg) = api.testPlatformCookie(platform)
-                    withContext(Dispatchers.Main) {
-                        btnSync.isEnabled = true
-                        Toast.makeText(
-                            this@CookieLoginActivity,
-                            (if (testOk) "✅ " else "⚠️ ") + testMsg,
-                            Toast.LENGTH_LONG,
-                        ).show()
-                        if (testOk) {
-                            setResult(RESULT_OK, Intent().putExtra(EXTRA_PLATFORM, platform))
-                            finish()
-                        }
-                    }
-                } else {
-                    withContext(Dispatchers.Main) {
-                        btnSync.isEnabled = true
-                        Toast.makeText(this@CookieLoginActivity, "✅ $saveMsg", Toast.LENGTH_LONG).show()
+                withContext(Dispatchers.Main) {
+                    btnSync.isEnabled = true
+                    Toast.makeText(this@CookieLoginActivity, prefix + displayMsg, Toast.LENGTH_LONG).show()
+                    if (doneOk) {
                         setResult(RESULT_OK, Intent().putExtra(EXTRA_PLATFORM, platform))
                         finish()
                     }

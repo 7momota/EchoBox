@@ -946,6 +946,115 @@ class RadarPollResult(BaseModel):
     error: str | None = None
 
 
+RadarPlatformId = Literal["heybox", "perfectworld", "bilibili", "xiaohongshu", "douyin"]
+
+
+class RadarPlatformInfo(BaseModel):
+    id: str
+    label: str
+    icon: str
+    description: str
+    needs_cookie: bool
+    cookie_configured: bool = False
+
+
+class RadarQueryCreateRequest(BaseModel):
+    name: str = Field(default="", max_length=120)
+    keywords: str = Field(min_length=1, max_length=300)
+    keyword_exclude: str = Field(default="", max_length=300)
+    platforms: list[RadarPlatformId] = Field(
+        default_factory=lambda: ["heybox", "perfectworld", "bilibili", "xiaohongshu", "douyin"],
+        min_length=1,
+    )
+    collection_id: str | None = Field(default=None, max_length=64)
+    poll_interval_min: int = Field(default=60, ge=5, le=1440)
+    max_items_per_platform: int = Field(default=5, ge=1, le=15)
+
+    @field_validator("keywords")
+    @classmethod
+    def _non_blank_keywords(cls, v: str) -> str:
+        s = v.strip()
+        if not s:
+            raise ValueError("监控关键词不能为空")
+        return s
+
+    @field_validator("platforms")
+    @classmethod
+    def _dedupe_platforms(cls, v: list[RadarPlatformId]) -> list[RadarPlatformId]:
+        return list(dict.fromkeys(v))
+
+
+class RadarQueryUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, max_length=120)
+    keywords: str | None = Field(default=None, min_length=1, max_length=300)
+    keyword_exclude: str | None = Field(default=None, max_length=300)
+    platforms: list[RadarPlatformId] | None = Field(default=None, min_length=1)
+    collection_id: str | None = Field(default=None, max_length=64)
+    is_enabled: bool | None = None
+    poll_interval_min: int | None = Field(default=None, ge=5, le=1440)
+    max_items_per_platform: int | None = Field(default=None, ge=1, le=15)
+
+    @field_validator("keywords")
+    @classmethod
+    def _non_blank_opt_keywords(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        s = v.strip()
+        if not s:
+            raise ValueError("监控关键词不能为空")
+        return s
+
+    @field_validator("platforms")
+    @classmethod
+    def _dedupe_opt_platforms(
+        cls, v: list[RadarPlatformId] | None
+    ) -> list[RadarPlatformId] | None:
+        if v is None:
+            return None
+        return list(dict.fromkeys(v))
+
+
+class RadarPlatformProbeStats(BaseModel):
+    platform: str
+    ok: bool
+    fetched: int = 0
+    matched: int = 0
+    ingested: int = 0
+    skipped_duplicates: int = 0
+    error: str | None = None
+    checked_at: str | None = None
+
+
+class RadarQueryResponse(BaseModel):
+    id: str
+    name: str
+    keywords: str
+    keyword_exclude: str = ""
+    platforms: list[str] = Field(default_factory=list)
+    collection_id: str | None = None
+    is_enabled: bool = True
+    poll_interval_min: int = 60
+    max_items_per_platform: int = 5
+    last_checked_at: str | None = None
+    last_status: str = "idle"
+    last_error: str | None = None
+    platform_status: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    total_ingested: int = 0
+    created_at: str
+    updated_at: str
+
+
+class RadarQueryProbeResult(BaseModel):
+    query_id: str
+    query_name: str
+    ok: bool
+    total_fetched: int = 0
+    total_ingested: int = 0
+    skipped_duplicates: int = 0
+    platforms: list[RadarPlatformProbeStats] = Field(default_factory=list)
+    error: str | None = None
+
+
 class AutoRuleConditions(BaseModel):
     source_types: list[str] = Field(default_factory=list)
     categories: list[str] = Field(default_factory=list)

@@ -1,13 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
 import urllib.parse
 from typing import Any
-
-from bs4 import BeautifulSoup
 
 from app.core.http_client import get_shared_http_client
 from app.core.net_guard import (
@@ -15,7 +12,6 @@ from app.core.net_guard import (
     UnsafeUrlError,
     host_matches_domain,
     safe_http_get,
-    sanitize_header_value,
 )
 from app.models.domain import ImageAttachment, ParsedContent, SourceType
 from app.parsers.asr_utils import transcribe_audio_bytes
@@ -25,6 +21,14 @@ from app.parsers.bilibili_parser import (
     compose_videoshot_sheets,
     format_timestamp,
     is_meaningful_transcript_text,
+)
+from app.parsers.common import (
+    clean_cookie_header,
+    elem_text,
+    extract_js_json_var,
+    make_headers,
+    parse_lxml_html,
+    safe_int as _safe_int,
 )
 from app.parsers.media_utils import (
     ArticleImageCandidate,
@@ -40,7 +44,7 @@ _DOUYIN_PATH_ID_RE = re.compile(
     re.IGNORECASE,
 )
 _DIGITS_ID_RE = re.compile(r"^\d{15,22}$")
-_ROUTER_DATA_RE = re.compile(r"window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*</script>", re.DOTALL)
+_ROUTER_DATA_RE = re.compile(r"window\._ROUTER_DATA\s*=\s*")
 _HASHTAG_RE = re.compile(r"#([^\s#@]{1,28})")
 _URL_STRIP_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _SHARE_NOISE_PATTERNS = (
@@ -57,23 +61,8 @@ _MAX_DOUYIN_HTML_BYTES = 6 * 1024 * 1024
 _MAX_SPRITE_BYTES = 5 * 1024 * 1024
 _MAX_DOUYIN_ASR_DURATION_SEC = 1200
 
-_MOBILE_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
-        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
-    ),
-    "Accept-Language": "zh-CN,zh;q=0.9",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-}
-
-_DESKTOP_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    ),
-    "Accept-Language": "zh-CN,zh;q=0.9",
-    "Referer": "https://www.douyin.com/",
-}
+_MOBILE_HEADERS = make_headers(mobile=True)
+_DESKTOP_HEADERS = make_headers("https://www.douyin.com/")
 
 
 def extract_douyin_aweme_id(url: str | None) -> tuple[str | None, bool]:
@@ -115,16 +104,8 @@ def extract_douyin_share_title_hint(raw_text: str | None) -> str:
 
 def extract_douyin_router_data(html_text: str) -> dict[str, Any] | None:
     """Extract first item dict from iesdouyin/m.douyin `window._ROUTER_DATA` SSR payload if present."""
-    if not html_text or "_ROUTER_DATA" not in html_text:
-        return None
-    m = _ROUTER_DATA_RE.search(html_text)
-    if not m:
-        return None
-    try:
-        obj = json.loads(m.group(1))
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(obj, dict):
+    obj = extract_js_json_var(html_text, _ROUTER_DATA_RE)
+    if obj is None:
         return None
     loader = obj.get("loaderData")
     if not isinstance(loader, dict):
@@ -152,13 +133,6 @@ def _pick_first_url(obj: Any) -> str:
                 if isinstance(u, str) and u.strip().startswith(("http://", "https://", "//")):
                     return u.strip()
     return ""
-
-
-def _safe_int(val: Any) -> int:
-    try:
-        return int(float(val))
-    except (TypeError, ValueError):
-        return 0
 
 
 def parse_douyin_aweme_detail(detail: dict[str, Any]) -> dict[str, Any]:
@@ -316,10 +290,9 @@ def parse_douyin_aweme_detail(detail: dict[str, Any]) -> dict[str, Any]:
 
 
 def _extract_html_title_sync(html_text: str) -> str:
-    soup = BeautifulSoup(html_text, "lxml")
-    if soup.title and soup.title.string:
-        return soup.title.string.replace(" - 抖音", "").strip()
-    return ""
+    doc = parse_lxml_html(html_text)
+    title = doc.find(".//title") if doc is not None else None
+    return elem_text(title).replace(" - 抖音", "").strip() if title is not None else ""
 
 
 def _format_comments(raw_comments: list[dict[str, Any]], existing: list[str] | None = None) -> list[str]:
@@ -354,9 +327,7 @@ class DouyinParser(BaseParser):
         extra = data.extra_meta or {}
         card_title = str(extra.get("card_title") or "").strip()
         share_hint = extract_douyin_share_title_hint(data.raw_text)
-        cookie_header = sanitize_header_value(ctx.cookies.get("douyin_cookie") or "")
-        if cookie_header.lower().startswith("cookie:"):
-            cookie_header = cookie_header.split(":", 1)[1].strip()
+        cookie_header = clean_cookie_header(ctx.cookies.get("douyin_cookie") or "")
 
         aweme_id, is_note_hint = extract_douyin_aweme_id(raw_url)
         final_url = raw_url
@@ -389,7 +360,7 @@ class DouyinParser(BaseParser):
             except ResponseTooLargeError:
                 degraded_reason = "web_response_too_large"
             except Exception as exc:
-                logger.warning("Douyin short-link HTTP resolve failed for %s: %s", raw_url, exc)
+                logger.warning("Douyin short-link HTTP resolve failed: %s", type(exc).__name__)
 
         if not aweme_id and aweme_detail is None:
             fallback_title = card_title or share_hint or "抖音链接解析失败"
@@ -429,7 +400,7 @@ class DouyinParser(BaseParser):
                         if rendered.html and not page_title:
                             page_title = await asyncio.to_thread(_extract_html_title_sync, rendered.html)
             except Exception as exc:
-                logger.warning("Douyin Playwright extraction failed for %s: %s", canonical_url, exc)
+                logger.warning("Douyin Playwright extraction failed: %s", type(exc).__name__)
 
         # Step 3: Normalize fields + fetch multimodal media (slide images / keyframes / original-sound ASR)
         parsed_info: dict[str, Any] = {}
@@ -472,7 +443,7 @@ class DouyinParser(BaseParser):
                     max_images=1,
                 )
             except Exception as exc:
-                logger.debug("Douyin cover download skipped: %s", exc)
+                logger.debug("Douyin cover download skipped: %s", type(exc).__name__)
                 return [], None
 
         async def _fetch_video_sprites() -> tuple[list[ImageAttachment], list[dict[str, Any]]]:
@@ -495,7 +466,7 @@ class DouyinParser(BaseParser):
                     if sresp.status_code == 200 and sresp.content:
                         return sresp.content
                 except Exception as exc:
-                    logger.debug("Douyin big_thumbs sprite download skipped: %s", exc)
+                    logger.debug("Douyin big_thumbs sprite download skipped: %s", type(exc).__name__)
                 return None
 
             downloaded = await asyncio.gather(*(_dl_sprite(su) for su in bt["urls"][:max_sheets]))
@@ -549,7 +520,7 @@ class DouyinParser(BaseParser):
                         if asr_txt and not asr_err and is_meaningful_transcript_text(asr_txt):
                             return asr_txt, "asr_original_sound"
                 except Exception as exc:
-                    logger.debug("Douyin original-sound ASR skipped: %s", exc)
+                    logger.debug("Douyin original-sound ASR skipped: %s", type(exc).__name__)
             return "", ""
 
         if slide_candidates and ctx.max_article_images > 0:
@@ -572,14 +543,14 @@ class DouyinParser(BaseParser):
 
             cover_stored: list[Any] = []
             if isinstance(cover_res, Exception):
-                logger.debug("Douyin cover task failed: %s", cover_res)
+                logger.debug("Douyin cover task failed: %s", type(cover_res).__name__)
             else:
                 cover_stored, thumb_rel = cover_res
 
             shot_atts: list[ImageAttachment] = []
             shot_gallery: list[dict[str, Any]] = []
             if isinstance(sprite_res, Exception):
-                logger.debug("Douyin sprite task failed: %s", sprite_res)
+                logger.debug("Douyin sprite task failed: %s", type(sprite_res).__name__)
             else:
                 shot_atts, shot_gallery = sprite_res
 
@@ -593,7 +564,7 @@ class DouyinParser(BaseParser):
                 gallery_meta = [img.to_gallery_entry() for img in cover_stored]
 
             if isinstance(audio_res, Exception):
-                logger.debug("Douyin ASR task failed: %s", audio_res)
+                logger.debug("Douyin ASR task failed: %s", type(audio_res).__name__)
             else:
                 transcript_text, transcript_source = audio_res
 

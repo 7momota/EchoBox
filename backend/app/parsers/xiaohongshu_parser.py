@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
 import urllib.parse
 from typing import Any
 
 import httpx
-import lxml.html
 
 from app.core.http_client import get_shared_http_client
 from app.core.net_guard import (
@@ -16,11 +14,17 @@ from app.core.net_guard import (
     UnsafeUrlError,
     host_matches_domain,
     safe_http_get,
-    sanitize_header_value,
     validate_public_url,
 )
 from app.models.domain import ParsedContent, SourceType
 from app.parsers.base import BaseParser, ParseInput, ParserContext
+from app.parsers.common import (
+    clean_cookie_header,
+    extract_js_json_var,
+    make_headers,
+    parse_lxml_html as _parse_lxml_html,
+    safe_int,
+)
 from app.parsers.media_utils import (
     ArticleImageCandidate,
     download_and_store_article_images,
@@ -31,29 +35,10 @@ from app.parsers.snapshot_utils import save_offline_snapshot
 logger = logging.getLogger(__name__)
 
 _XHS_NOTE_ID_RE = re.compile(r"/(?:explore|discovery/item|notes)/([0-9a-fA-F]{16,32})")
-_INITIAL_STATE_RE = re.compile(r"window\.__INITIAL_STATE__\s*=\s*(\{.*?\})\s*</script>", re.DOTALL)
+_INITIAL_STATE_RE = re.compile(r"window\.__INITIAL_STATE__\s*=\s*")
 _MAX_XHS_BYTES = 8 * 1024 * 1024
 
-_XHS_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    ),
-    "Accept-Language": "zh-CN,zh;q=0.9",
-    "Referer": "https://www.xiaohongshu.com/",
-}
-
-
-def _parse_lxml_html(html_text: str) -> lxml.html.HtmlElement | None:
-    if not html_text or not html_text.strip():
-        return None
-    raw = html_text.encode("utf-8", errors="replace")
-    parser = lxml.html.HTMLParser(encoding="utf-8", recover=True, remove_comments=True)
-    try:
-        doc = lxml.html.fromstring(raw, parser=parser)
-    except Exception:
-        return None
-    return doc if isinstance(doc, lxml.html.HtmlElement) else None
+_XHS_HEADERS = make_headers("https://www.xiaohongshu.com/")
 
 
 async def _resolve_xhs_short_link(
@@ -94,17 +79,7 @@ def extract_xhs_note_id(url: str) -> str | None:
 
 def _parse_xhs_initial_state(html_text: str) -> dict[str, Any] | None:
     """Safely extract window.__INITIAL_STATE__ JSON (replacing JS bare `undefined` with `null`)."""
-    m = _INITIAL_STATE_RE.search(html_text or "")
-    if not m:
-        return None
-    raw = m.group(1).strip().rstrip(";")
-    # Replace bare JS `undefined` values (e.g. `"foo":undefined` or `[undefined]`) without touching strings
-    cleaned = re.sub(r"(?<=[:\[,\s])undefined(?=[,\]\}\s])", "null", raw)
-    try:
-        obj = json.loads(cleaned)
-        return obj if isinstance(obj, dict) else None
-    except json.JSONDecodeError:
-        return None
+    return extract_js_json_var(html_text, _INITIAL_STATE_RE, fix_undefined=True)
 
 
 def extract_xhs_note_from_html(
@@ -168,8 +143,8 @@ def extract_xhs_note_from_html(
                     images.append(
                         ArticleImageCandidate(
                             url=norm,
-                            width=int(img.get("width") or 0),
-                            height=int(img.get("height") or 0),
+                            width=safe_int(img.get("width") or 0),
+                            height=safe_int(img.get("height") or 0),
                         )
                     )
 
@@ -219,9 +194,7 @@ class XiaohongshuParser(BaseParser):
         url = (data.raw_url or "").strip()
         extra = data.extra_meta or {}
         card_title = str(extra.get("card_title") or "").strip()
-        cookie_header = sanitize_header_value(ctx.cookies.get("xiaohongshu_cookie") or "")
-        if cookie_header.lower().startswith("cookie:"):
-            cookie_header = cookie_header.split(":", 1)[1].strip()
+        cookie_header = clean_cookie_header(ctx.cookies.get("xiaohongshu_cookie") or "")
 
         req_headers = dict(_XHS_HEADERS)
         if cookie_header and host_matches_domain(url, "xiaohongshu.com"):
@@ -289,7 +262,7 @@ class XiaohongshuParser(BaseParser):
             except ResponseTooLargeError:
                 degraded_reason = "web_response_too_large"
             except Exception as exc:
-                logger.warning("XiaohongshuParser HTTP fetch failed for %s: %s", url, exc)
+                logger.warning("XiaohongshuParser HTTP fetch failed: %s", type(exc).__name__)
                 degraded_reason = "xiaohongshu_fetch_error"
 
         # Optional Playwright fallback when HTTP shell hit login/JS gate
@@ -322,7 +295,7 @@ class XiaohongshuParser(BaseParser):
                         hit_login_wall = pw_wall
                         degraded_reason = None
             except Exception as exc:
-                logger.debug("Xiaohongshu Playwright fallback skipped: %s", exc)
+                logger.debug("Xiaohongshu Playwright fallback skipped: %s", type(exc).__name__)
 
         stored_images = []
         thumb_rel: str | None = None

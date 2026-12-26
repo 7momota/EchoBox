@@ -248,7 +248,7 @@ def _stream_export(db_path: Path, media_root: Path, collection_id: str | None, t
                 return None
             title = col["name"]
             source += " JOIN collection_items ci ON ci.item_id=i.id WHERE ci.collection_id=?"
-        total = conn.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0]
+        total = None if to_file is None else conn.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0]
         cursor = conn.execute(f"SELECT {_EXPORT_ITEM_COLS} {source} ORDER BY i.created_at DESC", params)
         todos: dict[str, list[dict[str, Any]]] = {}
 
@@ -271,6 +271,50 @@ def _stream_export(db_path: Path, media_root: Path, collection_id: str | None, t
         return f"{_safe_zip_stem(title)}.zip", build(title, rows(), todos, media_root, total=total)
 
 
+_COLLECTION_SELECT = """SELECT c.*,
+    (SELECT COUNT(*) FROM collection_items WHERE collection_id = c.id) AS item_count
+    FROM collections c"""
+_SUGGEST_FILTER = """i.is_archived = 0 AND i.status IN ('completed', 'degraded')
+                     AND (i.quality_level IS NULL OR i.quality_level NOT IN ('low', 'caution'))"""
+
+
+async def _insert_collection(conn, name, description, color, now):
+    cid = new_id()
+    await conn.execute(
+        """INSERT INTO collections (id, name, description, color, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)""", (cid, name, description, color, now, now))
+    return CollectionResponse(id=cid, name=name, description=description, color=color,
+                              item_count=0, created_at=now, updated_at=now)
+
+
+def _suggestion_groups(rows, *, entity: bool):
+    groups: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if entity and row["entity_type"] == "category":
+            continue
+        key = row["entity_key"] if entity else str(row["category"]).strip()
+        if key not in groups:
+            groups[key] = {"name": row["entity_name"] if entity else key, "items": {}, "titles": []}
+        group = groups[key]
+        # Preserve descending creation order and keep only the first occurrence of each item.
+        if row["item_id"] not in group["items"]:
+            group["items"][row["item_id"]] = None
+            if len(group["titles"]) < 3 and row["parsed_title"]:
+                group["titles"].append(str(row["parsed_title"])[:48])
+    for key, group in groups.items():
+        count = len(group["items"])
+        if count < 3:
+            continue
+        name = group["name"]
+        if entity:
+            label, title = f"ent:{key}", f"{name} 精选"
+            desc = f"自动聚合包含「{name}」核心实体的 {count} 条高信噪比情报"
+        else:
+            label, title = f"cat:{key.lower()}", f"{name} 专题库"
+            desc = f"自动聚合「{name}」领域下的 {count} 条可信收藏"
+        yield count, label, title, desc, list(group["items"]), group["titles"]
+
+
 class CollectionService:
     """Manages thematic Collections (专题合集) and Obsidian/Notion-ready Markdown ZIP export."""
 
@@ -281,26 +325,12 @@ class CollectionService:
     @cached_read(1, http_route="list_collections")
     async def list_collections(self) -> list[CollectionResponse]:
         async with self.db.connect() as conn:
-            cur = await conn.execute(
-                """
-                SELECT c.*, COUNT(ci.item_id) AS item_count
-                FROM collections c
-                LEFT JOIN collection_items ci ON ci.collection_id = c.id
-                GROUP BY c.id
-                ORDER BY c.updated_at DESC, c.created_at DESC
-                """
-            )
-            rows = await cur.fetchall()
+            rows = await conn.execute_fetchall(
+                f"{_COLLECTION_SELECT} ORDER BY c.updated_at DESC, c.created_at DESC")
         return [
-            CollectionResponse(
-                id=r["id"],
-                name=r["name"],
-                description=r["description"] or "",
-                color=r["color"] or "#2563eb",
-                item_count=int(r["item_count"] or 0),
-                created_at=r["created_at"],
-                updated_at=r["updated_at"],
-            )
+            CollectionResponse(id=r["id"], name=r["name"], description=r["description"] or "",
+                               color=r["color"] or "#2563eb", item_count=r["item_count"],
+                               created_at=r["created_at"], updated_at=r["updated_at"])
             for r in rows
         ]
 
@@ -308,168 +338,74 @@ class CollectionService:
         name = payload.name.strip()
         if not name:
             raise ValueError("专题名称不能为空")
-        cid = new_id()
-        now = utc_now_iso()
-        desc = payload.description.strip()
-        color = payload.color.strip() or "#2563eb"
         try:
             async with self.db.connect() as conn:
-                await conn.execute(
-                    """
-                    INSERT INTO collections (id, name, description, color, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (cid, name, desc, color, now, now),
-                )
+                result = await _insert_collection(conn, name, payload.description.strip(),
+                                                  payload.color.strip() or "#2563eb", utc_now_iso())
                 await conn.commit()
+                return result
         except sqlite3.IntegrityError as exc:
             raise ValueError(f"专题「{name}」已存在") from exc
-        return CollectionResponse(
-            id=cid,
-            name=name,
-            description=desc,
-            color=color,
-            item_count=0,
-            created_at=now,
-            updated_at=now,
-        )
 
-    async def delete_collection(self, collection_id: str) -> bool:
+    async def _delete(self, sql, params) -> bool:
         async with self.db.connect() as conn:
-            cur = await conn.execute("DELETE FROM collections WHERE id = ?", (collection_id,))
+            cur = await conn.execute(sql, params)
             await conn.commit()
             return cur.rowcount > 0
+
+    async def delete_collection(self, collection_id: str) -> bool:
+        return await self._delete("DELETE FROM collections WHERE id = ?", (collection_id,))
 
     async def add_item(self, collection_id: str, item_id: str) -> bool:
         now = utc_now_iso()
         async with self.db.connect() as conn:
-            c1 = await conn.execute("SELECT 1 FROM collections WHERE id = ?", (collection_id,))
-            c2 = await conn.execute("SELECT 1 FROM items WHERE id = ?", (item_id,))
-            if not await c1.fetchone() or not await c2.fetchone():
-                return False
-            await conn.execute(
-                """
-                INSERT OR IGNORE INTO collection_items (collection_id, item_id, added_at)
-                VALUES (?, ?, ?)
-                """,
-                (collection_id, item_id, now),
-            )
-            await conn.execute("UPDATE collections SET updated_at = ? WHERE id = ?", (now, collection_id))
-            await conn.commit()
-        return True
-
-    async def remove_item(self, collection_id: str, item_id: str) -> bool:
-        async with self.db.connect() as conn:
+            # Check both parents in the write itself. A duplicate still refreshes the collection.
             cur = await conn.execute(
-                "DELETE FROM collection_items WHERE collection_id = ? AND item_id = ?",
-                (collection_id, item_id),
-            )
+                "UPDATE collections SET updated_at = ? WHERE id = ? AND EXISTS (SELECT 1 FROM items WHERE id = ?)",
+                (now, collection_id, item_id))
+            if cur.rowcount:
+                await conn.execute(
+                    "INSERT OR IGNORE INTO collection_items (collection_id, item_id, added_at) VALUES (?, ?, ?)",
+                    (collection_id, item_id, now))
             await conn.commit()
             return cur.rowcount > 0
+
+    async def remove_item(self, collection_id: str, item_id: str) -> bool:
+        return await self._delete("DELETE FROM collection_items WHERE collection_id = ? AND item_id = ?",
+                                  (collection_id, item_id))
+
+    async def _export(self, collection_id, to_file):
+        return await asyncio.to_thread(
+            _stream_export, self.db.db_path, self.item_service.settings.media_path, collection_id, to_file)
 
     async def _load_export_bundle(
         self, collection_id: str | None = None
     ) -> tuple[str, list[dict[str, Any]], dict[str, list[dict[str, Any]]]] | None:
-        return await asyncio.to_thread(
-            _stream_export, self.db.db_path, self.item_service.settings.media_path, collection_id, None,
-        )
+        return await self._export(collection_id, None)
 
     async def export_zip(self, collection_id: str | None = None) -> tuple[str, bytes] | None:
-        return await asyncio.to_thread(
-            _stream_export, self.db.db_path, self.item_service.settings.media_path, collection_id, False,
-        )
+        return await self._export(collection_id, False)
 
     async def export_zip_to_file(self, collection_id: str | None = None) -> tuple[str, Path] | None:
-        return await asyncio.to_thread(
-            _stream_export, self.db.db_path, self.item_service.settings.media_path, collection_id, True,
-        )
+        return await self._export(collection_id, True)
 
     async def suggest_smart_collections(self, max_suggestions: int = 6) -> list[CollectionSuggestion]:
         """Zero-LLM sub-20ms smart topic clustering from item_entities & categories."""
         max_suggestions = max(1, min(12, max_suggestions))
         async with self.db.connect() as conn:
-            ec_cur = await conn.execute("SELECT LOWER(name) AS lname FROM collections")
-            existing_names = {str(r["lname"] or "").strip() for r in await ec_cur.fetchall()}
+            names = await conn.execute_fetchall("SELECT LOWER(name) FROM collections")
+            existing_names = {str(r[0] or "").strip() for r in names}
+            ent_rows = await conn.execute_fetchall(
+                f"""SELECT ie.entity_key, ie.entity_name, ie.entity_type, ie.item_id, i.parsed_title
+                    FROM item_entities ie JOIN items i ON i.id = ie.item_id
+                    WHERE {_SUGGEST_FILTER} ORDER BY i.created_at DESC""")
+            cat_rows = await conn.execute_fetchall(
+                f"""SELECT i.id AS item_id, i.category, i.parsed_title FROM items i
+                    WHERE {_SUGGEST_FILTER} AND i.category NOT IN ('', '未分类', '其他')
+                    ORDER BY i.created_at DESC""")
 
-            ent_cur = await conn.execute(
-                """
-                SELECT ie.entity_key, ie.entity_name, ie.entity_type, ie.item_id,
-                       i.parsed_title, i.category
-                FROM item_entities ie
-                INNER JOIN items i ON i.id = ie.item_id
-                WHERE i.is_archived = 0
-                  AND i.status IN ('completed', 'degraded')
-                  AND (i.quality_level IS NULL OR i.quality_level NOT IN ('low', 'caution'))
-                ORDER BY i.created_at DESC
-                """
-            )
-            ent_rows = await ent_cur.fetchall()
-
-            cat_cur = await conn.execute(
-                """
-                SELECT id, category, parsed_title
-                FROM items
-                WHERE is_archived = 0
-                  AND status IN ('completed', 'degraded')
-                  AND (quality_level IS NULL OR quality_level NOT IN ('low', 'caution'))
-                  AND category IS NOT NULL AND category != '' AND category != '未分类' AND category != '其他'
-                ORDER BY created_at DESC
-                """
-            )
-            cat_rows = await cat_cur.fetchall()
-
-        ent_groups: dict[str, dict[str, Any]] = {}
-        for r in ent_rows:
-            if (r["entity_type"] or "") == "category":
-                continue
-            ek = r["entity_key"]
-            g = ent_groups.setdefault(
-                ek,
-                {"name": r["entity_name"], "ids": [], "seen": set(), "titles": []},
-            )
-            iid = r["item_id"]
-            if iid not in g["seen"]:
-                g["seen"].add(iid)
-                g["ids"].append(iid)
-                if len(g["titles"]) < 3 and r["parsed_title"]:
-                    g["titles"].append(str(r["parsed_title"])[:48])
-
-        cat_groups: dict[str, dict[str, Any]] = {}
-        for r in cat_rows:
-            cname = str(r["category"]).strip()
-            g = cat_groups.setdefault(cname, {"name": cname, "ids": [], "titles": []})
-            g["ids"].append(r["id"])
-            if len(g["titles"]) < 3 and r["parsed_title"]:
-                g["titles"].append(str(r["parsed_title"])[:48])
-
-        candidates: list[tuple[int, str, str, str, list[str], list[str]]] = []
-        for ek, g in ent_groups.items():
-            cnt = len(g["ids"])
-            if cnt >= 3:
-                candidates.append(
-                    (
-                        cnt,
-                        f"ent:{ek}",
-                        f"{g['name']} 精选",
-                        f"自动聚合包含「{g['name']}」核心实体的 {cnt} 条高信噪比情报",
-                        g["ids"],
-                        g["titles"],
-                    )
-                )
-        for cname, g in cat_groups.items():
-            cnt = len(g["ids"])
-            if cnt >= 3:
-                candidates.append(
-                    (
-                        cnt,
-                        f"cat:{cname.lower()}",
-                        f"{cname} 专题库",
-                        f"自动聚合「{cname}」领域下的 {cnt} 条可信收藏",
-                        g["ids"],
-                        g["titles"],
-                    )
-                )
-
+        candidates = list(_suggestion_groups(ent_rows, entity=True))
+        candidates.extend(_suggestion_groups(cat_rows, entity=False))
         candidates.sort(key=lambda x: (-x[0], x[2]))
         chosen: list[CollectionSuggestion] = []
         chosen_sets: list[set[str]] = []
@@ -503,60 +439,34 @@ class CollectionService:
         now = utc_now_iso()
         clean_name = req.name.strip()
         async with self.db.connect() as conn:
-            cur = await conn.execute(
-                "SELECT id, name, description, color, created_at, updated_at FROM collections WHERE LOWER(name) = LOWER(?)",
-                (clean_name,),
-            )
-            row = await cur.fetchone()
+            # Serialize case-insensitive lookup and creation, including concurrent requests.
+            await conn.execute("BEGIN IMMEDIATE")
+            rows = await conn.execute_fetchall(
+                f"{_COLLECTION_SELECT} WHERE LOWER(c.name) = LOWER(?) LIMIT 1", (clean_name,))
+            row = next(iter(rows), None)
             if row:
-                col_id = row["id"]
-                created_at = row["created_at"]
-                color = row["color"]
-                desc = row["description"]
-                name = row["name"]
+                result = CollectionResponse(id=row["id"], name=row["name"], description=row["description"],
+                                            color=row["color"], item_count=row["item_count"],
+                                            created_at=row["created_at"], updated_at=now)
             else:
-                col_id = new_id()
-                created_at = now
-                color = req.color.strip() or "#1a73e8"
-                desc = req.description.strip()
-                name = clean_name
-                await conn.execute(
-                    """
-                    INSERT INTO collections (id, name, description, color, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (col_id, name, desc, color, now, now),
-                )
+                result = await _insert_collection(conn, clean_name, req.description.strip(),
+                                                  req.color.strip() or "#1a73e8", now)
 
-            unique_ids = list(dict.fromkeys(x.strip() for x in req.item_ids if x and x.strip()))
-            valid_ids: list[str] = []
-            for start in range(0, len(unique_ids), 200):
-                chunk = unique_ids[start : start + 200]
-                ph = ",".join("?" for _ in chunk)
-                vcur = await conn.execute(f"SELECT id FROM items WHERE id IN ({ph})", chunk)
-                valid_ids.extend(r["id"] for r in await vcur.fetchall())
-
-            if valid_ids:
-                await conn.executemany(
-                    "INSERT OR IGNORE INTO collection_items (collection_id, item_id, added_at) VALUES (?, ?, ?)",
-                    [(col_id, iid, now) for iid in valid_ids],
-                )
-                await conn.execute("UPDATE collections SET updated_at = ? WHERE id = ?", (now, col_id))
-
-            cnt_cur = await conn.execute(
-                "SELECT COUNT(*) AS cnt FROM collection_items WHERE collection_id = ?",
-                (col_id,),
-            )
-            item_count = int((await cnt_cur.fetchone())["cnt"])
+            ids = list(dict.fromkeys(x.strip() for x in req.item_ids if x and x.strip()))
+            # The request schema caps item_ids at 200. Only new links contribute to rowcount.
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
+                cur = await conn.execute(
+                    f"""INSERT OR IGNORE INTO collection_items (collection_id, item_id, added_at)
+                        SELECT ?, id, ? FROM items WHERE id IN ({placeholders})""",
+                    (result.id, now, *ids))
+                result.item_count += cur.rowcount
+                if row:
+                    # Refresh duplicates too, but preserve updated_at for entirely missing IDs.
+                    await conn.execute(
+                        f"""UPDATE collections SET updated_at = ? WHERE id = ?
+                            AND (? OR EXISTS (SELECT 1 FROM items WHERE id IN ({placeholders})))""",
+                        (now, result.id, cur.rowcount, *ids))
             await conn.commit()
             self.db.bump_version()
-
-        return CollectionResponse(
-            id=col_id,
-            name=name,
-            description=desc,
-            color=color,
-            item_count=item_count,
-            created_at=created_at,
-            updated_at=now,
-        )
+            return result

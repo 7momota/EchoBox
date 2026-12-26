@@ -1,5 +1,12 @@
 # Changelog · 更新记录
 
+## v4.6.0 · 五平台关键词热讯雷达、小黑盒正文抓取修复、小红书/抖音真实验活与全栈精简加速
+
+- **小黑盒（HeyBox）正文抓取根因修复**：修复 `browser_runtime.py` 全局 `route.abort()` 拦截 `stylesheet` 导致小黑盒 Webpack/Vite 异步 CSS chunk `onerror` 阻断 Vue 路由挂载及 `/bbs/app/link/tree` 请求的问题；改为 0ms 零流量合成 `200 text/css` 空响应、补全无头反检测脚本、修复空 JSON 提前退出绕过 DOM 兜底的边界，并兼容 `link.content` / `link.article` 字段。
+- **小红书 & 抖音 Cookie 真实验活（Web + Android）**：新增统一 `cookie_probe.py`（带成功态短时缓存、更新即失效与脱敏保护），接入小红书 `explore` `__INITIAL_STATE__.user` 与抖音 `passport/web/account/info/` + `user/profile/self/` 双探针真实验活，精准区分有效账号、未登录访客态、会话失效与风控/网络异常；Web 设置页新增「检测小红书状态」「检测抖音状态」「一键检测全部」与实时状态徽章，Android `CookieLoginActivity` 同步开启小红书/抖音登录后自动验活。
+- **五平台关键词热讯探测雷达（暖色调 UI + 可配置频率）**：新增 `radar_queries` 表与 `keyword_probe.py`，支持自定义关键词、排除词与探测频率（5–1440 分钟，后台 5 分钟巡检调度），并行探测 **小黑盒 / 完美世界竞技平台（CS2/官网要闻与公告）/ B站 / 小红书 / 抖音** 最新动态并批量去重入库；前端 `#intel-sub-radar` 引入专属柔暖琥珀/米杏色调体系（明暗双主题适配）、5 平台切换胶囊、快捷频率按钮与单平台健康状态条，同时修复 RSS 雷达截断/失败时误推进 ETag 的问题。
+- **大幅削减代码冗余与热路径提速**：新增 `parsers/common.py` 与统一 `_browser_session` / `_probe_playwright_search` / `_ingest_many`，共削减超过 3,000 行重复代码（`item_service.py` -981 行、`keyword_probe.py` -917 行、`radar_service.py` -501 行、解析器/Cookie/合集共 -669 行）；`ingest_batch` 升级批量 `IN (...)` 去重与单事务合并、`get_detail` 三查合一 `UNION ALL`、图谱交互引入 O(1) 空间网格命中索引、前端统一 `apiJson`/`apiAction` 与完整登出清理。
+
 ## v4.5.0 · 手机微信转发极速化、全链路性能重构与 AI 提示词工坊升级
 
 - **Android 手机端与微信转发极速体验**：新增独立 `<activity-alias>`「⚡ 极速收藏到 EchoBox」一键直达分享与本地持久 Outbox（`ShareUploadCoordinator`），分享瞬间落盘并返回微信（零网络 RTT 阻塞）；进程级单例内存缓存 `ServerConfigStore`、后台异步初始化、客户端智能压图（大图自动转 WebP/JPEG，保留长截屏高清晰度）、中央目录免解压 `WeChatZipHelper`（支持 GB18030 中文文件名）、批量入库 + 稳定 `external_msg_id` 幂等回执与 WebView 生命周期泄漏修复。

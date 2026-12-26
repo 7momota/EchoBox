@@ -193,10 +193,7 @@
       state.readSaving = true;
       updateReadingBar();
       try {
-        await apiFetch('/api/v1/items/batch', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ item_ids: [d.id], action: read ? 'read' : 'unread' }),
-        });
+        await apiJson('/api/v1/items/batch', 'POST', { item_ids: [d.id], action: read ? 'read' : 'unread' });
         if (epoch !== sessionEpoch) return;
         d.is_read = read;
         if (state.currentDetailObj?.id === d.id) state.currentDetailObj.is_read = read;
@@ -701,10 +698,10 @@
       const lens = kind === 'perspective';
       const path = '/api/v1/items/' + encodeURIComponent(id) + (lens ? '/perspectives/' + name : '/ai-actions');
       const epoch = sessionEpoch;
-      const request = apiFetch(path, readOnly ? {} : {
-        method:'POST', headers:{'Content-Type':'application/json'},
-        body:JSON.stringify(lens ? {force} : force ? {action:name, force:true} : {action:name}),
-      }).then(result => {
+      const request = (readOnly
+        ? apiFetch(path)
+        : apiJson(path, 'POST', lens ? {force} : force ? {action:name, force:true} : {action:name})
+      ).then(result => {
         if (epoch !== sessionEpoch || state.aiPending.get(key) !== request) return null;
         const value = lens ? result.summary : result.data;
         if (!value || (result.status && result.status !== 'completed') ||
@@ -1153,9 +1150,7 @@
       const epoch = sessionEpoch;
       state.togglingCol = true;
       try {
-        await apiFetch(`/api/v1/collections/${encodeURIComponent(cid)}/items/${encodeURIComponent(itemId)}`, {
-          method: isMember ? 'DELETE' : 'POST',
-        });
+        await apiJson(`/api/v1/collections/${encodeURIComponent(cid)}/items/${encodeURIComponent(itemId)}`, isMember ? 'DELETE' : 'POST');
         if (epoch !== sessionEpoch) return;
         const item = state.currentDetailObj?.id === itemId ? state.currentDetailObj : state.detailCache.get(itemId)?.data;
         const ids = new Set(item?.collection_ids || []);
@@ -1284,10 +1279,7 @@
     }
 
     async function createDetailTodo(itemId, payload) {
-      const todo = await apiFetch('/api/v1/todos', {
-        method:'POST', headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({...payload, item_id:itemId}),
-      });
+      const todo = await apiJson('/api/v1/todos', 'POST', { ...payload, item_id: itemId });
       const item = state.currentDetailObj?.id === itemId ? state.currentDetailObj : state.detailCache.get(itemId)?.data;
       const updated = updateCachedDetail(itemId, {todos:[...(item?.todos || []), todo]});
       if (updated) renderDetailTodos(updated);
@@ -1354,11 +1346,7 @@
       }
 
       try {
-        const res = await apiFetch(`/api/v1/items/${encodeURIComponent(itemId)}/chat`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message: text, include_images: includeImages }),
-        });
+        const res = await apiJson(`/api/v1/items/${encodeURIComponent(itemId)}/chat`, 'POST', { message: text, include_images: includeImages });
         if (epoch !== sessionEpoch) return;
         if (generation !== detailGeneration) {
           invalidateDetailCache(itemId);
@@ -1398,7 +1386,7 @@
       if (state.itemChatSending || !confirm('确认清空这条情报的 AI 追问对话记录？')) return;
       const epoch = sessionEpoch;
       try {
-        await apiFetch(`/api/v1/items/${encodeURIComponent(itemId)}/chat`, { method: 'DELETE' });
+        await apiJson(`/api/v1/items/${encodeURIComponent(itemId)}/chat`, 'DELETE');
         const d = updateCachedDetail(itemId, {chat_messages:[]});
         if (d) refreshChatMessages(d);
         showToast('🗑️ 对话记录已清空');
@@ -1479,15 +1467,11 @@
 
       try {
         const includeQuarantined = Boolean(document.getElementById('kbIncludeQuarantined')?.checked);
-        const res = await apiFetch('/api/v1/kb/chat', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            message: text,
-            collection_id: colId,
-            source_type: srcType,
-            include_quarantined: includeQuarantined,
-          }),
+        const res = await apiJson('/api/v1/kb/chat', 'POST', {
+          message: text,
+          collection_id: colId,
+          source_type: srcType,
+          include_quarantined: includeQuarantined,
         });
         if (thinkingEl.isConnected) thinkingEl.outerHTML = renderKbBubble(res.assistant_message);
         box.scrollTop = box.scrollHeight;
@@ -1510,7 +1494,7 @@
     async function clearKbChat() {
       if (!confirm('确认清空全局知识库对话记录？')) return;
       try {
-        await apiFetch('/api/v1/kb/chat', { method: 'DELETE' });
+        await apiJson('/api/v1/kb/chat', 'DELETE');
         showToast('🗑️ 已清空');
         loadKbChat();
       } catch (e) { showToast('❌ ' + e.message); }
@@ -1576,11 +1560,7 @@
       const epoch = sessionEpoch;
       try {
         Study.invalidate();
-        const updated = await apiFetch('/api/v1/items/' + encodeURIComponent(id), {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(patch),
-        });
+        const updated = await apiJson('/api/v1/items/' + encodeURIComponent(id), 'PATCH', patch);
         if (epoch !== sessionEpoch) return false;
         if (!silentToast) showToast('✅ 状态已更新');
         invalidateDetailCache(id);
@@ -1656,7 +1636,7 @@
     async function auditSingleItem(id) {
       const epoch = sessionEpoch;
       try {
-        await apiFetch(`/api/v1/items/${encodeURIComponent(id)}/audit`, { method: 'POST' });
+        await apiJson(`/api/v1/items/${encodeURIComponent(id)}/audit`, 'POST');
         showToast('🛡️ 已提交第 2 阶段 AI 鉴真，几秒后自动刷新...');
         scheduleAuditRefresh(id);
       } catch (e) { if (epoch === sessionEpoch) showToast('❌ ' + e.message); }
@@ -1665,7 +1645,7 @@
     async function triggerAuditBackfill() {
       const epoch = sessionEpoch;
       try {
-        const res = await apiFetch('/api/v1/items/audit-backfill', { method: 'POST' });
+        const res = await apiJson('/api/v1/items/audit-backfill', 'POST');
         showToast(res.queued > 0 ? `🛡️ ${res.message}` : `✅ ${res.message}`);
         if (res.queued > 0) scheduleAuditRefresh();
       } catch (e) { if (epoch === sessionEpoch) showToast('❌ ' + e.message); }
@@ -1675,11 +1655,7 @@
       const label = level === 'all' ? '全部风险与低质' : (level === 'caution' ? '存疑高风险' : '软广低质');
       if (!confirm(`确认批量归档当前「${label}」条目？（归档后可在已归档中找回）`)) return;
       try {
-        const res = await apiFetch('/api/v1/items/quarantine/archive', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ level }),
-        });
+        const res = await apiJson('/api/v1/items/quarantine/archive', 'POST', { level });
         showToast(`📦 已批量归档 ${Number(res.archived || 0)} 条`);
         loadFacets();
         loadFeed(false);
@@ -1697,11 +1673,7 @@
     async function retryItem(id, reparse) {
       const epoch = sessionEpoch;
       try {
-        await apiFetch(`/api/v1/items/${encodeURIComponent(id)}/retry`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ reparse }),
-        });
+        await apiJson(`/api/v1/items/${encodeURIComponent(id)}/retry`, 'POST', { reparse });
         invalidateDetailCache(id);
         if (!reparse && state.currentDetailId === id && state.currentDetailObj) {
           state.currentDetailObj.status = 'pending';
@@ -1744,7 +1716,7 @@
     async function deleteItem(id) {
       if (!confirm('确认删除这条情报及关联图片/文档？')) return;
       try {
-        await apiFetch('/api/v1/items/' + encodeURIComponent(id), { method: 'DELETE' });
+        await apiJson('/api/v1/items/' + encodeURIComponent(id), 'DELETE');
         showToast('🗑️ 已删除');
         invalidateDetailCache(id);
         cancelAuditRefresh(id);
