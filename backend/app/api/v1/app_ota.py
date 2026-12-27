@@ -6,7 +6,6 @@ import json
 import os
 import re
 import tempfile
-from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 
@@ -25,6 +24,8 @@ MAX_APK_UPLOAD_BYTES = 120 * 1024 * 1024  # 120 MB
 _MAX_APK_STEM_LENGTH = 120
 _SAFE_APK_NAME_RE = re.compile(rf"^[A-Za-z0-9._-]{{1,{_MAX_APK_STEM_LENGTH}}}\.apk$", re.IGNORECASE | re.ASCII)
 _PUBLISH_LOCK = Lock()
+_APK_CODE_CACHE: dict[tuple[Path, int, int, int], int] = {}
+_APK_CODE_LOCK = Lock()
 
 
 class ReleaseNotice(BaseModel):
@@ -54,11 +55,26 @@ class ReleaseMetadata(BaseModel):
         return value
 
 
-@lru_cache(maxsize=8)
-def _cached_apk_code(path: Path, _mtime_ns: int, _inode: int) -> int:
-    data = json.loads(path.read_bytes())
+def _cached_apk_code(path: Path, stamp: os.stat_result) -> int:
+    key = (path, stamp.st_mtime_ns, stamp.st_ino, stamp.st_size)
+    with _APK_CODE_LOCK:
+        cached = _APK_CODE_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    try:
+        data = json.loads(path.read_bytes())
+    except (OSError, ValueError, RecursionError):
+        return 0
     code = data.get("version_code") if isinstance(data, dict) else None
-    return code if type(code) is int and code > 0 else 0
+    # A corrected in-place write can retain the same file stamp on Windows.
+    if type(code) is not int or code <= 0:
+        return 0
+    with _APK_CODE_LOCK:
+        if len(_APK_CODE_CACHE) >= 16 and key not in _APK_CODE_CACHE:
+            del _APK_CODE_CACHE[next(iter(_APK_CODE_CACHE))]
+        _APK_CODE_CACHE[key] = code
+    return code
 
 
 def get_latest_apk_code(releases_dir: Path) -> int:
@@ -66,9 +82,9 @@ def get_latest_apk_code(releases_dir: Path) -> int:
     path = releases_dir / "latest.json"
     try:
         stamp = path.stat()
-        return _cached_apk_code(path, stamp.st_mtime_ns, stamp.st_ino)
-    except (OSError, ValueError, RecursionError):
+    except OSError:
         return 0
+    return _cached_apk_code(path, stamp)
 
 
 def _read_latest_meta_sync(releases_dir: Path) -> ReleaseMetadata | None:
