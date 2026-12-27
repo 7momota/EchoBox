@@ -288,12 +288,12 @@ class DigestService:
 
     async def _scheduled_run(self, digest_type: str) -> None:
         try:
-            # Check whether newer items arrived since the last digest for this period
+            # Tasks can change independently of the items in this period.
             pkey, start_utc, end_utc, _ = compute_period_bounds(digest_type, self.settings.tz)
             force_regen = False
             async with self.db.connect() as conn:
                 d_cur = await conn.execute(
-                    "SELECT updated_at FROM digests WHERE digest_type = ? AND period_key = ?"
+                    "SELECT updated_at, blocks_json FROM digests WHERE digest_type = ? AND period_key = ?"
                     " AND status = 'completed'",
                     (digest_type, pkey),
                 )
@@ -309,8 +309,25 @@ class DigestService:
                         """,
                         (ItemStatus.COMPLETED, ItemStatus.DEGRADED, start_utc, end_utc, d_row["updated_at"]),
                     )
-                    if await n_cur.fetchone():
-                        force_regen = True
+                    force_regen = bool(await n_cur.fetchone())
+                    if not force_regen:
+                        changed = await conn.execute(
+                            "SELECT 1 FROM todos WHERE updated_at > ? OR created_at > ? LIMIT 1",
+                            (d_row["updated_at"], d_row["updated_at"]),
+                        )
+                        force_regen = bool(await changed.fetchone())
+                    if not force_regen:
+                        # A deleted task has no updated_at to compare. Check the saved IDs too.
+                        changed = await conn.execute(
+                            """SELECT 1 FROM json_each(?, '$.todo_highlights') AS h
+                               LEFT JOIN todos AS t ON t.id = json_extract(h.value, '$.todo_id')
+                               WHERE json_extract(h.value, '$.todo_id') IS NOT NULL
+                                 AND (t.id IS NULL OR t.is_completed !=
+                                      COALESCE(json_extract(h.value, '$.is_completed'), 0))
+                               LIMIT 1""",
+                            (d_row["blocks_json"] or "{}",),
+                        )
+                        force_regen = bool(await changed.fetchone())
 
             result = await self.generate(digest_type=digest_type, force=force_regen, skip_if_empty=True)
             if result is None:

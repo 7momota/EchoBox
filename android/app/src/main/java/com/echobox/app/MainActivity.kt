@@ -75,6 +75,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var offlinePanel: OfflinePanel
     private lateinit var voiceRecorder: VoiceRecorderManager
     private var voiceServerProfile: ServerProfile? = null
+    private var voiceUserNote: String = ""
+    private var voiceCollectionId: String = ""
     private var pendingMicOwner: ServerProfile? = null
     private var stoppingVoice = false
     private val authLock = Any()
@@ -146,10 +148,15 @@ class MainActivity : AppCompatActivity() {
     ) { granted ->
         val requestedBy = pendingMicOwner
         pendingMicOwner = null
-        if (!canUseNativeBridge() || requestedBy != activeProfile) return@registerForActivityResult
+        if (requestedBy == null) return@registerForActivityResult
+        if (!canUseNativeBridge() || requestedBy != activeProfile) {
+            clearVoiceContext()
+            return@registerForActivityResult
+        }
         if (granted) {
-            startNativeVoiceRecording()
+            startNativeVoiceRecording(voiceUserNote, voiceCollectionId)
         } else {
+            clearVoiceContext()
             Toast.makeText(this, "需要麦克风权限才能使用语音速记", Toast.LENGTH_SHORT).show()
             evalWebJs("window.EchoBoxWeb && window.EchoBoxWeb.onVoiceRecordResult(${JSONObject.quote(JSONObject().put("ok", false).put("error", "未授予麦克风权限").toString())})")
         }
@@ -675,9 +682,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    fun startNativeVoiceRecording() {
+    private fun clearVoiceContext() {
+        voiceUserNote = ""
+        voiceCollectionId = ""
+    }
+
+    fun startNativeVoiceRecording(userNote: String = "", collectionId: String = "") {
         if (!canUseNativeBridge() || stoppingVoice || voiceServerProfile != null || pendingMicOwner != null) return
         val owner = activeProfile ?: return
+        voiceUserNote = userNote.trim()
+        voiceCollectionId = collectionId.trim()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             pendingMicOwner = owner
             micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -687,6 +701,7 @@ class MainActivity : AppCompatActivity() {
             voiceRecorder.start()
             voiceServerProfile = owner
         } catch (e: Exception) {
+            clearVoiceContext()
             val err = JSONObject().put("ok", false).put("error", "录音启动失败：${e.message}").toString()
             evalWebJs("window.EchoBoxWeb && window.EchoBoxWeb.onVoiceRecordResult(${JSONObject.quote(err)})")
         }
@@ -695,6 +710,9 @@ class MainActivity : AppCompatActivity() {
     fun stopAndUploadNativeVoice() {
         if (stoppingVoice) return
         val owner = voiceServerProfile ?: store.getActiveServer()
+        val note = voiceUserNote
+        val colId = voiceCollectionId
+        clearVoiceContext()
         voiceServerProfile = null
         stoppingVoice = true
         lifecycleScope.launch(Dispatchers.IO) {
@@ -715,6 +733,8 @@ class MainActivity : AppCompatActivity() {
             val res = EchoBoxApiClient(store, owner).ingestVoiceFile(
                 file = file,
                 durationSec = durSec,
+                userNote = note,
+                collectionId = colId,
                 externalMsgId = "android_share:$entryId",
             )
             if (res.ok) {
@@ -734,8 +754,8 @@ class MainActivity : AppCompatActivity() {
                                 id = entryId,
                                 kind = "voice",
                                 rawText = "",
-                                userNote = "",
-                                collectionId = "",
+                                userNote = note,
+                                collectionId = colId,
                                 serverId = owner.id,
                                 localFilePath = queuedFile.absolutePath,
                                 filename = queuedFile.name,
@@ -764,6 +784,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun cancelNativeVoiceRecording() {
+        clearVoiceContext()
         pendingMicOwner = null
         if (stoppingVoice) return
         voiceServerProfile = null

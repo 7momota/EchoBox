@@ -90,7 +90,8 @@ object ShareUploadCoordinator {
     private val uploadSemaphore = Semaphore(2)
     private val claims = UploadClaims()
 
-    fun externalMsgId(entry: OfflineQueueEntry): String = "android_share:${entry.id}"
+    fun externalMsgId(entry: OfflineQueueEntry): String =
+        entry.externalMsgId.ifBlank { "android_share:${entry.id}" }
 
     fun kick(context: Context) {
         val appContext = context.applicationContext

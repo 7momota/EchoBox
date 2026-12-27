@@ -36,6 +36,9 @@ data class OfflineQueueEntry(
     val pausedAuth: Boolean = false,
     val authFingerprint: String = "",
     val permanentlyFailed: Boolean = false,
+    val externalMsgId: String = "",
+    val forceDuplicate: Boolean = false,
+    val appendNoteOnDuplicate: Boolean? = null,
 )
 
 internal sealed class QueueLoadResult {
@@ -388,6 +391,10 @@ class ServerConfigStore private constructor(context: Context) {
                     pausedAuth = o.optBoolean("pausedAuth", false),
                     authFingerprint = o.optString("authFingerprint", ""),
                     permanentlyFailed = o.optBoolean("permanentlyFailed", false),
+                    externalMsgId = o.optString("externalMsgId", ""),
+                    forceDuplicate = o.optBoolean("forceDuplicate", false),
+                    appendNoteOnDuplicate = if (o.isNull("appendNoteOnDuplicate")) null
+                        else o.optBoolean("appendNoteOnDuplicate"),
                     serverId = serverId.ifBlank { originalOwner },
                 )
             }
@@ -461,6 +468,9 @@ class ServerConfigStore private constructor(context: Context) {
                     .put("pausedAuth", e.pausedAuth)
                     .put("authFingerprint", e.authFingerprint)
                     .put("permanentlyFailed", e.permanentlyFailed)
+                    .put("externalMsgId", e.externalMsgId)
+                    .put("forceDuplicate", e.forceDuplicate)
+                    .putOpt("appendNoteOnDuplicate", e.appendNoteOnDuplicate)
                     .put("localFilePath", e.localFilePath)
                     .put("filename", e.filename)
                     .put("mimeType", e.mimeType)

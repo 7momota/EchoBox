@@ -57,7 +57,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "4.6.1"
+APP_VERSION = "4.6.2"
 
 _GZIP_BYPASS_PREFIXES = (
     "/api/v1/media/",
@@ -290,12 +290,10 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             f"script-src 'sha256-{signature}'; script-src-attr 'none'; style-src 'self' 'unsafe-inline'; "
             "img-src 'self' data: blob: https:; media-src 'self' blob: data:; font-src 'self' data:"
         )
-        return (
-            document,
-            gzip.compress(document, compresslevel=6, mtime=0),
-            hashlib.sha256(document).hexdigest()[:12],
-            policy,
-        )
+        ui_hash = hashlib.sha256(document).hexdigest()[:12]
+        meta = f'<meta name="echobox-ui-hash" content="{ui_hash}">'.encode("ascii")
+        document = document.replace(b"<head>", b"<head>" + meta, 1)
+        return document, gzip.compress(document, compresslevel=6, mtime=0), ui_hash, policy
 
     _edge_ui_cache: tuple[bytes, bytes, str, str] | None = None
 

@@ -391,18 +391,19 @@ const Inquiry = (() => {
     const d = draft();
     if (d.judgment.trim().length<2 || d.reversal.trim().length<2) return showToast('请填写判断和改变想法的条件');
     if (!d.attempt) d.attempt=id();
+    const { _ver: submittedVer, ...snap } = d;
     const key=board.id;
     return run(async valid=>{
       try {
-        await call(path()+'/judgments','POST',{...selected(), ...d});
+        await call(path()+'/judgments','POST',{...selected(), ...snap});
       } catch (e) {
         if (!e.status && valid()) return showToast('保存结果未确认，可直接重试，不会重复创建待办');
         throw e;
       }
       if (!valid()) return;
-      drafts.delete(key);
+      if (drafts.get(key) === d && d._ver === submittedVer) drafts.delete(key);
       invalidateTodos();
-      showToast(d.action.trim()?'已记录，验证行动已加入待办':'已记录，回访时会提醒你');
+      showToast(snap.action.trim()?'已记录，验证行动已加入待办':'已记录，回访时会提醒你');
       await load(key,'history');
     });
   }
@@ -451,6 +452,7 @@ const Inquiry = (() => {
     if (field && board) {
       const d=draft();
       d[field]=field==='days'?Number(value):value;
+      d._ver=(d._ver || 0)+1;
       delete d.attempt;
     }
   });

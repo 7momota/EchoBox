@@ -26,7 +26,7 @@ from app.core.events import EventBus
 from app.core.read_cache import cached_read
 from app.core.tz import get_local_tz
 from app.core.url_norm import normalize_url
-from app.models.domain import ImageAttachment, IngestPayload, ItemStatus, new_id, utc_now_iso
+from app.models.domain import ImageAttachment, IngestPayload, ItemStatus, SourceType, new_id, utc_now_iso
 from app.models.schemas import (
     AuditBackfillResponse,
     BatchItemsRequest,
@@ -234,6 +234,8 @@ class ItemService:
         self.parser_registry = parser_registry
         self.queue_worker = queue_worker
         self.llm_service = llm_service or queue_worker.llm_service
+        self._kb_chat_epoch: int = 0
+        self._kb_chat_lock = asyncio.Lock()
         self.event_bus = event_bus or getattr(queue_worker, "event_bus", None)
         self._page_cursors: OrderedDict[tuple, tuple[str, str]] = OrderedDict()
         self._entity_sync_hook: Any = None
@@ -302,12 +304,15 @@ class ItemService:
         )
 
     def _build_ingest_work(self, idx: int, payload: IngestPayload, ext_msg_id: str | None) -> _IngestWork:
-        effective_url = payload.raw_url or extract_first_url(payload.raw_text)
+        is_chat = payload.source_type == SourceType.TEXT and (payload.extra_meta or {}).get("from_wechat_zip")
+        effective_url = payload.raw_url
+        if not effective_url and not is_chat:
+            effective_url = extract_first_url(payload.raw_text)
         canonical_url = normalize_url(effective_url) if effective_url else None
         source_type = self.parser_registry.detect_source_type(
             url=effective_url, raw_text=payload.raw_text, explicit_source_type=payload.source_type
         )
-        dedup = bool(canonical_url and not payload.force_duplicate and not payload.media_bytes)
+        dedup = bool(canonical_url and not is_chat and not payload.force_duplicate and not payload.media_bytes)
         directive = _coerce_directive_dict(payload.ai_directive)
         first_line = payload.raw_text[:64].splitlines()[0][:36] if payload.raw_text else None
         initial_title = (
@@ -1187,9 +1192,10 @@ class ItemService:
         ]
 
     async def clear_kb_messages(self) -> None:
-        async with self.db.connect() as conn:
+        async with self._kb_chat_lock, self.db.connect() as conn:
             await conn.execute("DELETE FROM kb_chats")
             await conn.commit()
+            self._kb_chat_epoch += 1
 
     async def chat_with_kb(
         self, message: str, collection_id: str | None = None,
@@ -1200,6 +1206,7 @@ class ItemService:
         if not question:
             raise ValueError("提问内容不能为空")
 
+        epoch = self._kb_chat_epoch
         q_scope = None if include_quarantined else "trusted"
         async with self.db.connect() as conn:
             hist_rows = await conn.execute_fetchall(
@@ -1269,11 +1276,14 @@ class ItemService:
             question=question, context_items=context_items, history=history
         )
         uid, uts, aid, ats = new_id(), utc_now_iso(), new_id(), utc_now_iso()
-        await self._save_chat_turn(
-            "INSERT INTO kb_chats (id, role, content, cited_item_ids_json, created_at) VALUES (?, ?, ?, ?, ?)",
-            (uid, "user", question, "[]", uts),
-            (aid, "assistant", reply_text, json.dumps([c.id for c in cited_items]), ats),
-        )
+        # Serialize the epoch check and write with clears, never with model inference.
+        async with self._kb_chat_lock:
+            if self._kb_chat_epoch == epoch:
+                await self._save_chat_turn(
+                    "INSERT INTO kb_chats (id, role, content, cited_item_ids_json, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (uid, "user", question, "[]", uts),
+                    (aid, "assistant", reply_text, json.dumps([c.id for c in cited_items]), ats),
+                )
         return KbChatResponse(
             user_message=KbChatMessage(id=uid, role="user", content=question, cited_items=[], created_at=uts),
             assistant_message=KbChatMessage(id=aid, role="assistant", content=reply_text, cited_items=cited_items, created_at=ats),

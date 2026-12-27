@@ -960,12 +960,24 @@
       }
     }
 
+    function feedFilterKey(query, semantic = false) {
+      return JSON.stringify([state.viewFilter, state.sourceFilter, state.categoryFilter, state.tagFilter,
+        state.collectionId, state.quarantineSubFilter, state.trustedOnly, query, semantic]);
+    }
+
+    function syncBatchFilter(key) {
+      if (key === state._lastBatchFilterKey) return;
+      state._lastBatchFilterKey = key;
+      clearBatchSelection();
+    }
+
     async function loadFeed(append = false, { isPoll = false, syncTail = false, headOnly = false } = {}) {
       if (!state.token) return;
       clearTimeout(state.pollTimer);
       clearTimeout(state.searchDebounceTimer);
       const seq = ++state.feedSeq;
       const q = document.getElementById('searchInput').value.trim();
+      if (!append) syncBatchFilter(feedFilterKey(q));
 
       state.feedRequest?.abort();
       const request = new AbortController();
@@ -1118,6 +1130,7 @@
       clearTimeout(state.pollTimer);
       const q = document.getElementById('searchInput').value.trim();
       if (!q) return showToast('请先输入搜索词或大白话描述');
+      syncBatchFilter(feedFilterKey(q, true));
       Study.syncHome();
 
       clearTimeout(state.searchDebounceTimer);

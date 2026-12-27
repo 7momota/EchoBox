@@ -734,6 +734,7 @@ class TestConnectionResponse(BaseModel):
     ok: bool
     target: str
     message: str
+    status: Literal["valid", "invalid", "restricted", "unknown", "unconfigured"] = "unknown"
 
 
 # ==============================================================================
@@ -938,6 +939,7 @@ class RadarPollResult(BaseModel):
     feed_id: str
     feed_name: str
     ok: bool
+    status: Literal["ok", "partial", "error"] = "ok"
     fetched_entries: int = 0
     matched_entries: int = 0
     ingested_count: int = 0
@@ -1048,6 +1050,7 @@ class RadarQueryProbeResult(BaseModel):
     query_id: str
     query_name: str
     ok: bool
+    status: Literal["ok", "partial", "error"] = "ok"
     total_fetched: int = 0
     total_ingested: int = 0
     skipped_duplicates: int = 0
@@ -1069,6 +1072,12 @@ class AutoRuleActions(BaseModel):
     set_starred: bool | None = None
     set_archived: bool | None = None
     push_wecom: bool = False
+
+    def has_non_collection_action(self) -> bool:
+        return (
+            any(tag.strip().lstrip("#") for tag in self.add_tags)
+            or self.set_starred is not None or self.set_archived is not None or self.push_wecom
+        )
 
 
 class AutoRuleCreateRequest(BaseModel):

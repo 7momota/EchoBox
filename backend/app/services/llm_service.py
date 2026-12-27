@@ -41,15 +41,19 @@ logger = logging.getLogger(__name__)
 _TIME_STR_RE = re.compile(r"^(?:(\d+):)?(\d{1,2}):(\d{2})$")
 
 
+# Reasoning models charge thinking and visible output against the same budget.
 _MAX_TOKENS = {
-    "summarize": 2400,
-    "perspective": 2200,
-    "ai_action": 1800,
-    "quality_audit": 1024,
-    "digest": 2500,
-    "dossier": 4096,
-    "semantic_search": 1500,
+    "summarize": 6144,
+    "perspective": 5120,
+    "ai_action": 4096,
+    "quality_audit": 3072,
+    "digest": 6144,
+    "dossier": 8192,
+    "semantic_search": 2560,
 }
+_INNER_BLOCK_TYPES = frozenset({
+    "key_points", "timeline", "comments_insight", "entities", "note_highlight", "markdown_fallback",
+})
 _RISK = re.compile(
     r"(?a:\brm\s+-[a-z]*[rf][a-z]*\b|\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b)"
     r"|转账|汇款|银行卡|验证码|密码|私钥|助记词|剂量|服药|用药|停药|处方|诈骗",
@@ -69,7 +73,24 @@ def _strip_reasoning(raw: str) -> str:
     return text.strip().lstrip("\ufeff").strip()
 
 
-def _extract_json_object(raw_text: str) -> dict[str, Any]:
+def _chat_answer(reply: str) -> str:
+    answer = _strip_reasoning(reply)
+    if not answer:
+        raise ValueError("模型未返回有效回答，请稍后重试")
+    return answer
+
+
+def _complete_json_object(content: str) -> bool:
+    # A closed inner block can end in "}" even when its parent is incomplete.
+    try:
+        return isinstance(json.loads(_strip_reasoning(content)), dict)
+    except ValueError:
+        return False
+
+
+def _extract_json_object(
+    raw_text: str, *, preferred_keys: tuple[str, ...] | None = None, require_preferred: bool = False,
+) -> dict[str, Any]:
     """Recover a single model object, preserving literal text inside JSON strings."""
     text = _strip_reasoning(raw_text)
     if not text:
@@ -81,15 +102,21 @@ def _extract_json_object(raw_text: str) -> dict[str, Any]:
     if "//" in text:
         text = _JSON_NOISE.sub(lambda m: "" if m[0].startswith("//") else m[0], text)
     text = _JSON_NOISE.sub(lambda m: m[0] if m[0].startswith('"') else "", text)
+    first: dict[str, Any] | None = None
     pos = text.find("{")
     while pos >= 0:
         try:
             obj, _ = decoder.raw_decode(text, pos)
             if isinstance(obj, dict):
-                return obj
+                if not preferred_keys or any(key in obj for key in preferred_keys):
+                    return obj
+                if first is None:
+                    first = obj
         except json.JSONDecodeError:
             pass
         pos = text.find("{", pos + 1)
+    if first is not None and not require_preferred:
+        return first
     raise ValueError("No valid JSON object found in LLM response")
 
 
@@ -131,6 +158,10 @@ def normalize_summary_payload(
     source_snippet: str = "",
 ) -> dict[str, Any]:
     """Coerce common weak-LLM JSON quirks before strict Pydantic validation."""
+    if str(data.get("type") or "").strip() in _INNER_BLOCK_TYPES and not any(
+        key in data for key in ("tldr", "blocks", "extracted_todos", "category")
+    ):
+        raise ValueError("Inner summary block cannot be treated as top-level SummaryOutput")
     out = dict(data)
     out.setdefault("schema_version", 1)
     out["title"] = out["title"].strip() if isinstance(out.get("title"), str) else ""
@@ -247,7 +278,7 @@ def normalize_summary_payload(
                 "priority": prio if prio in ("low", "high") else "normal",
             })
     out["extracted_todos"] = clean_todos
-    if not (out["tldr"] or clean_blocks or clean_todos or out["title"] not in ("", "未命名情报")):
+    if not (out["tldr"] or clean_blocks or clean_todos):
         raise ValueError("Summary contains no usable content")
     return out
 
@@ -328,6 +359,25 @@ def normalize_digest_payload(
     return out
 
 
+def _recover_summary_fields(text: str) -> dict[str, str]:
+    """Read complete root strings even when a later block is cut off."""
+    fields: dict[str, str] = {}
+    depth = 0
+    # Consume other strings whole so escaped quotes and literal braces cannot change depth.
+    tokens = r'"(title|tldr|type)"\s*:\s*(' + _JSON_STRING + r')|' + _JSON_STRING + r'|[{}\[\]]'
+    for match in re.finditer(tokens, text):
+        if match[0] in "{[":
+            depth += 1
+        elif match[0] in "}]":
+            depth -= 1
+        elif match[1] and depth == 1:
+            try:
+                fields[match[1]] = json.loads(match[2]).strip()
+            except json.JSONDecodeError:
+                continue
+    return {} if fields.get("type") in _INNER_BLOCK_TYPES else fields
+
+
 def parse_summary_output(
     raw_text: str,
     fallback_title: str,
@@ -339,7 +389,11 @@ def parse_summary_output(
 ) -> tuple[SummaryOutput, bool]:
     """Validate LLM output against SummaryOutput; returns (summary, used_fallback)."""
     try:
-        obj = _extract_json_object(raw_text)
+        obj = _extract_json_object(
+            raw_text,
+            preferred_keys=("tldr", "blocks", "summary", "extracted_todos", "category"),
+            require_preferred=True,
+        )
         normalized = normalize_summary_payload(
             obj,
             default_bvid=default_bvid,
@@ -354,20 +408,25 @@ def parse_summary_output(
     except Exception as exc:
         logger.warning("LLM JSON validation failed, using markdown_fallback: %s", type(exc).__name__)
         clean = _strip_reasoning(raw_text)
-        # Pick first meaningful non-fence/non-brace line for fallback TL;DR
-        meaningful_lines = [
-            ln.strip().lstrip("#>-* ")
-            for ln in clean.splitlines()
-            if ln.strip() and not ln.strip().startswith("```") and ln.strip() not in ("{", "}", "[", "]")
-        ]
-        first_sentence = meaningful_lines[0][:120] if meaningful_lines else fallback_title
+        broken_json = re.match(r"^(?:```(?:json)?\s*)?(?:\{|\[\s*\{)", clean, re.I)
+        fields = _recover_summary_fields(clean) if broken_json else {}
+        title = fields.get("title") or fallback_title.strip() or "AI 总结"
+        first_line = ""
+        # Match JSON keys before removing Markdown prefixes such as "- [ ]".
+        markdown = "" if broken_json else re.sub(r'(?m)^[ \t]*"[^"\r\n]+"[ \t]*:.*$', "", clean).strip()
+        for raw_line in markdown.splitlines():
+            line = raw_line.strip().lstrip("#>-* ")
+            if line and not line.startswith("```"):
+                first_line = re.sub(r"^\[[ xX]\]\s+", "", line)
+                break
+        first_sentence = fields.get("tldr") or first_line or fallback_title.strip() or title
         fallback = SummaryOutput(
             schema_version=1,
-            title=fallback_title[:36] or "AI 总结",
+            title=title[:36],
             category="未分类",
             tags=[],
-            tldr=first_sentence,
-            blocks=[MarkdownFallbackBlock(title="AI 总结", markdown=clean or "（模型未返回内容）")],
+            tldr=first_sentence[:120],
+            blocks=[MarkdownFallbackBlock(title="AI 总结", markdown=markdown or first_sentence)],
             extracted_todos=[],
             search_keywords=fallback_title,
         )
@@ -486,7 +545,7 @@ def normalize_quality_audit_payload(
 
 
 def parse_quality_audit_output(raw_text: str, *, is_personal_memo: bool = False) -> QualityAuditOutput:
-    obj = _extract_json_object(raw_text)
+    obj = _extract_json_object(raw_text, preferred_keys=("quality_level",))
     normalized = normalize_quality_audit_payload(obj, is_personal_memo=is_personal_memo)
     return QualityAuditOutput.model_validate(normalized)
 
@@ -773,16 +832,17 @@ class LLMService:
         if prefer_json and model_key not in self._no_json_mode_models:
             kwargs["response_format"] = {"type": "json_object"}
 
-        resp: Any = None
-        last_exc: Exception | None = None
+        length_retried = False
+        failures = 0
         max_attempts = 2 if operation == "quality_audit" else 4
         async with self._acquire_client(llm_cfg["base_url"], api_key) as client:
-            for attempt in range(max_attempts):
+            while True:
                 try:
                     resp = await client.chat.completions.create(**kwargs)
-                    break
                 except Exception as exc:
-                    last_exc = exc
+                    failures += 1
+                    if failures >= max_attempts:
+                        raise
                     err_l = str(exc).lower()
                     if prefer_json and "response_format" in kwargs and any(
                         k in err_l
@@ -792,25 +852,45 @@ class LLMService:
                         if len(self._no_json_mode_models) < 64:
                             self._no_json_mode_models.add(model_key)
                         continue
-                    # A persisted summary job owns its retry budget. Never multiply attempts here.
+                    # Persisted jobs own transport retries. Length recovery is separate.
                     if operation == "summarize" and item_id:
                         raise
-                    if attempt < max_attempts - 1 and self._is_retryable_error(exc):
-                        delay = (0.8 * (2**attempt)) + random.uniform(0.05, 0.35)
+                    if self._is_retryable_error(exc):
+                        delay = (0.8 * (2 ** (failures - 1))) + random.uniform(0.05, 0.35)
                         logger.warning(
                             "Transient LLM error on %s (%s), retrying in %.2fs (attempt %d/%d)",
                             operation,
                             type(exc).__name__,
                             delay,
-                            attempt + 1,
+                            failures,
                             max_attempts,
                         )
                         await asyncio.sleep(delay)
                         continue
                     raise
-        if resp is None and last_exc is not None:
-            raise last_exc
+                await self._record_usage(resp, operation, slot, llm_cfg["model"], item_id)
+                first_choice = resp.choices[0] if getattr(resp, "choices", None) else None
+                if first_choice is None:
+                    return ""
+                content = (first_choice.message.content or "").strip()
+                if (
+                    not length_retried and prefer_json and kwargs.get("max_tokens")
+                    and getattr(first_choice, "finish_reason", None) == "length"
+                    and not _complete_json_object(content)
+                ):
+                    length_retried = True
+                    old_budget = int(kwargs["max_tokens"])
+                    kwargs["max_tokens"] = min(16384, old_budget * 2)
+                    logger.warning(
+                        "Incomplete JSON on %s, retrying max_tokens=%d -> %d, content_len=%d",
+                        operation, old_budget, kwargs["max_tokens"], len(content),
+                    )
+                    continue
+                return content
 
+    async def _record_usage(
+        self, resp: Any, operation: str, slot: str, model: str, item_id: str | None,
+    ) -> None:
         if self.usage_service is not None:
             usage = getattr(resp, "usage", None)
             p_tok = _usage_int(usage, "prompt_tokens")
@@ -826,17 +906,13 @@ class LLMService:
             await self.usage_service.record(
                 operation=operation,
                 slot=slot,
-                model=llm_cfg["model"],
+                model=model,
                 prompt_tokens=p_tok,
                 completion_tokens=c_tok,
                 total_tokens=t_tok,
                 item_id=item_id,
                 **({"cached_tokens": min(p_tok, cached)} if cached else {}),
             )
-
-        if not getattr(resp, "choices", None):
-            return ""
-        return (resp.choices[0].message.content or "").strip()
 
     async def _item_completion(
         self, parsed: ParsedContent, prompt: ItemPrompt, operation: str, item_id: str | None,
@@ -949,6 +1025,7 @@ class LLMService:
         user_note: str | None = None,
         item_id: str | None = None,
         audit_mode: str | None = None,
+        include_gallery: bool = False,
     ) -> QualityAuditOutput:
         if audit_mode is not None and audit_mode not in get_args(AuditMode):
             raise ValueError("未知的鉴真模式")
@@ -978,7 +1055,7 @@ class LLMService:
             )
 
         cfg = await self.settings_service.get_llm_config()
-        images = parsed.all_images() if parsed.source_type == SourceType.IMAGE else []
+        images = parsed.all_images() if parsed.source_type == SourceType.IMAGE or include_gallery else []
         if not (cfg.get("vision") or {}).get("api_key"):
             images = []
         slot = "vision" if images or not (cfg.get("text") or {}).get("api_key") else "text"
@@ -1208,7 +1285,7 @@ class LLMService:
                     operation="item_chat",
                     item_id=item_id,
                 )
-                return reply or "（模型未返回内容）", True
+                return _chat_answer(reply), True
             except Exception as exc:
                 if self._is_vision_rejected_error(exc):
                     logger.warning("Vision chat rejected images (%s), using text", type(exc).__name__)
@@ -1223,7 +1300,7 @@ class LLMService:
             operation="item_chat",
             item_id=item_id,
         )
-        return reply or "（模型未返回内容）", False
+        return _chat_answer(reply), False
 
     async def chat_with_kb(
         self,
@@ -1283,7 +1360,7 @@ class LLMService:
             temperature=0.3,
             operation="kb_chat",
         )
-        return reply or "（模型未返回内容）"
+        return _chat_answer(reply)
 
     async def generate_dossier(
         self,

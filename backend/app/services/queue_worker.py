@@ -35,6 +35,29 @@ _AUDIT_TIMEOUT_SEC = 75.0
 _AuditBaseline = tuple[str, str | None, bool]  # updated_at, quality_level, quality_override
 
 
+def _saved_summary(raw: str | None) -> SummaryOutput | None:
+    if not raw:
+        return None
+    try:
+        return SummaryOutput.model_validate_json(raw)
+    except ValueError:
+        return None
+
+
+def _unusable_fallback(summary: SummaryOutput, source_title: str) -> bool:
+    title = source_title.strip()
+    placeholders = {"", summary.title.strip(), title, title[:120], "（模型未返回内容）"}
+
+    def meaningful(text: str) -> bool:
+        text = text.strip().lstrip("# ").strip()
+        return text not in placeholders and not text.startswith(("{", "[{", "```json"))
+
+    return not (
+        meaningful(summary.tldr)
+        or any(block.type != "markdown_fallback" or meaningful(block.markdown) for block in summary.blocks)
+    )
+
+
 @dataclass
 class QueueJob:
     item_id: str
@@ -315,70 +338,106 @@ class QueueWorker:
                 out.add(g)
         return out
 
+    async def _cached_content(
+        self, row: Any, meta: dict[str, Any], max_article_images: int,
+    ) -> ParsedContent:
+        image_b64 = None
+        if row["source_type"] == "image" and row["media_path"]:
+            loaded = await asyncio.to_thread(
+                _load_primary_image_b64_sync, self.settings.media_path, row["media_path"]
+            )
+            if loaded is not None:
+                image_b64 = loaded[0]
+        gallery = meta.get("gallery")
+        images = []
+        if gallery:
+            images = await asyncio.to_thread(
+                load_gallery_attachments, gallery, media_root=self.settings.media_path, max_images=max_article_images,
+            )
+        reason = row["degraded_reason"]
+        return ParsedContent(
+            source_type=row["source_type"] or "text",
+            title=row["parsed_title"] or "未命名情报",
+            content=row["parsed_content"] or row["raw_text"] or "",
+            meta=meta,
+            media_path=row["media_path"],
+            thumb_path=row["thumb_path"],
+            degraded_reason=None if reason == "llm_json_fallback" else reason,
+            image_base64=image_b64,
+            images=images,
+        )
+
     async def _process_audit_only(self, job: QueueJob) -> None:
-        """Run Stage-2 quality & risk audit only on an already-parsed item (used by re-audit & historical backfill)."""
+        """Report a single terminal event, after the audit transaction has finished."""
+        try:
+            audit = await self._run_audit_only(job)
+        except Exception as exc:
+            logger.warning("Stage-2 audit-only failed for item %s: %s", job.item_id, type(exc).__name__)
+            result = {"ok": False, "status": "failed", "detail": "重新鉴真失败，请稍后重试"}
+        else:
+            if audit is None:
+                result = {"ok": False, "status": "skipped", "detail": "保留现有人工或视觉评级"}
+            else:
+                result = {
+                    "ok": True, "status": "ok",
+                    "quality_level": audit.quality_level, "signal_score": audit.signal_score,
+                }
+        if self.event_bus is not None:
+            self.event_bus.publish("item_audited", {"item_id": job.item_id, **result})
+
+    async def _run_audit_only(self, job: QueueJob) -> QualityAuditOutput | None:
         async with self.db.connect() as conn:
             cur = await conn.execute("SELECT * FROM items WHERE id = ?", (job.item_id,))
             row = await cur.fetchone()
             if not row:
-                return
+                raise LookupError("Item no longer exists")
             if not job.force_audit and row["quality_override"]:
-                return
+                return None
             baseline = job.audit_baseline or (row["updated_at"], row["quality_level"], bool(row["quality_override"]))
 
-        extra_meta = json.loads(row["parsed_meta_json"] or "{}")
-        llm_meta = dict(extra_meta) if isinstance(extra_meta, dict) else {}
+        llm_meta = _parse_json_dict(row["parsed_meta_json"])
         llm_meta.setdefault("user_note", row["user_note"] or "")
         llm_meta.setdefault("connector", row["connector"] or "")
         if row["canonical_url"]:
             llm_meta.setdefault("canonical_url", row["canonical_url"])
         if row["raw_url"]:
             llm_meta.setdefault("raw_url", row["raw_url"])
-        summary_obj: SummaryOutput | None = None
-        if row["summary_blocks_json"]:
-            try:
-                summary_obj = SummaryOutput.model_validate_json(row["summary_blocks_json"])
-            except Exception:
-                summary_obj = None
+        parsed = await self._cached_content(row, llm_meta, await self.settings_service.get_max_article_images())
+        missing_image = parsed.source_type == "image" and parsed.image_base64 is None
+        if missing_image and _parse_json_dict(row["quality_audit_json"]).get("evidence_scope") == "visual":
+            return None
 
-        parsed = ParsedContent(
-            source_type=row["source_type"] or "text",
-            title=row["parsed_title"] or "未命名情报",
-            content=row["parsed_content"] or row["raw_text"] or "",
-            meta=llm_meta,
-            media_path=row["media_path"],
-            thumb_path=row["thumb_path"],
+        audit = await asyncio.wait_for(
+            _call_with_optional_kwargs(
+                self.llm_service.audit_item_quality,
+                parsed,
+                _saved_summary(row["summary_blocks_json"]),
+                include_gallery=True,
+                raw_url=row["raw_url"],
+                user_note=row["user_note"],
+                item_id=job.item_id,
+            ),
+            timeout=_AUDIT_TIMEOUT_SEC,
         )
-        try:
-            audit = await asyncio.wait_for(
-                _call_with_optional_kwargs(
-                    self.llm_service.audit_item_quality,
-                    parsed,
-                    summary_obj,
-                    raw_url=row["raw_url"],
-                    user_note=row["user_note"],
-                    item_id=job.item_id,
-                ),
-                timeout=_AUDIT_TIMEOUT_SEC,
-            )
-        except Exception as exc:
-            logger.warning("Stage-2 audit-only failed for item %s: %s", job.item_id, type(exc).__name__)
-            return
 
         now = utc_now_iso()
         async with self.db.connect() as conn:
             await conn.execute("BEGIN IMMEDIATE")
             fresh_cur = await conn.execute(
-                "SELECT quality_level, quality_override, updated_at FROM items WHERE id = ?", (job.item_id,)
+                "SELECT quality_level, quality_override, updated_at, quality_audit_json FROM items WHERE id = ?",
+                (job.item_id,),
             )
             fresh = await fresh_cur.fetchone()
             if not fresh:
                 await conn.rollback()
-                return
+                raise LookupError("Item no longer exists")
             current = (fresh["updated_at"], fresh["quality_level"], bool(fresh["quality_override"]))
-            if fresh["quality_override"] and (not job.force_audit or current != baseline):
+            if (
+                (fresh["quality_override"] and (not job.force_audit or current != baseline))
+                or (missing_image and _parse_json_dict(fresh["quality_audit_json"]).get("evidence_scope") == "visual")
+            ):
                 await conn.rollback()
-                return
+                return None
             await conn.execute(
                 """
                 UPDATE items
@@ -401,6 +460,7 @@ class QueueWorker:
                 )
             await conn.commit()
             self.db.bump_version()
+        return audit
 
     async def process_item(self, job: QueueJob) -> None:
         if job.audit_only:
@@ -504,37 +564,14 @@ class QueueWorker:
                 extra_meta.pop("last_reparse_error", None)
 
         if not did_reparse or preserve_history:
-            # Re-summarize using cached parsed_content (and reload screenshot / gallery images)
-            image_b64 = None
-            if source_type == "image" and row["media_path"]:
-                loaded_img = await asyncio.to_thread(
-                    _load_primary_image_b64_sync, self.settings.media_path, row["media_path"]
-                )
-                if loaded_img is not None:
-                    image_b64 = loaded_img[0]
-
-            gallery_attachments = await asyncio.to_thread(
-                load_gallery_attachments,
-                extra_meta.get("gallery"),
-                media_root=self.settings.media_path,
-                max_images=max_article_images,
-            )
-            prev_degraded = row["degraded_reason"]
-            if prev_degraded == "llm_json_fallback":
-                prev_degraded = None
-
-            parsed = ParsedContent(
-                source_type=source_type,
-                title=row["parsed_title"] or "未命名情报",
-                content=row["parsed_content"] or row["raw_text"] or "",
-                meta=extra_meta,
-                media_path=row["media_path"],
-                thumb_path=row["thumb_path"],
-                degraded_reason=prev_degraded,
-                image_base64=image_b64,
-                images=gallery_attachments,
-            )
+            parsed = await self._cached_content(row, extra_meta, max_article_images)
             degraded_reason = parsed.degraded_reason
+
+        recovered_from_degraded = bool(
+            did_reparse and not preserve_history and not degraded_reason
+            and (row["degraded_reason"] or len(old_content) < 120)
+            and len((parsed.content or "").strip()) >= 120
+        )
 
         # Step 2: Only an active job may transfer ownership of its new files to the row.
         merged_meta = {**extra_meta, **(parsed.meta or {})}
@@ -619,6 +656,15 @@ class QueueWorker:
         # prior summaries and media requiring recognition distinct from this path.
         audit: QualityAuditOutput | None = None
         local_only = False
+        previous = _saved_summary(row["summary_blocks_json"])
+        replaced_placeholder = (
+            did_reparse and not preserve_history and not degraded_reason
+            and (row["degraded_reason"] or not old_content) and bool((parsed.content or "").strip())
+        )
+        had_good_summary = bool(
+            previous and row["degraded_reason"] != "llm_json_fallback" and not replaced_placeholder
+            and (previous.tldr.strip() or any(b.type != "markdown_fallback" for b in previous.blocks))
+        )
         self._emit_stage(job.item_id, "summarizing", "整理收藏")
         try:
             summary, used_fallback = await _call_with_optional_kwargs(
@@ -639,6 +685,21 @@ class QueueWorker:
                 blocks=[NoteHighlightBlock(title="原文摘录", content=text[:1200])],
             )
         else:
+            if had_good_summary and used_fallback and _unusable_fallback(summary, parsed.title):
+                # Only finalize this attempt. A new pending retry owns its own status.
+                now = utc_now_iso()
+                async with self.db.connect() as conn:
+                    cur = await conn.execute(
+                        """UPDATE items SET status = ?, completed_at = ?, updated_at = ?
+                           WHERE id = ? AND status = ?""",
+                        (ItemStatus.DEGRADED if degraded_reason else ItemStatus.COMPLETED,
+                         now, now, job.item_id, ItemStatus.PROCESSING),
+                    )
+                    await conn.commit()
+                if cur.rowcount:
+                    self.db.bump_version()
+                    self._emit_stage(job.item_id, "failed", "重新总结失败，已保留原摘要")
+                return
             if used_fallback and not degraded_reason:
                 degraded_reason = "llm_json_fallback"
             self._emit_stage(job.item_id, "auditing", "核对内容与风险")
@@ -710,13 +771,19 @@ class QueueWorker:
                 summary_json, segments = await prepare_fts(*final_values)
             title_seg, summary_seg, tags_seg = segments
 
-            if audit is not None and not fresh_row["quality_override"]:
-                eff_quality_level = audit.quality_level
-                eff_signal_score = audit.signal_score
-            else:
+            if fresh_row["quality_override"] or (audit is None and not recovered_from_degraded):
                 eff_quality_level = fresh_row["quality_level"]
                 eff_signal_score = fresh_row["signal_score"]
-            eff_audit_json = audit.model_dump_json() if audit else fresh_row["quality_audit_json"]
+                eff_audit_json = fresh_row["quality_audit_json"]
+            elif audit is not None:
+                eff_quality_level = audit.quality_level
+                eff_signal_score = audit.signal_score
+                eff_audit_json = audit.model_dump_json()
+            else:
+                # The previous verdict covered a missing or degraded body.
+                eff_quality_level = None
+                eff_signal_score = None
+                eff_audit_json = None
 
             now = utc_now_iso()
             await conn.execute(

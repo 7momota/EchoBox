@@ -620,9 +620,9 @@ class RadarService:
         now = utc_now_iso()
         async with self.db.connect() as conn:
             await conn.execute(
-                """UPDATE radar_feeds SET last_checked_at = ?, last_status = 'error', last_error = ?,
+                """UPDATE radar_feeds SET last_checked_at = ?, last_status = ?, last_error = ?,
                        total_ingested = total_ingested + ?, updated_at = ? WHERE id = ?""",
-                (now, error_message[:500], ingested, now, feed_id))
+                (now, "partial" if ingested > 0 else "error", error_message[:500], ingested, now, feed_id))
             await conn.commit()
 
     async def poll_feed(self, feed_id: str, force: bool = False) -> RadarPollResult:
@@ -650,19 +650,19 @@ class RadarService:
             message = "" if resp.status_code in (200, 304) else f"订阅源请求失败 (HTTP {resp.status_code})"
         if message:
             await self._record_poll_error(feed_id, message)
-            return RadarPollResult(feed_id=feed_id, feed_name=feed_name, ok=False, error=message)
+            return RadarPollResult(feed_id=feed_id, feed_name=feed_name, ok=False, status="error", error=message)
 
         if resp.status_code == 304:
             await self._finish_feed(feed_id, resp.headers.get("etag") or etag,
                                     resp.headers.get("last-modified") or modified)
-            return RadarPollResult(feed_id=feed_id, feed_name=feed_name, ok=True, not_modified=True)
+            return RadarPollResult(feed_id=feed_id, feed_name=feed_name, ok=True, status="ok", not_modified=True)
 
         entries, parse_ok = await asyncio.to_thread(
             _parse_feed_xml_checked, resp.content, base_url=resp.url or row["feed_url"])
         if not parse_ok:
             message = "订阅源 XML 解析失败"
             await self._record_poll_error(feed_id, message)
-            return RadarPollResult(feed_id=feed_id, feed_name=feed_name, ok=False, error=message)
+            return RadarPollResult(feed_id=feed_id, feed_name=feed_name, ok=False, status="error", error=message)
         include = _split_keywords(row["keyword_include"])
         exclude = _split_keywords(row["keyword_exclude"])
         prepared = []
@@ -710,6 +710,7 @@ class RadarService:
             await self._finish_feed(feed_id, etag, modified, ingested)
         result = RadarPollResult(
             feed_id=feed_id, feed_name=feed_name, ok=not failed, error=error, fetched_entries=len(entries),
+            status="ok" if not failed else "partial" if ingested > 0 else "error",
             matched_entries=len(prepared), ingested_count=ingested, skipped_duplicates=skipped + duplicates,
             not_modified=False,
         )
@@ -736,6 +737,7 @@ class RadarService:
                         feed_id=feed_id,
                         feed_name=feed_name,
                         ok=False,
+                        status="error",
                         error=(str(exc).strip() or exc.__class__.__name__)[:500],
                     )
 
@@ -873,7 +875,7 @@ class RadarService:
                 (finish, status, error, json.dumps(merged, ensure_ascii=False), ingested, finish, query_id))
             await conn.commit()
         result = RadarQueryProbeResult(
-            query_id=query_id, query_name=query.name, ok=status != "error",
+            query_id=query_id, query_name=query.name, ok=status != "error", status=status,
             total_fetched=sum(s.fetched for s in stats_list), total_ingested=ingested,
             skipped_duplicates=sum(s.skipped_duplicates for s in stats_list), platforms=stats_list, error=error,
         )
@@ -899,6 +901,7 @@ class RadarService:
                         query_id=r["id"],
                         query_name=r["name"],
                         ok=False,
+                        status="error",
                         error=(str(exc).strip() or exc.__class__.__name__)[:500],
                     )
                 )

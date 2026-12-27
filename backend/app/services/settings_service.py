@@ -378,8 +378,8 @@ class SettingsService:
         if target in ("llm_text", "llm_vision"):
             slot = "text" if target == "llm_text" else "vision"
             cfg = (await self.get_llm_config())[slot]
-            if not cfg.get("api_key"):
-                return TestConnectionResponse(ok=False, target=target, message="未配置 API Key")
+            if not (cfg.get("api_key") or "").strip():
+                return TestConnectionResponse(ok=False, target=target, status="unconfigured", message="未配置 API Key")
             try:
                 from openai import AsyncOpenAI
                 from openai.types.chat import ChatCompletionMessageParam
@@ -417,12 +417,16 @@ class SettingsService:
                 reply = (resp.choices[0].message.content or "").strip() if resp.choices else ""
                 return TestConnectionResponse(
                     ok=True,
+                    status="valid",
                     target=target,
                     message=f"连接成功（模型 {cfg['model']} 返回: {_sanitize_error_detail(reply)[:40]}）",
                 )
             except Exception as exc:
-                return TestConnectionResponse(ok=False, target=target,
-                                              message=f"调用失败: {_sanitize_error_detail(exc)}")
+                return TestConnectionResponse(
+                    ok=False, target=target,
+                    status="invalid" if getattr(exc, "status_code", None) in (401, 403) else "unknown",
+                    message=f"调用失败: {_sanitize_error_detail(exc)}",
+                )
 
         if target.startswith("cookie_"):
             platform = target.removeprefix("cookie_")
@@ -435,9 +439,11 @@ class SettingsService:
             base_url = (asr.get("base_url") or "").strip().rstrip("/")
             model = (asr.get("model") or "FunAudioLLM/SenseVoiceSmall").strip()
             if not api_key:
-                return TestConnectionResponse(ok=False, target=target, message="尚未配置语音转写 ASR API Key")
+                return TestConnectionResponse(
+                    ok=False, target=target, status="unconfigured", message="尚未配置语音转写 ASR API Key"
+                )
             if not base_url or not base_url.startswith(("http://", "https://")):
-                return TestConnectionResponse(ok=False, target=target,
+                return TestConnectionResponse(ok=False, target=target, status="invalid",
                                               message="ASR Base URL 格式无效（需以 http:// 或 https:// 开头）")
 
             # Build a tiny valid 0.3s 16kHz 16-bit mono silent WAV in memory to test auth + endpoint + model
@@ -489,6 +495,7 @@ class SettingsService:
                     if resp.status_code == 200:
                         return TestConnectionResponse(
                             ok=True,
+                            status="valid",
                             target=target,
                             message=f"ASR 真实鉴权与模型探测通过（{model}）",
                         )
@@ -497,6 +504,7 @@ class SettingsService:
                         detail = f"（{err_msg}）" if err_msg else ""
                         return TestConnectionResponse(
                             ok=False,
+                            status="invalid",
                             target=target,
                             message=f"ASR 鉴权失败 (HTTP {resp.status_code})：API Key 无效或已过期{detail}",
                         )
@@ -514,8 +522,14 @@ class SettingsService:
                         if m_resp.status_code == 200:
                             return TestConnectionResponse(
                                 ok=True,
+                                status="valid",
                                 target=target,
                                 message=f"ASR 鉴权通过（{model}）",
+                            )
+                        if m_resp.status_code in (401, 403):
+                            return TestConnectionResponse(
+                                ok=False, target=target, status="invalid",
+                                message=f"ASR 鉴权失败 (HTTP {m_resp.status_code})",
                             )
                     return TestConnectionResponse(
                         ok=False,

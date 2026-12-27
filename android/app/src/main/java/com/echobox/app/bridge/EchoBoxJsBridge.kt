@@ -100,9 +100,12 @@ class EchoBoxJsBridge(
     }
 
     @JavascriptInterface
-    fun startVoiceRecord() {
+    fun startVoiceRecord() = startVoiceRecordWithContext("", "")
+
+    @JavascriptInterface
+    fun startVoiceRecordWithContext(userNote: String, collectionId: String) {
         if (!activity.canUseNativeBridge()) return
-        activity.runOnUiThread { activity.startNativeVoiceRecording() }
+        activity.runOnUiThread { activity.startNativeVoiceRecording(userNote, collectionId) }
     }
 
     @JavascriptInterface
@@ -166,6 +169,11 @@ class EchoBoxJsBridge(
                 id = UUID.randomUUID().toString(),
                 kind = "text",
                 rawText = j.optString("raw_text", ""),
+                externalMsgId = j.optString("external_msg_id", "").trim(),
+                forceDuplicate = j.optBoolean("force_duplicate", false),
+                appendNoteOnDuplicate = if (j.has("append_note_on_duplicate") && !j.isNull("append_note_on_duplicate")) {
+                    j.optBoolean("append_note_on_duplicate")
+                } else null,
                 userNote = j.optString("user_note", ""),
                 collectionId = j.optString("collection_id", ""),
                 localFilePath = "",

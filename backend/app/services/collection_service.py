@@ -20,6 +20,7 @@ from app.core.db import Database
 from app.models.domain import new_id, utc_now_iso
 from app.models.schemas import (
     ApplyCollectionSuggestionRequest,
+    AutoRuleActions,
     CollectionCreateRequest,
     CollectionResponse,
     CollectionSuggestion,
@@ -373,7 +374,31 @@ class CollectionService:
             return cur.rowcount > 0
 
     async def delete_collection(self, collection_id: str) -> bool:
-        return await self._delete("DELETE FROM collections WHERE id = ?", (collection_id,))
+        async with self.db.connect() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
+            cur = await conn.execute("DELETE FROM collections WHERE id = ?", (collection_id,))
+            if not cur.rowcount:
+                await conn.rollback()
+                return False
+            rules = await conn.execute_fetchall(
+                """SELECT id, actions_json, is_enabled FROM auto_rules
+                   WHERE CASE WHEN json_valid(actions_json)
+                              THEN json_extract(actions_json, '$.add_collection_id') END = ?""",
+                (collection_id,),
+            )
+            now = utc_now_iso()
+            for rule in rules:
+                actions = json.loads(rule["actions_json"])
+                actions["add_collection_id"] = None
+                has_action = AutoRuleActions.model_validate(actions).has_non_collection_action()
+                enabled = rule["is_enabled"] if has_action else 0
+                await conn.execute(
+                    "UPDATE auto_rules SET actions_json = ?, is_enabled = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(actions, ensure_ascii=False), enabled, now, rule["id"]),
+                )
+            await conn.commit()
+        self.db.bump_version()
+        return True
 
     async def add_item(self, collection_id: str, item_id: str) -> bool:
         now = utc_now_iso()

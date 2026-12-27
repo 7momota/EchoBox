@@ -928,8 +928,7 @@ class IntelligenceService:
             ]
         ).lower()
 
-        matched_names: list[str] = []
-        matched_rule_ids: list[str] = []
+        candidates: list[AutoRuleResponse] = []
         tags_to_add: list[str] = []
         new_starred: bool | None = None
         new_archived: bool | None = None
@@ -954,8 +953,7 @@ class IntelligenceService:
                 if kws and not any(k in haystack for k in kws):
                     continue
 
-            matched_names.append(rule.name)
-            matched_rule_ids.append(rule.id)
+            candidates.append(rule)
             a = rule.actions
             if a.add_collection_id:
                 collections_to_add.append(a.add_collection_id.strip())
@@ -970,7 +968,7 @@ class IntelligenceService:
             if a.push_wecom:
                 wecom_alerts.append(rule.name)
 
-        if not matched_names:
+        if not candidates:
             return []
 
         merged_tags = [*existing_tags, *tags_to_add][:16] if tags_to_add else existing_tags
@@ -985,11 +983,27 @@ class IntelligenceService:
 
         async with self.db.connect() as conn:
             await conn.execute("BEGIN IMMEDIATE")
-            if matched_rule_ids:
-                await conn.executemany(
-                    "UPDATE auto_rules SET hit_count = hit_count + 1, last_hit_at = ? WHERE id = ?",
-                    [(now, rid) for rid in matched_rule_ids],
+            # Cached rules may still refer to a collection deleted since evaluation began.
+            valid_cids = set()
+            if collections_to_add:
+                rows = await conn.execute_fetchall(
+                    "SELECT id FROM collections WHERE id IN (SELECT value FROM json_each(?))",
+                    (json.dumps(collections_to_add),),
                 )
+                valid_cids = {row["id"] for row in rows}
+            matched = [
+                rule for rule in candidates
+                if (rule.actions.add_collection_id or "").strip() in valid_cids
+                or rule.actions.has_non_collection_action()
+            ]
+            if not matched:
+                await conn.rollback()
+                return []
+            matched_names = [rule.name for rule in matched]
+            await conn.executemany(
+                "UPDATE auto_rules SET hit_count = hit_count + 1, last_hit_at = ? WHERE id = ?",
+                [(now, rule.id) for rule in matched],
+            )
 
             set_parts: list[str] = []
             set_params: list[Any] = []
@@ -1008,21 +1022,16 @@ class IntelligenceService:
                 set_params.append(item_id)
                 await conn.execute(f"UPDATE items SET {', '.join(set_parts)} WHERE id = ?", set_params)
 
-            if collections_to_add:
-                uniq_cids = list(dict.fromkeys(collections_to_add))
-                ph = ",".join("?" for _ in uniq_cids)
-                ccur = await conn.execute(f"SELECT id FROM collections WHERE id IN ({ph})", uniq_cids)
-                valid_cids = [r["id"] for r in await ccur.fetchall()]
-                if valid_cids:
-                    await conn.executemany(
-                        "INSERT OR IGNORE INTO collection_items (collection_id, item_id, added_at) "
-                        "VALUES (?, ?, ?)",
-                        [(cid, item_id, now) for cid in valid_cids],
-                    )
-                    await conn.executemany(
-                        "UPDATE collections SET updated_at = ? WHERE id = ?",
-                        [(now, cid) for cid in valid_cids],
-                    )
+            if valid_cids:
+                await conn.executemany(
+                    "INSERT OR IGNORE INTO collection_items (collection_id, item_id, added_at) "
+                    "VALUES (?, ?, ?)",
+                    [(cid, item_id, now) for cid in valid_cids],
+                )
+                await conn.executemany(
+                    "UPDATE collections SET updated_at = ? WHERE id = ?",
+                    [(now, cid) for cid in valid_cids],
+                )
 
             if fts_segments is not None:
                 await self.db.write_item_fts(

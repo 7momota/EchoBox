@@ -30,7 +30,7 @@ import java.net.URI
 
 class CookieLoginActivity : AppCompatActivity() {
 
-    private data class PlatformSpec(
+    internal data class PlatformSpec(
         val title: String,
         val startUrl: String,
         val cookieDomains: List<String>,
@@ -244,21 +244,7 @@ class CookieLoginActivity : AppCompatActivity() {
                 missingAuthMsg = "尚未检测到小红书登录 Cookie（web_session / a1），请先完成账号登录",
                 verifyAfterSync = true,
             )
-            "zhihu" -> PlatformSpec(
-                title = "📘 登录知乎同步 Cookie",
-                startUrl = "https://www.zhihu.com/signin",
-                allowedNavHostSuffixes = setOf("zhihu.com", "zhimg.com", "geetest.com"),
-                cookieDomains = listOf(
-                    "https://www.zhihu.com/",
-                    "https://zhuanlan.zhihu.com/",
-                    "https://zhihu.com/",
-                ),
-                userAgent = MOBILE_CHROME_UA,
-                requiredAnyKeys = setOf("z_c0"),
-                hint = "完成知乎登录后点击下方按钮一键同步到云端",
-                missingAuthMsg = "尚未检测到知乎登录 Cookie（z_c0），请先完成账号登录",
-                verifyAfterSync = false,
-            )
+            "zhihu" -> zhihuSpec()
             else -> PlatformSpec(
                 title = "📺 登录 B站同步 Cookie",
                 startUrl = "https://passport.bilibili.com/h5-app/passport/login",
@@ -404,6 +390,22 @@ class CookieLoginActivity : AppCompatActivity() {
     }
 
     internal companion object {
+        fun zhihuSpec() = PlatformSpec(
+            title = "📘 登录知乎同步 Cookie",
+            startUrl = "https://www.zhihu.com/signin",
+            allowedNavHostSuffixes = setOf("zhihu.com", "zhimg.com", "geetest.com"),
+            cookieDomains = listOf(
+                "https://www.zhihu.com/",
+                "https://zhuanlan.zhihu.com/",
+                "https://zhihu.com/",
+            ),
+            userAgent = MOBILE_CHROME_UA,
+            requiredAnyKeys = setOf("z_c0"),
+            hint = "完成知乎登录后点击下方按钮同步，将自动检测知乎登录态是否有效",
+            missingAuthMsg = "尚未检测到知乎登录 Cookie（z_c0），请先完成账号登录",
+            verifyAfterSync = true,
+        )
+
         fun isAllowedHost(url: String?, suffixes: Set<String>): Boolean {
             val uri = runCatching { URI(url ?: return false) }.getOrNull() ?: return false
             if (!"https".equals(uri.scheme, ignoreCase = true) || uri.rawUserInfo != null) return false

@@ -571,7 +571,7 @@ class HeyboxParser(BaseParser):
                         html_txt,
                         url,
                     )
-                    if len(body) >= 80 and not hit_captcha:
+                    if parsed_imgs and not hit_captcha:
                         image_candidates = parsed_imgs
             except Exception as exc:
                 logger.warning("HeyBox fast fetch error: %s", type(exc).__name__)
@@ -581,6 +581,7 @@ class HeyboxParser(BaseParser):
             _pw_manager.idle_timeout_sec = ctx.settings.playwright_idle_timeout_sec
             rendered = await _pw_manager.fetch_heybox_page(url, cookie_header=cookie_header)
             if rendered is not None:
+                rendered_images: list[ArticleImageCandidate] = []
                 if rendered.tree_json:
                     (
                         j_title,
@@ -601,7 +602,7 @@ class HeyboxParser(BaseParser):
                         body = j_body or body
                         comments = j_comments or comments
                         author = j_author or author
-                        image_candidates = j_images or image_candidates
+                        rendered_images = j_images
                         hit_captcha = False
                 elif rendered.collection_detail_json or rendered.collection_links_json:
                     c_title, c_body, c_author, c_images = await asyncio.to_thread(
@@ -612,11 +613,11 @@ class HeyboxParser(BaseParser):
                     title = c_title or title or rendered.page_title
                     body = c_body or body
                     author = c_author or author
-                    image_candidates = c_images or image_candidates
+                    rendered_images = c_images
                     hit_captcha = False
 
                 # DOM backup if tree_json/collection_json didn't yield body/images and wasn't explicitly failed/captcha
-                if len(body) < 40 and not image_candidates and not degraded_reason:
+                if len(body) < 40 and not rendered_images and not degraded_reason:
                     pw_title, pw_body, pw_comments, pw_captcha, dom_images = await asyncio.to_thread(
                         _parse_heybox_html_with_images,
                         rendered.html,
@@ -624,12 +625,15 @@ class HeyboxParser(BaseParser):
                     )
                     dom_text = _clean_dom_inner_text(rendered.inner_text)
                     best_body = pw_body if len(pw_body) >= len(dom_text) else dom_text
-                    if len(best_body) > len(body) or dom_images:
+                    if not pw_captcha and (len(best_body) > len(body) or dom_images):
                         title = pw_title or rendered.page_title or title
                         body = best_body or body
                         comments = pw_comments or comments
-                        image_candidates = dom_images or image_candidates
-                        hit_captcha = pw_captcha
+                        rendered_images = dom_images
+                        hit_captcha = False
+                    elif pw_captcha and not image_candidates:
+                        hit_captcha = True
+                image_candidates = rendered_images or image_candidates
 
         # Step 3: Download & compress article images locally (NEVER send heybox_cookie to image CDNs!)
         stored_images = []

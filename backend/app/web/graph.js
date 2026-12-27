@@ -1221,6 +1221,18 @@
       });
     }
 
+    function radarStatus(result) {
+      if (result.status === 'partial') return 'partial';
+      return result.status === 'error' || result.ok === false ? 'error' :
+        (result.ok || result.status === 'ok' ? 'ok' : 'error');
+    }
+
+    function radarCounts(list) {
+      const counts = { ok: 0, partial: 0, error: 0 };
+      for (const result of list) counts[radarStatus(result)]++;
+      return `成功 ${counts.ok}，部分成功 ${counts.partial}，失败 ${counts.error}`;
+    }
+
     async function probeRadarQuery(id, btnEl = null) {
       if (btnEl) { btnEl.disabled = true; btnEl.textContent = '探测中...'; }
       showToast('🔥 正在跨平台探测最新消息...');
@@ -1228,9 +1240,11 @@
         await apiAction(
           `/api/v1/radar/queries/${encodeURIComponent(id)}/probe`,
           'POST',
-          res => res.ok
+          res => radarStatus(res) === 'partial'
+            ? '⚠️ 部分平台探测失败：' + (res.error || '请查看各平台状态提示')
+            : radarStatus(res) === 'ok'
             ? `✅ 探测完成：共抓取 ${Number(res.total_fetched || 0)} 条，新入库 ${Number(res.total_ingested || 0)} 条（去重 ${Number(res.skipped_duplicates || 0)}）`
-            : '⚠️ 探测部分受限：' + (res.error || '请查看各平台状态提示'),
+            : '❌ 探测失败：' + (res.error || '请查看各平台状态提示'),
           res => {
             if (Number(res?.total_ingested || 0) > 0 && typeof queueLiveRefresh === 'function') queueLiveRefresh();
             loadRadar();
@@ -1251,7 +1265,7 @@
           results => {
             const list = Array.isArray(results) ? results : [];
             const totalNew = list.reduce((acc, r) => acc + Number(r.total_ingested || 0), 0);
-            return `🔥 已探测 ${list.length} 个关键词任务，新捕获入库 ${totalNew} 条热讯`;
+            return `探测结果：${radarCounts(list)}，新捕获入库 ${totalNew} 条热讯`;
           },
           results => {
             if ((results || []).some(r => Number(r.total_ingested || 0) > 0) && typeof queueLiveRefresh === 'function') queueLiveRefresh();
@@ -1329,7 +1343,9 @@
       await apiAction(
         `/api/v1/radar/feeds/${encodeURIComponent(id)}/poll?force=true`,
         'POST',
-        res => res.ok
+        res => radarStatus(res) === 'partial'
+          ? '⚠️ 巡检部分成功：' + (res.error || '请查看订阅源状态')
+          : radarStatus(res) === 'ok'
           ? `✅ 巡检完成：抓取 ${res.fetched_entries} 条，命中入库 ${res.ingested_count} 条（去重 ${res.skipped_duplicates}）`
           : '❌ 巡检异常：' + (res.error || '未知错误'),
         () => loadRadar()
@@ -1345,7 +1361,7 @@
           'POST',
           results => {
             const totalNew = (results || []).reduce((acc, r) => acc + Number(r.ingested_count || 0), 0);
-            return `✅ 已巡检 ${(results || []).length} 个订阅源，新捕获入库 ${totalNew} 条情报`;
+            return `巡检结果：${radarCounts(results || [])}，新捕获入库 ${totalNew} 条情报`;
           },
           () => loadRadar()
         );

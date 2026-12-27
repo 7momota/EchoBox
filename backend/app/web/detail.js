@@ -691,7 +691,7 @@
       displayedLens = lens;
       displayedSummary = summary;
       content.innerHTML = html + (sb.blocks || []).map(block =>
-        renderBlockHtml(block, d.parsed_meta?.bvid || '', d.parsed_meta?.youtube_id || '')).join('');
+        renderBlockHtml(block, d.parsed_meta?.bvid || '', d.parsed_meta?.youtube_id || '', d.parsed_meta?.page)).join('');
       if (!reduceMotion.matches) content.animate?.([{opacity:0.7}, {opacity:1}], {duration:130});
     }
 
@@ -714,6 +714,9 @@
         state.aiResults.set(key, value);
         if (state.aiResults.size > 64) state.aiResults.delete(state.aiResults.keys().next().value);
         return value;
+      }).catch(error => {
+        if (epoch !== sessionEpoch || state.aiPending.get(key) !== request) return null;
+        throw error;
       }).finally(() => {
         if (state.aiPending.get(key) === request) state.aiPending.delete(key);
       });
@@ -1453,6 +1456,7 @@
       signatures.delete('KbChat');
       const epoch = sessionEpoch;
       state.kbChatSending = true;
+      document.getElementById('btnClearKb').disabled = true;
       const typedBefore = presetText === null ? text : null;
       if (input && presetText === null) input.value = '';
       if (input) input.disabled = true;
@@ -1490,6 +1494,7 @@
       } finally {
         if (epoch !== sessionEpoch) return;
         state.kbChatSending = false;
+        document.getElementById('btnClearKb').disabled = false;
         btn.disabled = false;
         btn.textContent = '提问知识库';
         if (input) input.disabled = false;
@@ -1498,6 +1503,7 @@
     }
 
     async function clearKbChat() {
+      if (state.kbChatSending) return showToast('正在生成回答，请稍候再清空');
       if (!confirm('确认清空全局知识库对话记录？')) return;
       try {
         await apiJson('/api/v1/kb/chat', 'DELETE');
@@ -1506,7 +1512,7 @@
       } catch (e) { showToast('❌ ' + e.message); }
     }
 
-    function renderBlockHtml(blk, fallbackBvid, fallbackYtId = '') {
+    function renderBlockHtml(blk, fallbackBvid, fallbackYtId = '', page = 1) {
       const title = esc(blk.title || '分块详情');
       if (blk.type === 'key_points') {
         const rows = (blk.items || []).map((pt, i) =>
@@ -1518,12 +1524,13 @@
         const bvid = blk.bvid || fallbackBvid;
         const ytId = blk.youtube_id || fallbackYtId;
         const rows = (blk.items || []).map(it => {
-          const tSec = Math.max(0, Number(it.time_sec || 0));
+          const tSec = safeInt(it.time_sec);
+          const part = Number.isSafeInteger(page) && page >= 2 ? 'p=' + safeInt(page) + '&' : '';
           const href = bvid
-            ? `https://www.bilibili.com/video/${encodeURIComponent(bvid)}?t=${tSec}`
+            ? `https://www.bilibili.com/video/${encodeURIComponent(bvid)}?${part}t=${tSec}`
             : (ytId ? `https://youtu.be/${encodeURIComponent(ytId)}?t=${tSec}` : '#');
           const chip = (bvid || ytId)
-            ? `<a class="tl-chip" href="${href}" target="_blank" rel="noopener noreferrer" title="点击空降该秒数">${esc(it.time_label || '00:00')} ↗</a>`
+            ? `<a class="tl-chip" href="${esc(href)}" target="_blank" rel="noopener noreferrer" title="点击空降该秒数">${esc(it.time_label || '00:00')} ↗</a>`
             : `<span class="tl-chip">${esc(it.time_label || '00:00')}</span>`;
           return `<div class="tl-row">${chip}<span>${esc(it.summary)}</span></div>`;
         }).join('');
@@ -1680,6 +1687,7 @@
       const epoch = sessionEpoch;
       try {
         await apiJson(`/api/v1/items/${encodeURIComponent(id)}/retry`, 'POST', { reparse });
+        if (epoch !== sessionEpoch) return;
         invalidateDetailCache(id);
         if (!reparse && state.currentDetailId === id && state.currentDetailObj) {
           state.currentDetailObj.status = 'pending';
@@ -1726,9 +1734,6 @@
         showToast('🗑️ 已删除');
         invalidateDetailCache(id);
         cancelAuditRefresh(id);
-        for (const cache of [state.aiResults, state.aiPending]) {
-          for (const key of cache.keys()) if (key.startsWith(id + ':')) cache.delete(key);
-        }
         tabSnapshots.delete('detail_' + id);
         if (state.currentDetailId === id) closeDetail();
         const pos = feedPosition(id);

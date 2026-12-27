@@ -115,6 +115,12 @@
 
     function clearSensitiveDom() {
       clearSelectedFile();
+      for (const id of ['kbSourceSelect', 'ruleSourceSelect', 'ruleQualitySelect']) {
+        document.getElementById(id).selectedIndex = 0;
+      }
+      for (const id of ['kbIncludeQuarantined', 'dossierIncludeQ', 'ruleActStar', 'ruleActArchive', 'ruleActWecom']) {
+        document.getElementById(id).checked = false;
+      }
       closeLightbox();
       hideDupPrompt();
       const image = document.getElementById('lightboxImg');
@@ -301,6 +307,7 @@
       document.getElementById('softUpdateBanner')?.classList.add('hidden');
       resetReadState();
       disposeVoiceRecorder();
+      discardPendingVoice();
       state._detailLightboxList = [];
       state.lightboxIdx = 0;
       state.liveUpdating = state.readSaving = state.detailPagingBusy = false;
@@ -315,7 +322,7 @@
       if (testAllBtn) { testAllBtn.disabled = false; testAllBtn.textContent = '一键检测全部'; }
       const ingestBtn = document.getElementById('btnSendIngest');
       if (ingestBtn) ingestBtn.disabled = false;
-      document.querySelectorAll('#kbInput, #tab-kb .chat-chip').forEach(el => { el.disabled = false; });
+      document.querySelectorAll('#btnClearKb, #kbInput, #tab-kb .chat-chip').forEach(el => { el.disabled = false; });
       state.aiLens = 'default';
       state.aiResults.clear();
       state.aiPending.clear();
@@ -365,6 +372,7 @@
       if (typeof closeFlashReview === 'function') closeFlashReview();
       state.batchMode = false;
       state.selectedBatchIds.clear();
+      state._lastBatchFilterKey = null;
       state.smartClusters = [];
       state.flashDeck = [];
       state.flashIdx = 0;
@@ -656,7 +664,16 @@
       }
     }
 
+    function invalidateAiResultsForItem(itemId) {
+      // Removing pending requests also revokes their permission to populate the cache.
+      for (const cache of [state.aiResults, state.aiPending]) {
+        if (!itemId) cache.clear();
+        else for (const key of cache.keys()) if (key.startsWith(itemId + ':')) cache.delete(key);
+      }
+    }
+
     function invalidateDetailCache(itemId) {
+      invalidateAiResultsForItem(itemId);
       if (itemId) {
         state.detailCache.delete(itemId);
         state.detailPrefetching.delete(itemId);
@@ -669,27 +686,32 @@
     // ==================== Automatic Soft Update (ui_hash Hot-Reload) ====================
     function isUserBusyForSoftReload() {
       if (Study.isOpen() || Inquiry.isOpen()) return true;
-      if (state.voiceRecording || state.itemChatSending || state.kbChatSending || state.selectedFile) return true;
+      if (state.voiceRecording || state.pendingVoice || state.itemChatSending || state.kbChatSending || state.selectedFile) return true;
       if (state.tab === 'settings') return true;
       if (document.getElementById('detailModal')?.classList.contains('open')) return true;
       if (document.getElementById('promptModal')?.classList.contains('open')) return true;
       if (document.getElementById('cmdPaletteModal')?.classList.contains('open')) return true;
       if (document.getElementById('lightboxModal')?.classList.contains('open')) return true;
-      const dirtyIds = ['ingestText', 'ingestNote', 'kbInput', 'newTodoTitle', 'dossierTopicInput', 'rqKeywordsInput', 'rqNameInput', 'rqExcludeInput', 'radarNameInput', 'radarUrlInput', 'ruleNameInput'];
-      for (const id of dirtyIds) {
-        if ((document.getElementById(id)?.value || '').trim()) return true;
+      if (document.getElementById('btnSendIngest')?.disabled) return true;
+      const fields = document.querySelectorAll('#mainApp textarea, #mainApp input');
+      for (const field of fields) {
+        if (['text', 'search', 'url', 'textarea', 'password'].includes(field.type) && field.value &&
+            (!field.closest('#tab-settings') || field.value !== field.defaultValue)) return true;
       }
       return false;
     }
 
-    function applySoftUiReload(targetHash = '') {
-      if (targetHash) {
-        try { sessionStorage.setItem('echobox_soft_reloaded_hash', targetHash); } catch {}
-      }
+    function applySoftUiReload(targetHash = '', automatic = false) {
       showToast('✨ 正在软更新至最新界面...');
       fetch('/', { cache: 'reload', credentials: 'same-origin' })
         .catch(() => {})
-        .finally(() => window.location.reload());
+        .finally(() => {
+          if (automatic && isUserBusyForSoftReload()) return showSoftUpdateBanner(targetHash);
+          if (targetHash) {
+            try { sessionStorage.setItem('echobox_soft_reloaded_hash', targetHash); } catch {}
+          }
+          window.location.reload();
+        });
     }
 
     function showSoftUpdateBanner(newHash) {
@@ -734,7 +756,7 @@
           let alreadyTried = '';
           try { alreadyTried = sessionStorage.getItem('echobox_soft_reloaded_hash') || ''; } catch {}
           if (alreadyTried !== remoteHash && !isUserBusyForSoftReload()) {
-            applySoftUiReload(remoteHash);
+            applySoftUiReload(remoteHash, true);
           } else {
             showSoftUpdateBanner(remoteHash);
           }
@@ -966,6 +988,18 @@
           scheduleSecondaryRefresh();
         } else updateLiveStage(d.item_id, d);
       });
+      listen('item_audited', d => {
+        const id = d.item_id;
+        if (!id) return;
+        cancelAuditRefresh(id);
+        invalidateDetailCache(id);
+        queueLiveRefresh(id);
+        if (state.currentDetailId === id) openDetail(id, { silent: true, force: true });
+        scheduleSecondaryRefresh();
+        if (d.status === 'failed' || d.status === 'skipped') {
+          showToast((d.status === 'failed' ? '审核失败' : '审核已跳过') + (d.detail ? '：' + String(d.detail).slice(0, 60) : ''));
+        }
+      });
       listen('item_completed', d => {
         const id = d.item_id;
         if (!id) return;
@@ -981,6 +1015,7 @@
         prependOptimisticCard(d);
       });
       listen('item_parsed', d => {
+        if (d.item_id) invalidateDetailCache(d.item_id);
         const item = state.feedIndex.get(d.item_id);
         if (!item || !['pending','processing'].includes(item.status)) return;
         patchFeedCardsIndexed([{

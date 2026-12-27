@@ -4,6 +4,7 @@ import com.echobox.app.data.OfflineQueueEntry
 import com.echobox.app.data.ServerConfigStore
 import com.echobox.app.data.ShareUploadCoordinator
 import com.echobox.app.data.UploadClaims
+import com.echobox.app.data.cookieProbeResult
 import com.echobox.app.data.ingestReceipt
 import com.echobox.app.util.WeChatZipHelper
 import org.junit.Assert.assertEquals
@@ -51,6 +52,36 @@ class HardeningV461Test {
         localFilePath = "staged.upload", filename = "photo.png", mimeType = "image/png",
         durationSec = 0.0, createdAtMs = 1L, attempts = 10,
     )
+
+    @Test
+    fun externalMessageIdUsesWebIdOrStableAndroidFallback() {
+        assertEquals("web-1", ShareUploadCoordinator.externalMsgId(entry.copy(externalMsgId = "web-1")))
+        assertEquals("android_share:one", ShareUploadCoordinator.externalMsgId(entry))
+        assertEquals("android_share:one", ShareUploadCoordinator.externalMsgId(entry.copy(externalMsgId = " ")))
+    }
+
+    @Test
+    fun retryKeepsExplicitDuplicateOptionsEvenWithANote() {
+        assertFalse(entry.forceDuplicate)
+        assertEquals(null, entry.appendNoteOnDuplicate)
+        val queued = entry.copy(kind = "text", userNote = "备注", forceDuplicate = true, appendNoteOnDuplicate = false)
+        val retry = queued.copy(attempts = queued.attempts + 1)
+        assertTrue(retry.forceDuplicate)
+        assertEquals(false, retry.appendNoteOnDuplicate)
+    }
+
+    @Test
+    fun zhihuVerifiesLoginAfterSync() {
+        assertTrue(CookieLoginActivity.zhihuSpec().verifyAfterSync)
+    }
+
+    @Test
+    fun inconclusiveCookieProbesKeepServerMessageOrExplainUncertainty() {
+        for (status in listOf("restricted", "unknown")) {
+            assertEquals(false to "稍后再试", cookieProbeResult(false, status, "稍后再试"))
+            assertTrue(cookieProbeResult(false, status, "").second.contains("无法确认"))
+        }
+    }
 
     @Test
     fun staleReleaseCannotFreeAnotherBatch() {

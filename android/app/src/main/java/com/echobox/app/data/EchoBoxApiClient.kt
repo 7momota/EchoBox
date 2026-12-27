@@ -115,6 +115,16 @@ data class PollEvent(
     val timestamp: String,
 )
 
+internal fun cookieProbeResult(ok: Boolean, status: String, message: String): Pair<Boolean, String> =
+    ok to message.ifBlank {
+        when {
+            ok -> "已同步"
+            status == "restricted" -> "平台限制了检测，暂时无法确认登录态"
+            status == "unknown" -> "暂时无法确认登录态，请稍后重试"
+            else -> "登录态检测未通过"
+        }
+    }
+
 class EchoBoxApiClient(
     private val store: ServerConfigStore,
     private val pinnedServer: ServerProfile? = null,
@@ -233,10 +243,10 @@ class EchoBoxApiClient(
 
     private fun textPayload(entry: OfflineQueueEntry) = JSONObject()
         .put("connector", "android_share")
-        .put("external_msg_id", "android_share:${entry.id}")
+        .put("external_msg_id", entry.externalMsgId.ifBlank { ShareUploadCoordinator.externalMsgId(entry) })
         .put("raw_text", entry.rawText)
-        .put("force_duplicate", false)
-        .put("append_note_on_duplicate", entry.userNote.isNotBlank())
+        .put("force_duplicate", entry.forceDuplicate)
+        .put("append_note_on_duplicate", entry.appendNoteOnDuplicate ?: entry.userNote.isNotBlank())
         .apply {
             if (entry.userNote.isNotBlank()) put("user_note", entry.userNote)
             if (entry.collectionId.isNotBlank()) put("collection_id", entry.collectionId)
@@ -465,7 +475,11 @@ class EchoBoxApiClient(
                     return false to parseError(txt, "登录态验活失败 (${resp.code})")
                 }
                 val j = JSONObject(txt)
-                j.optBoolean("ok", false) to j.optString("message", "已同步")
+                cookieProbeResult(
+                    ok = j.optBoolean("ok", false),
+                    status = j.optString("status", ""),
+                    message = if (j.isNull("message")) "" else j.optString("message", ""),
+                )
             }
         } catch (e: Exception) {
             false to "验活请求异常：${e.message}"

@@ -361,7 +361,10 @@ async def test_single_document_modules_and_hot_reload(box, monkeypatch, tmp_path
         signature = base64.b64encode(hashlib.sha256(script).digest()).decode("ascii")
         csp = page.headers["content-security-policy"]
         assert f"script-src 'sha256-{signature}';" in csp and "script-src-attr 'none'" in csp
-        digest = hashlib.sha256(html).hexdigest()[:12]
+        meta, = re.findall(rb'<meta name="echobox-ui-hash" content="[0-9a-f]{12}">', html)
+        digest = hashlib.sha256(html.replace(meta, b"", 1)).hexdigest()[:12]
+        assert meta == f'<meta name="echobox-ui-hash" content="{digest}">'.encode()
+        assert page.headers["etag"] == f'"{digest}"'
         assert (await client.get("/health")).json()["ui_hash"] == digest
         for name in ("session", "feed", "detail", "graph"):
             path = web / f"{name}.js"

@@ -2802,6 +2802,7 @@
                       <button class="btn btn-primary" id="btnSendIngest" data-ui-click="submitIngest"><span data-icon="send"></span>收藏</button>
                     </div>
                   </div>
+                  <div id="voiceRetryBanner" class="hidden" role="status" style="margin-top:10px;"></div>
                   <div id="dupPromptBanner" class="hidden" style="margin-top:10px;"></div>
                 </div>
               </details>
@@ -3137,7 +3138,7 @@
         <div class="card" style="max-width:900px;margin:0 auto;">
           <div class="card-title">
             <span>向知识库提问</span>
-            <button class="btn btn-sm" data-ui-click="clearKbChat">清空对话</button>
+            <button class="btn btn-sm" id="btnClearKb" data-ui-click="clearKbChat">清空对话</button>
           </div>
           <div class="row" style="margin-bottom:12px;">
             <span class="sub">检索范围：</span>
@@ -3381,6 +3382,7 @@
             <button class="btn btn-sm" data-ui-click="testConn5">检测小黑盒状态</button>
             <button class="btn btn-sm" data-ui-click="testConnXhs">检测小红书状态</button>
             <button class="btn btn-sm" data-ui-click="testConnDouyin">检测抖音状态</button>
+            <button class="btn btn-sm" data-action="test-conn" data-target="cookie_zhihu">检测知乎状态</button>
             <button class="btn btn-sm" id="btnTestAllCookies" data-ui-click="testAllCookies">一键检测全部</button>
             <button class="btn btn-primary btn-sm" data-ui-click="saveCookieSettings">更新 Cookie</button>
           </div>
@@ -3629,6 +3631,8 @@
     <button class="btn btn-xs" data-action="batch-select-all">全选</button>
     <button id="btnBatchDossier" class="btn btn-xs btn-ai" data-action="batch-dossier" title="用选中的 2–12 条情报一键合成跨条综合研报">⚡ AI 跨条研报</button>
     <button class="btn btn-xs" data-action="batch-add-collection">🏷️ 专题</button>
+    <button class="btn btn-xs" data-action="batch-add-tag">🏷️ 加标签</button>
+    <button class="btn btn-xs" data-action="batch-set-quality">🛡️ 调质量</button>
     <button class="btn btn-xs" data-action="batch-act" data-op="read">标为已读</button>
     <button class="btn btn-xs" data-action="batch-act" data-op="unread">标为未读</button>
     <button class="btn btn-xs" data-action="batch-act" data-op="star">⭐ 标星</button>
@@ -3855,10 +3859,11 @@
       pushingDigest: false,
       themeMode: localStorage.getItem('echobox_theme') || 'auto',
       offline: !navigator.onLine,
-      loadedUiHash: '',
+      loadedUiHash: document.querySelector('meta[name="echobox-ui-hash"]')?.getAttribute('content')?.trim() || '',
       pendingUiHash: '',
       lastSoftUpdateCheckMs: 0,
       lastNotifiedApkCode: 0,
+      pendingVoice: null,
       voiceRecording: false,
       voiceMode: null, // 'native' | 'web'
       voiceRecorder: null,
@@ -4636,66 +4641,73 @@
       document.getElementById('pastedPreviewWrap').classList.add('hidden');
     }
 
+    function webMessageId(prefix) {
+      return prefix + (crypto.randomUUID ? crypto.randomUUID() : Date.now() + '_' + Math.random().toString(36).slice(2));
+    }
+
     async function submitIngest(extraOpts = {}) {
       const epoch = sessionEpoch;
       const btn = document.getElementById('btnSendIngest');
-      const rawText = (extraOpts.rawText !== undefined ? extraOpts.rawText : document.getElementById('ingestText').value).trim();
-      const userNote = (extraOpts.userNote !== undefined ? extraOpts.userNote : document.getElementById('ingestNote').value).trim();
-      if (!state.selectedFile && !rawText) return showToast('请先输入文字、粘贴链接、录音或选择图片/文档');
+      const fromQuick = extraOpts.rawText !== undefined;
+      const activeFile = Object.prototype.hasOwnProperty.call(extraOpts, 'file')
+        ? extraOpts.file : (fromQuick ? null : state.selectedFile);
+      const textEl = document.getElementById('ingestText');
+      const noteEl = document.getElementById('ingestNote');
+      const origText = fromQuick ? '' : textEl.value;
+      const origNote = fromQuick ? '' : noteEl.value;
+      const rawText = (fromQuick ? extraOpts.rawText : origText).trim();
+      const userNote = (extraOpts.userNote ?? origNote).trim();
+      if (!activeFile && !rawText) return showToast('请先输入文字、粘贴链接、录音或选择图片/文档');
 
-      // Offline queueing via Android WorkManager when disconnected
-      if (!state.selectedFile && (state.offline || !navigator.onLine) && isAndroidNative() && window.EchoBoxNative.queueOfflineIngest) {
-        const queued = JSON.stringify({
-          connector: 'android_offline',
-          raw_text: rawText,
-          user_note: userNote || null,
-          collection_id: state.collectionId || null,
-        });
-        let ok;
-        try {
-          ok = window.EchoBoxNative.queueOfflineIngest(queued);
-        } catch {
-          ok = false;
-        }
-        if (ok === false) {
-          showToast('❌ 本地离线暂存失败，请保留内容稍后重试');
-          return;
-        }
-        document.getElementById('ingestText').value = '';
-        document.getElementById('ingestNote').value = '';
-        showToast('📡 当前断网，已暂存本地队列，联网后后台自动补发');
-        return;
+      const extMsgId = extraOpts.externalMsgId || webMessageId('web_ing:');
+      const payload = {
+        external_msg_id: extMsgId,
+        raw_text: rawText,
+        user_note: userNote || null,
+        collection_id: state.collectionId || null,
+        force_duplicate: Boolean(extraOpts.forceDuplicate),
+        append_note_on_duplicate: Boolean(extraOpts.appendNote),
+      };
+      function clearSubmittedDraft() {
+        if (fromQuick || textEl.value !== origText || noteEl.value !== origNote) return;
+        textEl.value = '';
+        noteEl.value = '';
       }
+      const canQueue = !activeFile && isAndroidNative() && window.EchoBoxNative.queueOfflineIngest;
+      function queueOffline() {
+        const queued = JSON.stringify({ ...payload, connector: 'android_offline' });
+        let ok = false;
+        try { ok = window.EchoBoxNative.queueOfflineIngest(queued); } catch {}
+        if (ok === false) return showToast('❌ 本地离线暂存失败，请保留内容稍后重试');
+        clearSubmittedDraft();
+        showToast('📡 当前断网，已暂存本地队列，联网后后台自动补发');
+      }
+      if (canQueue && (state.offline || !navigator.onLine)) return queueOffline();
 
       btn.disabled = true;
       let ingestRes = null;
-      const uploadedName = state.selectedFile?.name || '';
+      const uploadedName = activeFile?.name || '';
       try {
-        if (state.selectedFile) {
+        if (activeFile) {
           const fd = new FormData();
-          fd.append('file', state.selectedFile, state.selectedFile.name || 'upload.png');
+          fd.append('file', activeFile, activeFile.name || 'upload.png');
           fd.append('connector', isAndroidNative() ? 'android_app' : 'web_console');
           const combinedNote = [userNote, rawText].filter(Boolean).join('\n');
           if (combinedNote) fd.append('user_note', combinedNote);
           if (state.collectionId) fd.append('collection_id', state.collectionId);
           ingestRes = await apiFetch('/api/v1/ingest/media', { method: 'POST', body: fd });
           if (epoch !== sessionEpoch || !state.token) return;
-          clearSelectedFile();
+          if (!fromQuick && state.selectedFile === activeFile) clearSelectedFile();
         } else {
           const res = await apiJson('/api/v1/ingest', 'POST', {
             connector: isAndroidNative() ? 'android_app' : 'web_console',
-            raw_text: rawText,
-            user_note: userNote || null,
-            collection_id: state.collectionId || null,
-            force_duplicate: Boolean(extraOpts.forceDuplicate),
-            append_note_on_duplicate: Boolean(extraOpts.appendNote),
+            ...payload,
           });
           if (epoch !== sessionEpoch || !state.token) return;
           if (res && res.deduplicated) {
             if (res.note_appended) {
               hideDupPrompt();
-              document.getElementById('ingestText').value = '';
-              document.getElementById('ingestNote').value = '';
+              clearSubmittedDraft();
               showToast('📌 链接已存在，已将备注追加到原收藏！');
               if (res.item_id && typeof queueLiveRefresh === 'function') queueLiveRefresh(res.item_id);
               else loadFeed(false);
@@ -4709,8 +4721,7 @@
           ingestRes = res;
         }
         hideDupPrompt();
-        document.getElementById('ingestText').value = '';
-        document.getElementById('ingestNote').value = '';
+        clearSubmittedDraft();
         showToast('✅ 已入库，AI 正在后台解析总结...');
         if (ingestRes && ingestRes.item_id && typeof prependOptimisticCard === 'function' && state.tab === 'feed' && defaultFeed()) {
           const guessTitle = rawText ? rawText.split('\n')[0].slice(0, 64) : (uploadedName || '正在解析...');
@@ -4726,28 +4737,9 @@
         }
       } catch (e) {
         if (epoch !== sessionEpoch || !state.token) return;
-        if (!state.selectedFile && isAndroidNative() && window.EchoBoxNative.queueOfflineIngest && /Failed to fetch|NetworkError/i.test(String(e.message || ''))) {
-          const queued = JSON.stringify({
-            connector: 'android_offline',
-            raw_text: rawText,
-            user_note: userNote || null,
-            collection_id: state.collectionId || null,
-          });
-          let ok;
-          try {
-            ok = window.EchoBoxNative.queueOfflineIngest(queued);
-          } catch {
-            ok = false;
-          }
+        if (!ingestRes && canQueue && /Failed to fetch|NetworkError/i.test(String(e.message || ''))) {
           setOfflineMode(true);
-          if (ok === false) {
-            showToast('❌ 本地离线暂存失败，请保留内容稍后重试');
-            return;
-          }
-          document.getElementById('ingestText').value = '';
-          document.getElementById('ingestNote').value = '';
-          showToast('📡 网络不可用，已自动加入离线续传队列');
-          return;
+          return queueOffline();
         }
         showToast('❌ ' + e.message);
       } finally {
@@ -4809,11 +4801,19 @@
       }
 
       document.getElementById('composerDetails')?.setAttribute('open', '');
-      if (isAndroidNative() && window.EchoBoxNative.startVoiceRecord) {
+      if (state.pendingVoice) {
+        if (state.pendingVoice.uploading) return showToast('录音正在上传，请稍候');
+        if (!confirm('还有一条未上传成功的录音，重新录制将覆盖它，是否继续？')) return;
+        discardPendingVoice();
+      }
+      if (isAndroidNative() && (window.EchoBoxNative.startVoiceRecordWithContext || window.EchoBoxNative.startVoiceRecord)) {
         try {
           state.voiceMode = 'native';
           state.voiceStartMs = Date.now();
-          window.EchoBoxNative.startVoiceRecord();
+          const vNote = (document.getElementById('ingestNote')?.value || '').trim();
+          const vCol = state.collectionId || '';
+          if (window.EchoBoxNative.startVoiceRecordWithContext) window.EchoBoxNative.startVoiceRecordWithContext(vNote, vCol);
+          else window.EchoBoxNative.startVoiceRecord();
           _setVoiceUi(true, 0);
           clearInterval(state.voiceTimer);
           state.voiceTimer = setInterval(() => {
@@ -4864,7 +4864,14 @@
           const durSec = Math.max(0.5, (Date.now() - state.voiceStartMs) / 1000);
           const blob = new Blob(state.voiceChunks, { type: rec.mimeType || 'audio/webm' });
           if (blob.size < 200) return showToast('录音时间太短，已忽略');
-          await uploadVoiceBlob(blob, durSec);
+          state.voiceChunks = [];
+          const ext = blob.type.includes('mp4') ? 'm4a' : (blob.type.includes('ogg') ? 'ogg' : 'webm');
+          state.pendingVoice = {
+            blob, durSec, ext, externalMsgId: webMessageId('web_voice:'),
+            note: document.getElementById('ingestNote').value.trim(),
+            collectionId: state.collectionId || '',
+          };
+          await uploadVoiceBlob(state.pendingVoice);
         };
         rec.start();
         stream = null;
@@ -4899,19 +4906,43 @@
       showToast('已取消录音');
     }
 
-    async function uploadVoiceBlob(blob, durSec) {
+    function discardPendingVoice() {
+      state.pendingVoice = null;
+      const banner = document.getElementById('voiceRetryBanner');
+      banner.classList.add('hidden');
+      banner.replaceChildren();
+    }
+
+    function downloadPendingVoice() {
+      const voice = state.pendingVoice;
+      if (!voice) return;
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(voice.blob);
+      link.download = 'voice_' + Date.now() + '.' + voice.ext;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    }
+
+    async function uploadVoiceBlob(voiceObj) {
+      if (!voiceObj || voiceObj !== state.pendingVoice || voiceObj.uploading) return;
+      voiceObj.uploading = true;
+      const banner = document.getElementById('voiceRetryBanner');
+      banner.classList.add('hidden');
+      const { blob, durSec, ext, note, collectionId } = voiceObj;
       showToast('🎙️ 正在上传并转写语音速记...');
       try {
-        const ext = (blob.type || '').includes('mp4') ? 'm4a' : ((blob.type || '').includes('ogg') ? 'ogg' : 'webm');
         const fd = new FormData();
         fd.append('file', blob, `voice_${Date.now()}.${ext}`);
         fd.append('connector', 'web_voice');
-        fd.append('duration_sec', String(durSec.toFixed(1)));
-        const note = document.getElementById('ingestNote').value.trim();
+        fd.append('external_msg_id', voiceObj.externalMsgId);
+        fd.append('duration_sec', durSec.toFixed(1));
         if (note) fd.append('user_note', note);
-        if (state.collectionId) fd.append('collection_id', state.collectionId);
+        if (collectionId) fd.append('collection_id', collectionId);
         const res = await apiFetch('/api/v1/ingest/voice', { method: 'POST', body: fd });
-        document.getElementById('ingestNote').value = '';
+        if (state.pendingVoice !== voiceObj) return;
+        discardPendingVoice();
+        const noteEl = document.getElementById('ingestNote');
+        if (noteEl.value.trim() === note) noteEl.value = '';
         showToast('✅ 语音已入库，正在自动转写并提炼要点和待办...');
         if (res && res.item_id && typeof prependOptimisticCard === 'function' && state.tab === 'feed' && defaultFeed()) {
           prependOptimisticCard({
@@ -4925,6 +4956,14 @@
           await loadFeed(false);
         }
       } catch (e) {
+        if (state.pendingVoice !== voiceObj) return;
+        voiceObj.uploading = false;
+        banner.innerHTML = `<div class="row">录音上传失败，仅保存在当前页面
+          <button class="btn btn-xs" data-action="voice-retry">重新上传</button>
+          <button class="btn btn-xs" data-action="voice-download">下载录音</button>
+          <button class="btn btn-xs btn-danger" data-action="voice-discard">放弃</button></div>`;
+        banner.classList.remove('hidden');
+        document.getElementById('composerDetails').open = true;
         showToast('❌ 语音上传失败：' + e.message);
       }
     }
@@ -4967,6 +5006,7 @@
       try {
         const list = await tabRead(digestPath(), 'digest');
         if (seq !== state.digestSeq) return;
+        for (const item of list || []) cachedDigest(item.id, item.updated_at);
         if (unchanged('Digests', [state.digestType, list])) {
           if (autoOpen && !state.activeDigestId && list[0]) openDigest(list[0].id);
           return;
@@ -4988,15 +5028,25 @@
       }
     }
 
+    function cachedDigest(id, expectedUpdatedAt) {
+      const entry = state.digestCache.get(id);
+      if (entry && expectedUpdatedAt && entry.data?.updated_at !== expectedUpdatedAt) {
+        state.digestCache.delete(id);
+        return null;
+      }
+      return entry?.data;
+    }
+
     function prefetchDigestNeighbors(id) {
+      const seq = state.digestSeq;
       const list = state.digestListData || [];
       const idx = list.findIndex(x => x.id === id);
       if (idx < 0) return;
       [idx - 1, idx + 1].forEach(nIdx => {
         const item = list[nIdx];
-        if (!item || !item.id || state.digestCache.has(item.id)) return;
+        if (!item || !item.id || cachedDigest(item.id, item.updated_at)) return;
         tabRead('/api/v1/digests/' + encodeURIComponent(item.id), 'digest')
-          .then(d => { if (d && d.id) _lruSet(state.digestCache, d.id, d, 30); })
+          .then(d => { if (seq === state.digestSeq && d?.id === item.id) _lruSet(state.digestCache, d.id, d, 30); })
           .catch(() => {});
       });
     }
@@ -5040,9 +5090,10 @@
       const seq = ++state.digestSeq;
       selectReportCard('digestList', state.activeDigestId, id);
       state.activeDigestId = id;
-      const cached = state.digestCache.get(id);
-      if (cached && cached.data) {
-        renderDigestDetail(cached.data, dir);
+      const expectedUpdatedAt = state.digestListData?.find(item => item.id === id)?.updated_at;
+      const cached = cachedDigest(id, expectedUpdatedAt);
+      if (cached) {
+        renderDigestDetail(cached, dir);
         prefetchDigestNeighbors(id);
         return;
       }
@@ -5970,12 +6021,20 @@
     function _cookieProbePillFromRes(target, res) {
       const name = _COOKIE_PROBE_LABELS[target] || target;
       const msg = String(res?.message || '');
-      if (res?.ok) {
-        if (/访客|基础|游客/.test(msg)) return { cls: 'warn', label: `⚠️ ${name}访客态`, message: msg };
-        return { cls: 'ok', label: `✅ ${name}有效`, message: msg };
+      let status = res?.status;
+      if (!status) {
+        if (/未配置|未设置/.test(msg)) status = 'unconfigured';
+        else if (/风控|限流|频繁|受限|429/.test(msg)) status = 'restricted';
+        else if (res?.ok) status = 'valid';
+        else if (/已失效|已过期|登录失效|无效/.test(msg)) status = 'invalid';
       }
-      if (/尚未配置/.test(msg)) return { cls: 'warn', label: `⚪ ${name}未配置`, message: msg };
-      return { cls: 'err', label: `❌ ${name}已失效`, message: msg || '检测失败' };
+      switch (status) {
+        case 'valid': return { cls: 'ok', label: `✅ ${name}有效`, message: msg };
+        case 'unconfigured': return { cls: 'muted', label: `⚪ ${name}未配置`, message: msg };
+        case 'restricted': return { cls: 'warn', label: `⚠️ ${name}风控限流`, message: msg };
+        case 'invalid': return { cls: 'err', label: `❌ ${name}已失效`, message: msg };
+        default: return { cls: 'warn', label: `⚠️ ${name}暂无法确认`, message: msg };
+      }
     }
 
     function renderCookieProbeResults() {
@@ -6005,13 +6064,13 @@
         if (isCookie) {
           state.cookieProbeMap[target] = _cookieProbePillFromRes(target, res);
           renderCookieProbeResults();
+          return showToast(state.cookieProbeMap[target].label);
         }
         showToast((res.ok ? '✅ ' : '❌ ') + res.message);
       } catch (e) {
         if (epoch !== sessionEpoch || !state.token) return;
         if (isCookie) {
-          const name = _COOKIE_PROBE_LABELS[target] || target;
-          state.cookieProbeMap[target] = { cls: 'err', label: `❌ ${name}异常`, message: e.message || '' };
+          state.cookieProbeMap[target] = _cookieProbePillFromRes(target, { status: 'unknown', message: e.message });
           renderCookieProbeResults();
         }
         showToast('❌ ' + e.message);
@@ -6022,10 +6081,10 @@
       const btn = document.getElementById('btnTestAllCookies');
       const allKeys = Object.keys(_COOKIE_PROBE_LABELS);
       const cfg = state.configuredCookies;
-      const targets = cfg ? allKeys.filter(k => cfg[k]) : ['cookie_bilibili', 'cookie_heybox', 'cookie_xiaohongshu', 'cookie_douyin'];
+      const targets = cfg ? allKeys.filter(k => cfg[k]) : allKeys;
       if (!targets.length) {
         for (const k of allKeys) {
-          state.cookieProbeMap[k] = { cls: 'warn', label: `⚪ ${_COOKIE_PROBE_LABELS[k]}未配置`, message: '尚未配置该平台 Cookie' };
+          state.cookieProbeMap[k] = { cls: 'muted', label: `⚪ ${_COOKIE_PROBE_LABELS[k]}未配置`, message: '尚未配置该平台 Cookie' };
         }
         renderCookieProbeResults();
         return showToast('尚未配置任何平台 Cookie，请先粘贴并保存');
@@ -6036,7 +6095,7 @@
         if (targets.includes(k)) {
           state.cookieProbeMap[k] = { cls: '', label: `⏳ ${name}检测中...`, message: '' };
         } else if (cfg) {
-          state.cookieProbeMap[k] = { cls: 'warn', label: `⚪ ${name}未配置`, message: '尚未配置该平台 Cookie' };
+          state.cookieProbeMap[k] = { cls: 'muted', label: `⚪ ${name}未配置`, message: '尚未配置该平台 Cookie' };
         }
       }
       renderCookieProbeResults();
@@ -6054,7 +6113,7 @@
         let okCnt = 0, errCnt = 0;
         for (const { target, res } of results) {
           state.cookieProbeMap[target] = _cookieProbePillFromRes(target, res);
-          if (res.ok) okCnt++; else errCnt++;
+          if (state.cookieProbeMap[target].cls === 'ok') okCnt++; else errCnt++;
         }
         renderCookieProbeResults();
         showToast(errCnt ? `检测完成：${okCnt} 项有效，${errCnt} 项异常` : `✅ 全部 ${okCnt} 项已配置 Cookie 状态正常`);
@@ -6474,12 +6533,24 @@
         case 'dup-dismiss':
           hideDupPrompt();
           break;
+        case 'test-conn':
+          testConn(el.dataset.target);
+          break;
+        case 'voice-retry':
+          uploadVoiceBlob(state.pendingVoice);
+          break;
+        case 'voice-download':
+          downloadPendingVoice();
+          break;
+        case 'voice-discard':
+          discardPendingVoice();
+          break;
         case 'clip-ingest': {
           const u = state.clipboardPromptUrl;
           document.getElementById('clipboardBanner')?.classList.add('hidden');
           try { window.EchoBoxNative?.dismissClipboardLink(u || ''); } catch {}
           state.clipboardPromptUrl = null;
-          if (u) submitIngest({ rawText: u, userNote: '' });
+          if (u) submitIngest({ rawText: u, userNote: '', file: null });
           break;
         }
         case 'clip-dismiss': {
@@ -6761,6 +6832,12 @@
           break;
         case 'batch-select-all':
           batchSelectAll();
+          break;
+        case 'batch-add-tag':
+          runBatchAction('add_tag');
+          break;
+        case 'batch-set-quality':
+          runBatchAction('set_quality');
           break;
         case 'batch-act':
           if (el.dataset.op) runBatchAction(el.dataset.op);
@@ -7700,14 +7777,14 @@
       Study.syncHome();
       const list = document.getElementById('feedList');
       if (list) list.classList.toggle('batch-mode', next);
-      if (!next) {
-        for (const id of state.selectedBatchIds) {
-          const node = state.cardNodes?.get(id) || list?.querySelector(`[data-id="${CSS.escape(id)}"]`);
-          if (node) node.classList.remove('batch-selected');
-        }
-        state.selectedBatchIds.clear();
-      }
       document.getElementById('btnBatchMode')?.classList.toggle('active', next);
+      if (next) updateBatchDock();
+      else clearBatchSelection();
+    }
+
+    function clearBatchSelection() {
+      state.selectedBatchIds.clear();
+      document.querySelectorAll('#feedList .batch-selected').forEach(card => card.classList.remove('batch-selected'));
       updateBatchDock();
     }
 
@@ -7759,14 +7836,34 @@
     async function runBatchAction(op) {
       const ids = Array.from(state.selectedBatchIds);
       if (!ids.length) return showToast('请先点击勾选至少 1 条情报');
+      const epoch = sessionEpoch;
+      const payload = { item_ids: ids, action: op };
       if (op === 'delete') {
-        if (!confirm(`确定彻底删除已选中的 ${ids.length} 条情报吗？关联媒体也会一并清理，不可恢复。`)) return;
+        const visible = new Set(state.loadedItems.map(item => item.id));
+        const hiddenCount = ids.filter(id => !visible.has(id)).length;
+        const warning = hiddenCount ? `其中有 ${hiddenCount} 条不在当前筛选视图中。` : '';
+        if (!confirm(`确定彻底删除已选中的 ${ids.length} 条情报吗？${warning}关联媒体也会一并清理，不可恢复。`)) return;
+      } else if (op === 'add_tag' || op === 'set_quality') {
+        const tag = op === 'add_tag';
+        const value = (await openInputDialog({
+          title: tag ? '批量加标签' : '批量调质量',
+          placeholder: tag ? '输入标签名' : 'high / normal / low / caution',
+        }))?.trim();
+        if (!value || epoch !== sessionEpoch || !ids.every(id => state.selectedBatchIds.has(id))) return;
+        if (tag) payload.tag = value;
+        else {
+          payload.quality_level = value.toLowerCase();
+          if (!['high', 'normal', 'low', 'caution'].includes(payload.quality_level)) {
+            return showToast('请输入 high、normal、low 或 caution');
+          }
+        }
       }
       try {
-        const res = await apiJson('/api/v1/items/batch', 'POST', { item_ids: ids, action: op });
+        const res = await apiJson('/api/v1/items/batch', 'POST', payload);
+        if (epoch !== sessionEpoch) return;
         ids.forEach(id => invalidateDetailCache(id));
         Study.invalidate();
-        const opLabels = { read: '标为已读', unread: '标为未读', star: '标星', unstar: '取消标星', archive: '归档', unarchive: '取消归档', delete: '删除' };
+        const opLabels = { add_tag: '加标签', set_quality: '调整质量', read: '标为已读', unread: '标为未读', star: '标星', unstar: '取消标星', archive: '归档', unarchive: '取消归档', delete: '删除' };
         showToast(`✅ 已批量${opLabels[op] || op} ${res.affected} 条情报`);
         toggleBatchMode(false);
         if (op !== 'read' && op !== 'unread') {

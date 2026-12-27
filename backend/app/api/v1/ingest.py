@@ -270,6 +270,7 @@ async def ingest_media(
                 raw_text=unpacked.chat_text,
                 user_note=clean_note,
                 external_msg_id=f"{ext_id}:chat" if ext_id else None,
+                force_duplicate=True,
                 collection_id=clean_col,
                 extra_meta={
                     "card_title": unpacked.title or "微信聊天记录",
