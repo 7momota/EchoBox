@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import sqlite3
 import sys
 import threading
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from functools import lru_cache
 from pathlib import Path
 from typing import AsyncIterator
@@ -653,6 +654,33 @@ def segment_for_fts(text: str | None) -> str:
     return _segment_short_cached(text) if len(text) <= 512 else _segment(text)
 
 
+def _repair_segments(row: sqlite3.Row) -> tuple[int, str, str, str, str]:
+    def json_text(value: str | None) -> str:
+        if not value:
+            return ""
+        try:
+            decoded = json.loads(value)
+        except (ValueError, RecursionError):
+            return value
+
+        def strings(obj):
+            if isinstance(obj, str):
+                yield obj
+            elif isinstance(obj, (list, dict)):
+                for child in obj.values() if isinstance(obj, dict) else obj:
+                    yield from strings(child)
+
+        return " ".join(strings(decoded))
+
+    body = " ".join(filter(None, (
+        row["summary_tldr"], row["parsed_content"], row["raw_text"],
+        json_text(row["summary_blocks_json"]), row["user_note"],
+    )))
+    tags = " ".join(filter(None, (row["category"], json_text(row["tags_json"]))))
+    return (row["rowid"], row["id"], segment_for_fts(row["parsed_title"]),
+            segment_for_fts(body), segment_for_fts(tags))
+
+
 def extract_search_terms(query: str) -> list[str]:
     """Extract deduplicated meaningful search terms with Chinese/English stopword removal."""
     if not query or not query.strip():
@@ -758,13 +786,18 @@ class Database:
 
     async def _open_tuned_connection(self) -> aiosqlite.Connection:
         conn = await aiosqlite.connect(self.db_path)
-        conn.row_factory = aiosqlite.Row
-        await conn.execute("PRAGMA busy_timeout = 8000;")
-        await conn.execute("PRAGMA foreign_keys = ON;")
-        await conn.execute("PRAGMA synchronous = NORMAL;")
-        await conn.execute("PRAGMA temp_store = MEMORY;")
-        await conn.execute("PRAGMA cache_size = -4096;")
-        await conn.execute(f"PRAGMA mmap_size = {self._mmap_bytes};")
+        try:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute("PRAGMA busy_timeout = 8000;")
+            await conn.execute("PRAGMA foreign_keys = ON;")
+            await conn.execute("PRAGMA synchronous = NORMAL;")
+            await conn.execute("PRAGMA temp_store = MEMORY;")
+            await conn.execute("PRAGMA cache_size = -4096;")
+            await conn.execute(f"PRAGMA mmap_size = {self._mmap_bytes};")
+        except BaseException:
+            with suppress(Exception):
+                await conn.close()
+            raise
         return conn
 
     async def init(self) -> None:
@@ -980,13 +1013,29 @@ class Database:
                     INSERT OR REPLACE INTO old_segments
                     SELECT item_id, title_seg, summary_seg, tags_seg FROM items_fts WHERE item_id IS NOT NULL ORDER BY rowid
                 """)
+                # Empty placeholders carry no search terms. Rebuild them like missing rows.
+                await conn.execute("""
+                    DELETE FROM old_segments WHERE COALESCE(title_seg, '') = ''
+                        AND COALESCE(summary_seg, '') = '' AND COALESCE(tags_seg, '') = ''
+                """)
                 await conn.execute("DELETE FROM items_fts")
                 await conn.execute("""
                     INSERT INTO items_fts(rowid, item_id, title_seg, summary_seg, tags_seg)
-                    SELECT i.rowid, i.id, COALESCE(f.title_seg, ''), COALESCE(f.summary_seg, ''),
-                           COALESCE(f.tags_seg, '')
-                    FROM items i LEFT JOIN old_segments f ON f.item_id = i.id
+                    SELECT i.rowid, i.id, f.title_seg, f.summary_seg, f.tags_seg
+                    FROM items i JOIN old_segments f ON f.item_id = i.id
                 """)
+                async with conn.execute("""
+                    SELECT i.rowid, i.id, i.parsed_title, i.summary_tldr, i.parsed_content,
+                           i.raw_text, i.summary_blocks_json, i.user_note, i.category, i.tags_json
+                    FROM items i LEFT JOIN old_segments f ON f.item_id = i.id
+                    WHERE f.item_id IS NULL
+                """) as missing:
+                    while rows := await missing.fetchmany(32):
+                        segments = await asyncio.to_thread(list, map(_repair_segments, rows))
+                        await conn.executemany("""
+                            INSERT INTO items_fts(rowid, item_id, title_seg, summary_seg, tags_seg)
+                            VALUES (?, ?, ?, ?, ?)
+                        """, segments)
                 await conn.execute("DROP TABLE old_segments")
                 logger.info("Repaired %d misaligned search rows", misaligned)
             await conn.commit()
@@ -1074,7 +1123,13 @@ class Database:
     async def connect(self) -> AsyncIterator[aiosqlite.Connection]:
         loop = asyncio.get_running_loop()
         if self._pool_loop is not loop:
+            stale_conns = list(self._pool)
             self._pool.clear()
+            # aiosqlite 0.22 queues SQLite close on its owning worker before
+            # stopping it. This also works after the previous loop has closed.
+            for stale in stale_conns:
+                with suppress(Exception):
+                    stale.stop()
             self._pool_loop = loop
             self._pool_sem = asyncio.Semaphore(self._max_pool_size)
         elif self._pool_sem is None:

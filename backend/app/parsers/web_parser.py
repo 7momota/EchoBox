@@ -402,7 +402,7 @@ class WebParser(BaseParser):
                 gallery=gallery_meta,
                 extra={"domain": domain, "is_wechat_mp": is_wechat_mp},
             )
-            if (not degraded_reason or stored_images)
+            if not degraded_reason
             else None
         )
         sections = [f"网页标题：{final_title}", f"链接地址：{final_url}"]

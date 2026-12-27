@@ -316,7 +316,7 @@ async def chat_with_item(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except Exception as exc:
-        logger.warning("Item follow-up chat failed for %s: %s", item_id, exc)
+        logger.warning("Item follow-up chat failed for %s: %s", item_id, type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="AI 追问失败，请检查模型配置或稍后重试",
@@ -405,7 +405,7 @@ async def generate_item_perspective(
     except (ValueError, MissingModelKey) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except Exception as exc:
-        logger.warning("Generate perspective %s failed for %s: %s", lens, item_id, exc)
+        logger.warning("Generate perspective %s failed for %s: %s", lens, item_id, type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="视角总结生成失败，请检查模型配置或稍后重试",
@@ -456,7 +456,7 @@ async def run_item_ai_action(
     except (ValueError, MissingModelKey) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except Exception as exc:
-        logger.warning("AI action %s failed for %s: %s", body.action, item_id, exc)
+        logger.warning("AI action %s failed for %s: %s", body.action, item_id, type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="AI 加工执行失败，请检查模型配置或稍后重试",

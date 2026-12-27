@@ -203,34 +203,34 @@ def extract_text_from_document_bytes(raw_bytes: bytes, filename: str) -> tuple[s
         lines: list[str] = []
         acc_len = 0
         para_count = 0
+
+        def append_line(text: str) -> None:
+            nonlocal acc_len
+            if text:
+                acc_len += int(bool(lines))
+                line = text[:MAX_DOC_CHARS - acc_len]
+                lines.append(line)
+                acc_len += len(line)
+
         if body_el is not None:
-            top_paragraphs = [el for el in body_el if el.tag == w_p]
-            para_count = len(top_paragraphs)
-            for p_el in top_paragraphs:
-                t = _para_text(p_el).strip()
-                if t:
-                    lines.append(t)
-                    acc_len += len(t) + 1
-                    if acc_len >= MAX_DOC_CHARS:
-                        break
-            if acc_len < MAX_DOC_CHARS:
-                for tbl_el in body_el:
-                    if tbl_el.tag != w_tbl:
-                        continue
-                    for tr_el in tbl_el.findall(w_tr):
+            for child in body_el:
+                if child.tag == w_p:
+                    para_count += 1
+                    if acc_len < MAX_DOC_CHARS:
+                        append_line(_para_text(child).strip())
+                elif child.tag == w_tbl and acc_len < MAX_DOC_CHARS:
+                    for tr_el in child.iterfind(w_tr):
                         cells: list[str] = []
-                        for tc_el in tr_el.findall(w_tc):
-                            cell_txt = "\n".join(_para_text(p) for p in tc_el.findall(w_p)).strip()
+                        for tc_el in tr_el.iterfind(w_tc):
+                            cell_txt = "\n".join(_para_text(p) for p in tc_el.iterfind(w_p)).strip()
                             cells.append(cell_txt.replace("\n", " "))
                         if any(cells):
-                            line = " | ".join(cells)
-                            lines.append(line)
-                            acc_len += len(line) + 1
-                            if acc_len >= MAX_DOC_CHARS:
-                                break
-                    if acc_len >= MAX_DOC_CHARS:
-                        break
+                            append_line(" | ".join(cells))
+                        if acc_len >= MAX_DOC_CHARS:
+                            break
         meta["paragraphs"] = para_count
+        if acc_len >= MAX_DOC_CHARS:
+            meta["truncated"] = True
         return "\n".join(lines).strip(), meta, None
 
     # Reject binary blobs (e.g. .zip, .xlsx, .exe) instead of decoding as latin-1 mojibake

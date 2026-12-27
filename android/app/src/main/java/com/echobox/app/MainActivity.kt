@@ -47,6 +47,7 @@ import com.echobox.app.data.EchoBoxApiClient
 import com.echobox.app.data.OfflineQueueEntry
 import com.echobox.app.data.OtaReleaseInfo
 import com.echobox.app.data.ServerConfigStore
+import com.echobox.app.data.ServerProfile
 import com.echobox.app.data.ServerTrust
 import com.echobox.app.data.ShareUploadCoordinator
 import android.webkit.WebResourceResponse
@@ -73,6 +74,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var lockOverlay: View
     private lateinit var offlinePanel: OfflinePanel
     private lateinit var voiceRecorder: VoiceRecorderManager
+    private var voiceServerProfile: ServerProfile? = null
+    private var pendingMicOwner: ServerProfile? = null
+    private var stoppingVoice = false
+    private val authLock = Any()
 
     private val summaryReader = SummaryReader(this) { requestId, success ->
         evalWebJs("window.onSummaryReadEnd?.($requestId, $success)")
@@ -93,7 +98,7 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var lastAutoOtaCheckMs: Long = 0L
     private var lastPromptedOtaCode: Int = 0
     private var otaDialogShowing: Boolean = false
-    @Volatile private var activeProfile: com.echobox.app.data.ServerProfile? = null
+    @Volatile private var activeProfile: ServerProfile? = null
     private var pendingTab: String? = null
     private var pendingItemId: String? = null
     @Volatile private var activeServerUrl: String = ""
@@ -139,6 +144,9 @@ class MainActivity : AppCompatActivity() {
     private val micPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        val requestedBy = pendingMicOwner
+        pendingMicOwner = null
+        if (!canUseNativeBridge() || requestedBy != activeProfile) return@registerForActivityResult
         if (granted) {
             startNativeVoiceRecording()
         } else {
@@ -232,30 +240,37 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    fun canUseNativeBridge(): Boolean =
+    fun canUseNativeBridge(): Boolean = synchronized(authLock) {
         pageReady && isUnlocked && ServerTrust.valid(activeServerUrl) &&
             store.getActiveServer() == activeProfile
+    }
 
-    fun changeLogin(token: String) {
-        if (!canUseNativeBridge()) return
-        val owner = activeProfile ?: return
-        if (!store.updateActiveToken(owner, token)) return
-        val updated = owner.copy(accessToken = token.trim())
-        activeProfile = updated
-        recentShots = "[]"
-        if (updated.accessToken.isBlank()) {
-            androidx.core.app.NotificationManagerCompat.from(this).cancelAll()
-            webView.post {
-                if (!isDestroyed) {
-                    webView.clearCache(true)
-                    webView.clearHistory()
+    fun currentActiveServerId(): String? = activeProfile?.id
+
+    fun changeLogin(token: String, expectedServerId: String? = null, allowWhenNotReady: Boolean = false) {
+        synchronized(authLock) {
+            val authorizedLogout = allowWhenNotReady && token.isBlank() && expectedServerId != null
+            if (!authorizedLogout && !canUseNativeBridge()) return
+            val owner = activeProfile ?: return
+            if (expectedServerId != null && owner.id != expectedServerId) return
+            if (!store.updateActiveToken(owner, token)) return
+            val updated = owner.copy(accessToken = token.trim())
+            activeProfile = updated
+            recentShots = "[]"
+            if (updated.accessToken.isBlank()) {
+                androidx.core.app.NotificationManagerCompat.from(this).cancelAll()
+                webView.post {
+                    if (!isDestroyed) {
+                        webView.clearCache(true)
+                        webView.clearHistory()
+                    }
                 }
+            } else {
+                store.resumeAuthorized(updated)
+                ShareUploadCoordinator.kick(applicationContext)
             }
-        } else {
-            store.resumeAuthorized(updated)
-            ShareUploadCoordinator.kick(applicationContext)
+            com.echobox.app.widget.EchoBoxWidgetProvider.requestRefresh(applicationContext)
         }
-        com.echobox.app.widget.EchoBoxWidgetProvider.requestRefresh(applicationContext)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -661,12 +676,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun startNativeVoiceRecording() {
+        if (!canUseNativeBridge() || stoppingVoice || voiceServerProfile != null || pendingMicOwner != null) return
+        val owner = activeProfile ?: return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            pendingMicOwner = owner
             micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
             return
         }
         try {
             voiceRecorder.start()
+            voiceServerProfile = owner
         } catch (e: Exception) {
             val err = JSONObject().put("ok", false).put("error", "录音启动失败：${e.message}").toString()
             evalWebJs("window.EchoBoxWeb && window.EchoBoxWeb.onVoiceRecordResult(${JSONObject.quote(err)})")
@@ -674,9 +693,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun stopAndUploadNativeVoice() {
-        val owner = store.getActiveServer()
+        if (stoppingVoice) return
+        val owner = voiceServerProfile ?: store.getActiveServer()
+        voiceServerProfile = null
+        stoppingVoice = true
         lifecycleScope.launch(Dispatchers.IO) {
-            val rec = voiceRecorder.stop()
+            val rec = try {
+                voiceRecorder.stop()
+            } finally {
+                withContext(Dispatchers.Main) { stoppingVoice = false }
+            }
             if (rec == null) {
                 val err = JSONObject().put("ok", false).put("error", "录音太短，已取消").toString()
                 withContext(Dispatchers.Main) {
@@ -698,46 +724,37 @@ class MainActivity : AppCompatActivity() {
                     evalWebJs("window.EchoBoxWeb && window.EchoBoxWeb.onVoiceRecordResult(${JSONObject.quote(okJson)})")
                 }
             } else {
-                // Save voice memo into offline queue only after verifying staged file copy succeeded
-                val queuedFile = File(store.offlineQueueDir, file.name)
-                val copied = runCatching {
-                    file.copyTo(queuedFile, overwrite = true)
-                    queuedFile.isFile && queuedFile.length() > 0L
-                }.getOrDefault(false)
-                val enqueued = if (copied) {
-                    runCatching { file.delete() }
-                    runCatching {
-                        if (owner == store.getActiveServer()) {
-                            store.enqueueAll(
-                                listOf(
-                                    OfflineQueueEntry(
-                                        id = entryId,
-                                        kind = "voice",
-                                        rawText = "",
-                                        userNote = "",
-                                        collectionId = "",
-                                        serverId = owner.id,
-                                        localFilePath = queuedFile.absolutePath,
-                                        filename = queuedFile.name,
-                                        mimeType = "audio/mp4",
-                                        durationSec = durSec,
-                                        createdAtMs = System.currentTimeMillis(),
-                                    )
-                                ),
-                                owner,
+                val queuedFile = File(store.offlineQueueDir, "$entryId.m4a")
+                val saved = runCatching {
+                    file.copyTo(queuedFile)
+                    check(queuedFile.length() > 0L && queuedFile.length() == file.length())
+                    store.enqueueAll(
+                        listOf(
+                            OfflineQueueEntry(
+                                id = entryId,
+                                kind = "voice",
+                                rawText = "",
+                                userNote = "",
+                                collectionId = "",
+                                serverId = owner.id,
+                                localFilePath = queuedFile.absolutePath,
+                                filename = queuedFile.name,
+                                mimeType = "audio/mp4",
+                                durationSec = durSec,
+                                createdAtMs = System.currentTimeMillis(),
                             )
-                            true
-                        } else false
-                    }.getOrDefault(false)
-                } else {
-                    false
-                }
-                if (enqueued) {
+                        ),
+                        owner,
+                    )
+                }.getOrDefault(false)
+                if (saved) {
+                    runCatching { file.delete() }
                     OfflineSyncWorker.scheduleNow(applicationContext, replace = true)
                 } else {
                     runCatching { queuedFile.delete() }
+                    android.util.Log.w("EchoBox", "Voice queue save failed, original recording retained")
                 }
-                val errText = if (enqueued) "网络异常，录音已加入离线续传队列" else "网络异常，录音暂存失败，请重试"
+                val errText = if (saved) "网络异常，录音已加入离线续传队列" else "录音暂存失败，已保留原录音"
                 val qJson = JSONObject().put("ok", false).put("error", errText).toString()
                 withContext(Dispatchers.Main) {
                     evalWebJs("window.EchoBoxWeb && window.EchoBoxWeb.onVoiceRecordResult(${JSONObject.quote(qJson)})")
@@ -747,6 +764,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun cancelNativeVoiceRecording() {
+        pendingMicOwner = null
+        if (stoppingVoice) return
+        voiceServerProfile = null
         voiceRecorder.cancel()
     }
 

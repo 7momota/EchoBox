@@ -135,7 +135,7 @@
       document.querySelectorAll('input[type=password], #mainApp textarea, #mainApp input:not([type]), #mainApp input[type=text], #mainApp input[type=search], #mainApp input[type=url], #mainApp input[type=file], #promptModalInput, #cmdPaletteInput, #searchInput, #ingestText, #ingestNote')
         .forEach(el => { el.value = ''; });
       ['graphHubsStrip','graphTelemetryHud','graphInspectorPane','dossierList','dossierDetailPane',
-       'radarQueryList','radarPlatformPicker','radarQueryPresetsStrip','radarFeedList','cookieProbeResults',
+       'radarQueryList','radarPlatformPicker','radarQueryPresetsStrip','radarPresetsStrip','radarFeedList','cookieProbeResults',
        'analyticsContainer','rulesList','llmStatusHint','asrStatusHint','cookieStatusHint',
        'sysStatusText','dbDiagBox','mcpConfigPreview','smartClusterBody','flashReviewBody','lightboxCaption','lightboxCounter','detailPagerIdx','studioPreviewBox','studioPresetDesc','promptBadge',
        'cmdPaletteList','nativeScreenshotsStrip','clipboardBanner','selectedDocBadge',
@@ -311,6 +311,10 @@
       document.getElementById('studioPreviewBox')?.classList.add('hidden');
       const kb = document.getElementById('btnSendKb');
       if (kb) { kb.disabled = false; kb.textContent = '提问知识库'; }
+      const testAllBtn = document.getElementById('btnTestAllCookies');
+      if (testAllBtn) { testAllBtn.disabled = false; testAllBtn.textContent = '一键检测全部'; }
+      const ingestBtn = document.getElementById('btnSendIngest');
+      if (ingestBtn) ingestBtn.disabled = false;
       document.querySelectorAll('#kbInput, #tab-kb .chat-chip').forEach(el => { el.disabled = false; });
       state.aiLens = 'default';
       state.aiResults.clear();
@@ -455,6 +459,7 @@
         for (const job of pendingReads.values()) if (job.prefetch) job.controller.abort();
       }
       if (resp.status === 401 && path !== '/api/v1/settings/pair/claim') {
+        try { window.EchoBoxNative?.clearNativeAuth?.(); } catch {}
         clearAuthSession(true);
         throw new Error('访问密码无效，请重新输入 ACCESS_TOKEN');
       }
@@ -501,6 +506,7 @@
         const resp = await fetch(url, { credentials: 'same-origin', redirect: 'error', headers });
         if (epoch !== sessionEpoch) return;
         if (resp.status === 401) {
+          try { window.EchoBoxNative?.clearNativeAuth?.(); } catch {}
           clearAuthSession(true);
           showToast('❌ 登录状态已失效，请重新输入 ACCESS_TOKEN');
           return;
@@ -538,12 +544,11 @@
     }
 
     function mediaUrl(relPath) {
-      const encoded = String(relPath || '')
-        .split('/')
-        .filter(Boolean)
-        .map(encodeURIComponent)
-        .join('/');
-      return `/api/v1/media/${encoded}`;
+      const normalized = String(relPath || '').replace(/^\/+/, '');
+      if (!normalized) return '';
+      const segments = normalized.split('/').filter(Boolean);
+      if (!segments.length || segments.some(seg => seg === '.' || seg === '..' || seg.includes('\\'))) return '';
+      return `/api/v1/media/${segments.map(encodeURIComponent).join('/')}`;
     }
 
     async function renderAuthGate(interactive = false) {

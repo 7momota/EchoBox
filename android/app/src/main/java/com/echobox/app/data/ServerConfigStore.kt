@@ -6,7 +6,9 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.File
+import java.security.MessageDigest
 import java.util.UUID
 
 data class ServerProfile(
@@ -32,7 +34,14 @@ data class OfflineQueueEntry(
     val attempts: Int = 0,
     val lastError: String = "",
     val pausedAuth: Boolean = false,
+    val authFingerprint: String = "",
+    val permanentlyFailed: Boolean = false,
 )
+
+internal sealed class QueueLoadResult {
+    data class Ok(val entries: List<OfflineQueueEntry>, val needsPin: Boolean = false) : QueueLoadResult()
+    object Corrupted : QueueLoadResult()
+}
 
 class ServerConfigStore private constructor(context: Context) {
     private val context = context.applicationContext
@@ -199,11 +208,16 @@ class ServerConfigStore private constructor(context: Context) {
     }
 
     fun deleteServer(id: String): Unit = synchronized(LOCK) {
+        val queue = loadOfflineQueueStrict() as? QueueLoadResult.Ok ?: return
+        val removedServer = getServers().firstOrNull { it.id == id } ?: return
         val list = getServers().filterNot { it.id == id }
-        if (list.isEmpty() || getOfflineQueue().any { it.serverId == id }) return
+        if (list.isEmpty() || queue.entries.any { it.serverId == id }) return
         saveServers(list)
         if (prefs.getString(KEY_ACTIVE_SERVER_ID, null) == id) {
             setActiveServerId(list.first().id)
+        }
+        synchronized(CACHE_LOCK) {
+            PrivateSnapshots.deleteForPrefix(offlineCacheDir, ServerTrust.keyForProfile(removedServer))
         }
     }
 
@@ -338,15 +352,27 @@ class ServerConfigStore private constructor(context: Context) {
     }
 
     // ==================== Persistent Offline Ingest Queue ====================
-    fun getOfflineQueue(): List<OfflineQueueEntry> = synchronized(LOCK) {
-        val raw = encrypted?.getString(KEY_OFFLINE_QUEUE, null) ?: return emptyList()
-        val originalOwner = getActiveServer().id
-        return try {
-            val arr = JSONArray(raw)
-            (0 until arr.length()).mapNotNull { i ->
-                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+    fun getOfflineQueue(): List<OfflineQueueEntry> =
+        (loadOfflineQueueStrict() as? QueueLoadResult.Ok)?.entries.orEmpty()
+
+    internal fun loadOfflineQueueStrict(): QueueLoadResult = synchronized(LOCK) {
+        try {
+            val raw = prefs.getString(KEY_OFFLINE_QUEUE, null)
+            if (raw.isNullOrBlank()) return@synchronized QueueLoadResult.Ok(emptyList())
+            val originalOwner = getActiveServer().id
+            val input = JSONTokener(raw)
+            val arr = input.nextValue() as? JSONArray ?: return@synchronized QueueLoadResult.Corrupted
+            if (input.nextClean() != '\u0000') return@synchronized QueueLoadResult.Corrupted
+            val ids = HashSet<String>()
+            var needsPin = false
+            val entries = List(arr.length()) { i ->
+                val o = arr.getJSONObject(i)
+                val id = o.optString("id", "")
+                val serverId = o.optString("serverId", "")
+                if (id.isBlank() || serverId.isBlank()) needsPin = true
+                require(id.isBlank() || ids.add(id))
                 OfflineQueueEntry(
-                    id = o.optString("id", UUID.randomUUID().toString()),
+                    id = id.ifBlank { UUID.randomUUID().toString() },
                     kind = o.optString("kind", "text"),
                     rawText = o.optString("rawText", ""),
                     userNote = o.optString("userNote", ""),
@@ -360,56 +386,65 @@ class ServerConfigStore private constructor(context: Context) {
                     attempts = o.optInt("attempts", 0),
                     lastError = o.optString("lastError", ""),
                     pausedAuth = o.optBoolean("pausedAuth", false),
-                    serverId = o.optString("serverId", "").ifBlank { originalOwner },
+                    authFingerprint = o.optString("authFingerprint", ""),
+                    permanentlyFailed = o.optBoolean("permanentlyFailed", false),
+                    serverId = serverId.ifBlank { originalOwner },
                 )
             }
+            QueueLoadResult.Ok(entries, needsPin)
         } catch (_: Exception) {
-            emptyList()
+            QueueLoadResult.Corrupted
         }
     }
 
-    fun pinExistingQueue() = synchronized(LOCK) {
-        val old = encrypted?.getString(KEY_OFFLINE_QUEUE, null) ?: return@synchronized
-        val entries = getOfflineQueue()
-        if (entries.isNotEmpty() && runCatching {
-            val rows = JSONArray(old)
-            rows.length() == entries.size && (0 until rows.length()).any {
-                rows.getJSONObject(it).optString("serverId").isBlank() || rows.getJSONObject(it).optString("id").isBlank()
-            }
-        }.getOrDefault(false)) saveOfflineQueue(entries)
+    fun pinExistingQueue(): Boolean = synchronized(LOCK) {
+        val queue = loadOfflineQueueStrict() as? QueueLoadResult.Ok ?: return@synchronized false
+        !queue.needsPin || saveOfflineQueue(queue.entries)
     }
 
     fun enqueueOffline(entry: OfflineQueueEntry) = enqueueAll(listOf(entry), getActiveServer())
 
-    fun enqueueAll(entries: List<OfflineQueueEntry>, owner: ServerProfile) = synchronized(LOCK) {
-        check(owner == getActiveServer() && entries.all { it.serverId.isBlank() || it.serverId == owner.id })
-        saveOfflineQueue(getOfflineQueue() + entries.map { it.copy(serverId = owner.id) })
+    fun enqueueAll(entries: List<OfflineQueueEntry>, owner: ServerProfile): Boolean = synchronized(LOCK) {
+        val current = loadOfflineQueueStrict() as? QueueLoadResult.Ok ?: return@synchronized false
+        if (owner != getActiveServer() || entries.any { it.serverId.isNotBlank() && it.serverId != owner.id }) {
+            return@synchronized false
+        }
+        val fingerprint = tokenFingerprint(owner.accessToken)
+        val added = entries.map {
+            it.copy(serverId = owner.id, authFingerprint = it.authFingerprint.ifBlank { fingerprint })
+        }
+        saveOfflineQueue(current.entries + added)
     }
 
     fun resumeAuthorized(server: ServerProfile) = synchronized(LOCK) {
         if (server.accessToken.isBlank() || server !in getServers()) return@synchronized
-        val queue = getOfflineQueue()
-        if (queue.any { it.serverId == server.id && it.pausedAuth }) {
-            saveOfflineQueue(queue.map {
-                if (it.serverId == server.id) it.copy(pausedAuth = false) else it
-            })
+        val queue = (loadOfflineQueueStrict() as? QueueLoadResult.Ok)?.entries ?: return@synchronized
+        val fingerprint = tokenFingerprint(server.accessToken)
+        fun canResume(entry: OfflineQueueEntry) = entry.serverId == server.id && entry.pausedAuth &&
+            !entry.permanentlyFailed && (entry.authFingerprint.isBlank() || entry.authFingerprint == fingerprint)
+        if (queue.any(::canResume)) {
+            saveOfflineQueue(queue.map { if (canResume(it)) it.copy(pausedAuth = false) else it })
         }
     }
 
     // Apply only claimed rows so concurrent shares and other server queues survive.
-    fun settle(updates: Map<String, OfflineQueueEntry?>) = synchronized(LOCK) {
-        val current = getOfflineQueue()
-        saveOfflineQueue(current.mapNotNull { if (updates.containsKey(it.id)) updates[it.id] else it })
+    fun settle(updates: Map<String, OfflineQueueEntry?>): Boolean = synchronized(LOCK) {
+        val current = (loadOfflineQueueStrict() as? QueueLoadResult.Ok)?.entries ?: return@synchronized false
+        val remaining = current.mapNotNull { if (updates.containsKey(it.id)) updates[it.id] else it }
+        if (!saveOfflineQueue(remaining)) return@synchronized false
         for (entry in current) {
             if (entry.id !in updates || updates[entry.id] != null || entry.localFilePath.isBlank()) continue
+            if (remaining.any { it.localFilePath == entry.localFilePath }) continue
             runCatching {
                 val file = File(entry.localFilePath).canonicalFile
                 if (file.parentFile == offlineQueueDir.canonicalFile) file.delete()
             }
         }
+        true
     }
 
-    private fun saveOfflineQueue(list: List<OfflineQueueEntry>) {
+    private fun saveOfflineQueue(list: List<OfflineQueueEntry>): Boolean = runCatching {
+        require(list.all { it.id.isNotBlank() } && list.distinctBy { it.id }.size == list.size)
         val arr = JSONArray()
         for (e in list) {
             arr.put(
@@ -424,6 +459,8 @@ class ServerConfigStore private constructor(context: Context) {
                     .put("attempts", e.attempts)
                     .put("lastError", e.lastError)
                     .put("pausedAuth", e.pausedAuth)
+                    .put("authFingerprint", e.authFingerprint)
+                    .put("permanentlyFailed", e.permanentlyFailed)
                     .put("localFilePath", e.localFilePath)
                     .put("filename", e.filename)
                     .put("mimeType", e.mimeType)
@@ -435,11 +472,19 @@ class ServerConfigStore private constructor(context: Context) {
         if (!prefs.edit().putString(KEY_OFFLINE_QUEUE, arr.toString()).commit()) {
             // SharedPreferences updates its memory map even on an unsuccessful disk write.
             prefs.edit().putString(KEY_OFFLINE_QUEUE, previous).commit()
-            error("无法保存离线队列")
+            return@runCatching false
         }
-    }
+        true
+    }.getOrDefault(false)
 
     companion object {
+        fun tokenFingerprint(token: String): String {
+            val clean = token.trim()
+            if (clean.isEmpty()) return ""
+            val digest = MessageDigest.getInstance("SHA-256").digest(clean.toByteArray(Charsets.UTF_8))
+            return digest.take(8).joinToString("") { "%02x".format(it) }
+        }
+
         @Volatile private var instance: ServerConfigStore? = null
 
         fun getInstance(context: Context): ServerConfigStore =

@@ -100,7 +100,8 @@ _DETAIL_LIGHT_COLS = (
 )
 _DUP_SELECT_COLS = (
     "rowid, id, status, source_type, parsed_title, user_note, created_at, "
-    "summary_tldr, summary_blocks_json, raw_text, category, tags_json, canonical_url"
+    "summary_tldr, summary_blocks_json, raw_text, parsed_content, parsed_meta_json, "
+    "category, tags_json, canonical_url"
 )
 _KB_CONTEXT_COLS = (
     "id, parsed_title, source_type, category, user_note, summary_tldr, "
@@ -559,18 +560,33 @@ class ItemService:
                         "UPDATE collections SET updated_at = ? WHERE id = ?",
                         [(ts, cid) for cid, ts in touched_cols.items()],
                     )
-                await (conn.commit() if mutated else conn.rollback())
+                if mutated:
+                    await conn.commit()
+                    staged_all.clear()  # Committed rows now own their uploads.
+                else:
+                    await conn.rollback()
+        except Exception:
+            if staged_all:
+                await asyncio.to_thread(_unlink_media_paths_sync, self.settings.media_path, staged_all, logger)
+            raise
 
-            if cleanup_staged:
+        if cleanup_staged:
+            try:
                 await asyncio.to_thread(_unlink_media_paths_sync, self.settings.media_path, cleanup_staged, logger)
-            if mutated:
-                self.db.bump_version()
-            for w in to_enqueue:
+            except Exception as exc:
+                logger.warning("Discarded upload cleanup failed (%s)", type(exc).__name__)
+        if mutated:
+            self.db.bump_version()
+        for w in to_enqueue:
+            try:
                 await self.queue_worker.enqueue(
                     item_id=w.item_id, reparse=True,
                     media_bytes=None if w.staged_rel else w.payload.media_bytes, priority=priority,
                 )
-                if self.event_bus is not None:
+            except Exception as exc:
+                logger.warning("Item %s remains pending after enqueue failure (%s)", w.item_id, type(exc).__name__)
+            if self.event_bus is not None:
+                try:
                     self.event_bus.publish(
                         "item_created",
                         {
@@ -579,10 +595,8 @@ class ItemService:
                             "connector": w.payload.connector, "raw_url": w.canonical_url or w.effective_url,
                         },
                     )
-        except Exception:
-            if staged_all:
-                await asyncio.to_thread(_unlink_media_paths_sync, self.settings.media_path, staged_all, logger)
-            raise
+                except Exception as exc:
+                    logger.warning("Item %s creation notification failed (%s)", w.item_id, type(exc).__name__)
 
         return [r for r in results if r is not None]
 
@@ -1112,7 +1126,8 @@ class ItemService:
             if not row:
                 return None
             hist_rows = await conn.execute_fetchall(
-                "SELECT role, content FROM item_chats WHERE item_id = ? ORDER BY created_at ASC, id ASC", (item_id,)
+                "SELECT role, content FROM item_chats WHERE item_id = ? ORDER BY created_at DESC, id DESC LIMIT 16",
+                (item_id,),
             )
 
         meta = _parse_json_dict(row["parsed_meta_json"])
@@ -1126,7 +1141,7 @@ class ItemService:
         reply_text, used_vision = await _call_with_optional_kwargs(
             self.llm_service.chat_with_item,
             item_context_text=_build_item_chat_context(row),
-            history=[{"role": r["role"], "content": r["content"]} for r in hist_rows],
+            history=[{"role": r["role"], "content": r["content"]} for r in reversed(hist_rows)],
             user_message=question, images=attachments, item_id=item_id, quality_audit=qa_dict,
         )
         uid, uts, aid, ats = new_id(), utc_now_iso(), new_id(), utc_now_iso()
@@ -1329,7 +1344,7 @@ class ItemService:
             if needs_fts:
                 fts_sql = (
                     "SELECT rowid, parsed_title, summary_tldr, raw_text, summary_blocks_json, "
-                    "user_note, category, tags_json, updated_at FROM items WHERE id = ?"
+                    "parsed_content, parsed_meta_json, user_note, category, tags_json, updated_at FROM items WHERE id = ?"
                 )
 
                 async def _prep_fts(row: Any) -> tuple[str, str, str]:
@@ -1602,9 +1617,15 @@ class ItemService:
     async def audit_item(self, item_id: str) -> bool:
         """Re-run ONLY Stage-2 quality & critical audit on a single item without re-scraping."""
         async with self.db.connect() as conn:
-            if not await _fetch_one(conn, "SELECT 1 FROM items WHERE id = ?", (item_id,)):
+            row = await _fetch_one(
+                conn, "SELECT updated_at, quality_level, quality_override FROM items WHERE id = ?", (item_id,)
+            )
+            if not row:
                 return False
-        await self.queue_worker.enqueue(item_id=item_id, reparse=False, audit_only=True, force_audit=True)
+        await self.queue_worker.enqueue(
+            item_id=item_id, reparse=False, audit_only=True, force_audit=True,
+            audit_baseline=(row["updated_at"], row["quality_level"], bool(row["quality_override"])),
+        )
         return True
 
     async def audit_backfill_unaudited(self, limit: int = 200) -> AuditBackfillResponse:
@@ -1651,7 +1672,7 @@ class ItemService:
         ph = ",".join("?" for _ in ids)
         sql = (
             f"SELECT rowid, id, parsed_title, summary_tldr, raw_text, summary_blocks_json, "
-            f"user_note, category, tags_json FROM items WHERE id IN ({ph}) ORDER BY id"
+            f"parsed_content, parsed_meta_json, user_note, category, tags_json FROM items WHERE id IN ({ph}) ORDER BY id"
         )
 
         def prepare(rows: Any) -> tuple[list[tuple[str, str, str]], list[tuple[Any, ...]]]:
@@ -1735,16 +1756,18 @@ class ItemService:
                 cid = (req.collection_id or "").strip()
                 if not cid:
                     raise ValueError("请指定目标专题合集 ID")
+                await conn.execute("BEGIN IMMEDIATE")
                 if not await _fetch_one(conn, "SELECT 1 FROM collections WHERE id = ?", (cid,)):
+                    await conn.rollback()
                     raise ValueError("目标专题合集不存在")
-                valid_ids = [r["id"] for r in await conn.execute_fetchall(f"SELECT id FROM items WHERE id IN ({ph})", ids)]
-                if valid_ids:
-                    await conn.executemany(
-                        "INSERT OR IGNORE INTO collection_items (collection_id, item_id, added_at) VALUES (?, ?, ?)",
-                        [(cid, iid, now) for iid in valid_ids],
-                    )
+                cur = await conn.execute(
+                    "INSERT OR IGNORE INTO collection_items (collection_id, item_id, added_at) "
+                    f"SELECT ?, id, ? FROM items WHERE id IN ({ph})",
+                    [cid, now, *ids],
+                )
+                affected = cur.rowcount
+                if affected > 0:
                     await conn.execute("UPDATE collections SET updated_at = ? WHERE id = ?", (now, cid))
-                    affected = len(valid_ids)
             elif req.action == "add_tag":
                 clean_tag = _normalize_tag(req.tag or "")
                 if not clean_tag:

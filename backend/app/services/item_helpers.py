@@ -198,9 +198,15 @@ def _summary_blocks_search_text(raw_json: str | None) -> str | None:
 
 
 def _item_search_text(row: Any, user_note: str | None) -> str:
-    text = _summary_blocks_search_text(row["summary_blocks_json"])
-    if text is None:
-        text = row["summary_tldr"] or row["raw_text"] or ""
+    keys = row.keys()
+    content = row["parsed_content"] if "parsed_content" in keys else None
+    meta = _parse_json_dict(row["parsed_meta_json"]) if "parsed_meta_json" in keys else {}
+    if content and meta.get("local_summary_only"):
+        text = content
+    else:
+        text = _summary_blocks_search_text(row["summary_blocks_json"])
+        if not text:
+            text = content or row["summary_tldr"] or row["raw_text"] or ""
     return f"{text}\n{user_note}".strip() if user_note else text
 
 

@@ -157,34 +157,36 @@ class EchoBoxJsBridge(
     }
 
     @JavascriptInterface
-    fun queueOfflineIngest(payloadJson: String) {
-        if (!activity.canUseNativeBridge()) return
+    fun queueOfflineIngest(payloadJson: String): Boolean {
+        if (!activity.canUseNativeBridge()) return false
         val owner = store.getActiveServer()
+        val saved = try {
+            val j = JSONObject(payloadJson)
+            val entry = OfflineQueueEntry(
+                id = UUID.randomUUID().toString(),
+                kind = "text",
+                rawText = j.optString("raw_text", ""),
+                userNote = j.optString("user_note", ""),
+                collectionId = j.optString("collection_id", ""),
+                localFilePath = "",
+                filename = "",
+                mimeType = "text/plain",
+                durationSec = 0.0,
+                createdAtMs = System.currentTimeMillis(),
+                serverId = owner.id,
+            )
+            if (!activity.canUseNativeBridge() || owner != store.getActiveServer()) return false
+            store.enqueueAll(listOf(entry), owner)
+        } catch (_: Exception) {
+            false
+        }
+        if (!saved) return false
         val appContext = activity.applicationContext
         ioScope.launch {
-            try {
-                val j = JSONObject(payloadJson)
-                val entry = OfflineQueueEntry(
-                    id = UUID.randomUUID().toString(),
-                    kind = "text",
-                    rawText = j.optString("raw_text", ""),
-                    userNote = j.optString("user_note", ""),
-                    collectionId = j.optString("collection_id", ""),
-                    localFilePath = "",
-                    filename = "",
-                    mimeType = "text/plain",
-                    durationSec = 0.0,
-                    createdAtMs = System.currentTimeMillis(),
-                    serverId = owner.id,
-                )
-                if (owner == store.getActiveServer()) {
-                    store.enqueueAll(listOf(entry), owner)
-                    ShareUploadCoordinator.kick(appContext)
-                    OfflineSyncWorker.scheduleNow(appContext, replace = true)
-                }
-            } catch (_: Exception) {
-            }
+            ShareUploadCoordinator.kick(appContext)
+            OfflineSyncWorker.scheduleNow(appContext, replace = true)
         }
+        return true
     }
 
     @JavascriptInterface
@@ -244,17 +246,16 @@ class EchoBoxJsBridge(
 
     @JavascriptInterface
     fun syncTokenFromWeb(token: String) {
-        if (!activity.canUseNativeBridge() || token.isBlank()) return
-        ioScope.launch {
-            activity.changeLogin(token)
-        }
+        if (token.isBlank() || !activity.canUseNativeBridge()) return
+        val targetServer = activity.currentActiveServerId() ?: return
+        // JavaBridge already runs off the UI thread. Preserve its call order.
+        activity.changeLogin(token, expectedServerId = targetServer)
     }
 
     @JavascriptInterface
     fun clearNativeAuth() {
         if (!activity.canUseNativeBridge()) return
-        ioScope.launch {
-            activity.changeLogin("")
-        }
+        val targetServer = activity.currentActiveServerId() ?: return
+        activity.changeLogin("", expectedServerId = targetServer, allowWhenNotReady = true)
     }
 }

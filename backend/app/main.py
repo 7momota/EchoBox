@@ -9,7 +9,7 @@ import secrets
 import logging
 from functools import lru_cache
 import time
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -57,7 +57,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "4.6.0"
+APP_VERSION = "4.6.1"
 
 _GZIP_BYPASS_PREFIXES = (
     "/api/v1/media/",
@@ -101,7 +101,7 @@ class SmartGZipMiddleware:
             if (
                 path == "/"
                 or path.endswith("/events/stream")
-                or path.endswith("/export")
+                or path.endswith(("/export", "/export/all"))
                 or path.startswith(_GZIP_BYPASS_PREFIXES)
                 or not _accepts_gzip(_asgi_accept_encoding(scope))
             ):
@@ -315,55 +315,69 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        settings.media_path.mkdir(parents=True, exist_ok=True)
-        settings.releases_path.mkdir(parents=True, exist_ok=True)
-        try:
-            await asyncio.to_thread(_ui)
-        except FileNotFoundError:
-            logger.debug("UI bundle prewarm skipped: web assets not found")
-        container.db.enable_pool()
-        await container.db.init()
-        try:
-            await container.intelligence_service.backfill_entities_if_needed()
-        except Exception as exc:
-            logger.debug("Initial entity graph backfill skipped: %s", exc)
-        await container.queue_worker.start()
-        await container.digest_service.start_scheduler()
-        if settings.access_token.strip() in _PLACEHOLDER_TOKENS:
-            logger.warning("SECURITY WARNING: ACCESS_TOKEN is still set to a default/template value; change it in .env!")
-        if settings.app_secret.strip() in _PLACEHOLDER_SECRETS:
-            logger.warning("SECURITY WARNING: APP_SECRET is still set to a default/template value; change it in .env!")
-        if container.settings_service.kf_gate.mode == "unrestricted":
-            logger.warning(
-                "SECURITY NOTE: WeCom KF is enabled without WECOM_KF_ALLOWED_EXTERNAL_USERIDS allowlist."
-            )
-        logger.info(
-            "EchoBox %s started (workers=%d, wecom=%s, wecom_kf=%s, mcp=/mcp, parsers=%d)",
-            APP_VERSION,
-            container.queue_worker.concurrency,
-            container.connectors.wecom.is_enabled(),
-            container.connectors.wecom_kf.is_enabled(),
-            len(container.parser_registry.list_supported_types()),
-        )
-        container.event_bus.latest_apk_code = get_latest_apk_code(settings.releases_path)
-        release_watcher = asyncio.create_task(watch_app_releases(container))
-        try:
-            yield
-        finally:
-            release_watcher.cancel()
-            await asyncio.gather(release_watcher, return_exceptions=True)
-            await shutdown_webhook_tasks()
-            await container.digest_service.stop_scheduler()
-            await container.queue_worker.stop()
-            await _pw_manager.close()
-            await container.llm_service.close()
-            from app.parsers import asr_utils
+        from app.parsers import asr_utils
 
+        async def cleanup(callback):
+            try:
+                await callback()
+            except Exception as exc:
+                logger.warning("Shutdown of %s failed (%s)", callback.__name__, type(exc).__name__)
+
+        async with AsyncExitStack() as stack:
+            def register(callback):
+                stack.push_async_callback(cleanup, callback)
+
+            # Register before starting so even partially initialized services unwind.
+            register(container.db.close)
+            register(close_shared_http_client)
             close_asr = getattr(asr_utils, "close_asr_http_client", None)
             if callable(close_asr):
-                await close_asr()
-            await close_shared_http_client()
-            await container.db.close()
+                register(close_asr)
+            register(container.llm_service.close)
+            register(_pw_manager.close)
+
+            settings.media_path.mkdir(parents=True, exist_ok=True)
+            settings.releases_path.mkdir(parents=True, exist_ok=True)
+            try:
+                await asyncio.to_thread(_ui)
+            except FileNotFoundError:
+                logger.debug("UI bundle prewarm skipped: web assets not found")
+            container.db.enable_pool()
+            await container.db.init()
+            try:
+                await container.intelligence_service.backfill_entities_if_needed()
+            except Exception as exc:
+                logger.debug("Initial entity graph backfill skipped: %s", type(exc).__name__)
+            register(container.queue_worker.stop)
+            await container.queue_worker.start()
+            register(container.digest_service.stop_scheduler)
+            await container.digest_service.start_scheduler()
+            register(shutdown_webhook_tasks)
+            if settings.access_token.strip() in _PLACEHOLDER_TOKENS:
+                logger.warning("SECURITY WARNING: ACCESS_TOKEN is still set to a default/template value; change it in .env!")
+            if settings.app_secret.strip() in _PLACEHOLDER_SECRETS:
+                logger.warning("SECURITY WARNING: APP_SECRET is still set to a default/template value; change it in .env!")
+            if container.settings_service.kf_gate.mode == "unrestricted":
+                logger.warning(
+                    "SECURITY NOTE: WeCom KF is enabled without WECOM_KF_ALLOWED_EXTERNAL_USERIDS allowlist."
+                )
+            logger.info(
+                "EchoBox %s started (workers=%d, wecom=%s, wecom_kf=%s, mcp=/mcp, parsers=%d)",
+                APP_VERSION,
+                container.queue_worker.concurrency,
+                container.connectors.wecom.is_enabled(),
+                container.connectors.wecom_kf.is_enabled(),
+                len(container.parser_registry.list_supported_types()),
+            )
+            container.event_bus.latest_apk_code = get_latest_apk_code(settings.releases_path)
+            release_watcher = asyncio.create_task(watch_app_releases(container))
+
+            async def stop_watcher():
+                release_watcher.cancel()
+                await asyncio.gather(release_watcher, return_exceptions=True)
+
+            register(stop_watcher)
+            yield
 
     app = FastAPI(
         title="EchoBox Personal Intelligence OS · 接口面板",

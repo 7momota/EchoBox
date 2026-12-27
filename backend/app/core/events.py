@@ -10,6 +10,7 @@ from typing import Any, AsyncIterator
 
 logger = logging.getLogger(__name__)
 
+_TERMINAL_STAGES = ("completed", "degraded", "failed", "done", "error")
 _MAX_STAGES = 256
 _REPLAY_CAPACITY = 128
 
@@ -36,7 +37,7 @@ class EventBus:
     def __init__(self, max_queue_size: int = 64, max_subscribers: int = 64) -> None:
         self.max_subscribers = max_subscribers
         self._max_queue_size = max_queue_size
-        self._subscribers: set[asyncio.Queue[tuple[str, str]]] = set()
+        self._subscribers: set[asyncio.Queue[tuple[str, str, bool]]] = set()
         self._stages: dict[str, PipelineStageState] = {}
         self._replay: deque[tuple[int, str, str | None, str]] = deque(maxlen=_REPLAY_CAPACITY)
         self._seq: int = 0
@@ -64,7 +65,7 @@ class EventBus:
         ]
 
     def set_stage(self, item_id: str, stage: str, detail: str = "") -> None:
-        if stage in ("completed", "degraded", "failed"):
+        if stage in _TERMINAL_STAGES:
             self._stages.pop(item_id, None)
         else:
             self._stages.pop(item_id, None)
@@ -77,11 +78,11 @@ class EventBus:
         )
 
     @staticmethod
-    def _enqueue_bounded(q: asyncio.Queue[tuple[str, str]], item: tuple[str, str]) -> None:
+    def _enqueue_bounded(q: asyncio.Queue[tuple[str, str, bool]], item: tuple[str, str, bool]) -> None:
         if not q.full():
             q.put_nowait(item)
             return
-        queued: list[tuple[str, str]] = []
+        queued: list[tuple[str, str, bool]] = []
         while True:
             try:
                 queued.append(q.get_nowait())
@@ -89,11 +90,11 @@ class EventBus:
                 break
         # Preferentially evict the oldest intermediate item_stage frame instead of
         # critical terminal/update events (item_completed, item_created, app_update_available).
-        drop_idx = next((idx for idx, (ev, _) in enumerate(queued) if ev == "item_stage"), None)
+        drop_idx = next((idx for idx, (_, _, intermediate) in enumerate(queued) if intermediate), None)
         if drop_idx is not None:
             del queued[drop_idx]
             queued.append(item)
-        elif item[0] != "item_stage":
+        elif not item[2]:
             if queued:
                 del queued[0]
             queued.append(item)
@@ -108,8 +109,9 @@ class EventBus:
         item_id = str(data.get("item_id") or "") or None if event == "item_stage" else None
         self._replay.append((seq, event, item_id, frame))
 
-        item = (event, frame)
-        dead: list[asyncio.Queue[tuple[str, str]]] = []
+        intermediate = event == "item_stage" and data.get("stage") not in _TERMINAL_STAGES
+        item = (event, frame, intermediate)
+        dead: list[asyncio.Queue[tuple[str, str, bool]]] = []
         for q in list(self._subscribers):
             try:
                 self._enqueue_bounded(q, item)
@@ -151,11 +153,10 @@ class EventBus:
         """Yield SSE-formatted event frames with optional Last-Event-ID replay and keep-alive comments."""
         if self.subscriber_count >= self.max_subscribers:
             raise SubscriberLimitError
-        q: asyncio.Queue[tuple[str, str]] = asyncio.Queue(maxsize=self._max_queue_size)
+        q: asyncio.Queue[tuple[str, str, bool]] = asyncio.Queue(maxsize=self._max_queue_size)
         self._subscribers.add(q)
-        # Snapshot replay frames synchronously right after registering q so no event is missed or duplicated.
-        replay_frames = self._collect_replay_frames(last_event_id)
         try:
+            replay_frames = self._collect_replay_frames(last_event_id)
             # Initial handshake frame carrying any currently active pipeline jobs
             hello = json.dumps(
                 {"connected": True, "active_stages": self.get_active_stages(), "latest_apk_code": latest_apk_code},
@@ -167,7 +168,7 @@ class EventBus:
                 yield frame
             while True:
                 try:
-                    _, frame = await asyncio.wait_for(q.get(), timeout=heartbeat_sec)
+                    _, frame, _ = await asyncio.wait_for(q.get(), timeout=heartbeat_sec)
                     yield frame
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"

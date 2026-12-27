@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -24,6 +25,8 @@ from app.models.schemas import (
     CollectionSuggestion,
 )
 from app.services.item_service import ItemService
+
+logger = logging.getLogger(__name__)
 
 _EXPORT_ITEM_COLS = (
     "i.id, i.connector, i.source_type, i.raw_url, i.user_note, i.media_path, "
@@ -157,6 +160,9 @@ def _write_zip_to_target(
     pad_width = max(2, len(str(max(1, total))))
     entry_lines: list[str] = []
     written_assets: set[str] = set()
+    expected_assets = 0
+    bundled_assets = 0
+    missing_assets: list[str] = []
     media_root_res = media_root.resolve()
 
     with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -165,19 +171,25 @@ def _write_zip_to_target(
             asset_links: list[tuple[str, str]] = []
 
             def _bundle_file(rel: str | None, label: str, links=asset_links) -> None:
+                nonlocal expected_assets, bundled_assets
                 if not rel:
                     return
+                expected_assets += 1
+                name = re.split(r"[\\/]", rel)[-1]
+                name = re.sub(r"[^\w. ()-]", "_", name)[:120] or "附件"
                 try:
                     src = (media_root_res / rel).resolve()
                     if not src.is_relative_to(media_root_res) or not src.is_file():
+                        missing_assets.append(f"{name}（缺失）")
                         return
                     arc_rel = f"assets/{src.name}"
                     if arc_rel not in written_assets:
                         zf.write(src, arcname=arc_rel)
                         written_assets.add(arc_rel)
                     links.append((label, arc_rel))
-                except (ValueError, OSError):
-                    return
+                    bundled_assets += 1
+                except (ValueError, OSError, RuntimeError):
+                    missing_assets.append(f"{name}（读取失败）")
 
             _bundle_file(r.get("media_path"), "原文件/原图")
             try:
@@ -199,6 +211,13 @@ def _write_zip_to_target(
             )
 
         index_lines = [f"# {archive_title}", "", f"共导出 **{len(entry_lines)}** 条情报。", "", *entry_lines]
+        if missing_assets:
+            logger.warning("Collection export bundled %d/%d attachment references", bundled_assets, expected_assets)
+            index_lines.extend(["", "## 导出完整性提示", "",
+                                f"已打包附件引用 {bundled_assets}/{expected_assets}，以下附件未能导出：", ""])
+            index_lines.extend(f"- {name}" for name in missing_assets[:50])
+            if len(missing_assets) > 50:
+                index_lines.append(f"- 另有 {len(missing_assets) - 50} 项未列出")
         zf.writestr("README.md", ("\n".join(index_lines) + "\n").encode("utf-8"))
 
 

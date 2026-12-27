@@ -43,6 +43,26 @@ data class DrainOutcome(
     val permanentFailedCount: Int = 0,
 )
 
+internal class UploadClaims {
+    private val inFlightOwners = HashMap<String, String>()
+
+    // Load under the same lock as release so a stale snapshot cannot reclaim a settled row.
+    @Synchronized
+    fun claimBatch(claimToken: String, load: () -> List<OfflineQueueEntry>?): List<OfflineQueueEntry>? {
+        val available = load()?.filter { it.id !in inFlightOwners } ?: return null
+        val batch = available.filter { it.kind == "text" }.ifEmpty { available }
+        for (entry in batch) inFlightOwners[entry.id] = claimToken
+        return batch
+    }
+
+    @Synchronized
+    fun releaseClaim(claimedIds: List<String>, claimToken: String) {
+        for (id in claimedIds) {
+            if (inFlightOwners[id] == claimToken) inFlightOwners.remove(id)
+        }
+    }
+}
+
 /**
  * Application-scoped upload coordinator decoupled from ShareReceiveActivity lifecycle.
  * Guarantees idempotent external_msg_id uploads, bounded concurrency, batch text ingest,
@@ -68,8 +88,7 @@ object ShareUploadCoordinator {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val uploadSemaphore = Semaphore(2)
-    private val claimLock = Any()
-    private val inFlightIds = HashSet<String>()
+    private val claims = UploadClaims()
 
     fun externalMsgId(entry: OfflineQueueEntry): String = "android_share:${entry.id}"
 
@@ -87,7 +106,7 @@ object ShareUploadCoordinator {
         val appContext = context.applicationContext
         val store = ServerConfigStore.getInstance(appContext)
         if (!store.storageAvailable) return DrainOutcome(retryNeeded = true)
-        store.pinExistingQueue()
+        if (!store.pinExistingQueue()) return DrainOutcome(retryNeeded = true)
 
         var totalSynced = 0
         var anyRetryNeeded = false
@@ -98,56 +117,35 @@ object ShareUploadCoordinator {
 
         while (true) {
             val servers = store.getServers().associateBy { it.id }
-            val queue = store.getOfflineQueue()
-            if (queue.isEmpty()) break
-
-            val claimable = queue.filter { entry ->
-                !entry.pausedAuth &&
-                    entry.id !in attemptedThisPass &&
-                    servers[entry.serverId]?.accessToken?.isNotBlank() == true
-            }
-            if (claimable.isEmpty()) break
-
-            // 1) Drain text entries first in batches of up to 10 per server
-            val claimedText = synchronized(claimLock) {
-                claimable.filter { it.kind == "text" && it.id !in inFlightIds }.also { list ->
-                    list.forEach {
-                        inFlightIds.add(it.id)
-                        attemptedThisPass.add(it.id)
-                    }
+            val fingerprints = servers.mapValues { ServerConfigStore.tokenFingerprint(it.value.accessToken) }
+            val claimToken = UUID.randomUUID().toString()
+            val claimed = claims.claimBatch(claimToken) {
+                val queue = store.loadOfflineQueueStrict() as? QueueLoadResult.Ok ?: return@claimBatch null
+                queue.entries.filter { entry ->
+                    val fingerprint = fingerprints[entry.serverId]
+                    !entry.pausedAuth && !entry.permanentlyFailed && !fingerprint.isNullOrBlank() &&
+                        (entry.authFingerprint.isBlank() || entry.authFingerprint == fingerprint) &&
+                        entry.id !in attemptedThisPass
                 }
-            }
-            if (claimedText.isNotEmpty()) {
-                val textOutcome = drainTextBatches(store, servers, claimedText)
-                totalSynced += textOutcome.syncedCount
-                anyRetryNeeded = anyRetryNeeded || textOutcome.retryNeeded
-                anyAuthPaused = anyAuthPaused || textOutcome.authPaused
-                totalPermanentFailed += textOutcome.permanentFailedCount
-                if (textOutcome.lastPermanentError.isNotBlank()) {
-                    lastPermanentError = textOutcome.lastPermanentError
+            } ?: return DrainOutcome(totalSynced, true, anyAuthPaused, totalPermanentFailed)
+            if (claimed.isEmpty()) break
+            val claimedIds = claimed.map { it.id }
+            val outcome = try {
+                attemptedThisPass.addAll(claimedIds)
+                if (claimed.first().kind == "text") {
+                    drainTextBatches(store, servers, claimed)
+                } else {
+                    drainMediaEntries(store, servers, claimed)
                 }
-                continue
+            } finally {
+                // Parent cancellation can prevent every async child from starting.
+                claims.releaseClaim(claimedIds, claimToken)
             }
-
-            // 2) Then drain media/voice entries concurrently (bounded by Semaphore(2))
-            val claimedMedia = synchronized(claimLock) {
-                claimable.filter { it.kind != "text" && it.id !in inFlightIds }.also { list ->
-                    list.forEach {
-                        inFlightIds.add(it.id)
-                        attemptedThisPass.add(it.id)
-                    }
-                }
-            }
-            if (claimedMedia.isEmpty()) break
-
-            val mediaOutcome = drainMediaEntries(store, servers, claimedMedia)
-            totalSynced += mediaOutcome.syncedCount
-            anyRetryNeeded = anyRetryNeeded || mediaOutcome.retryNeeded
-            anyAuthPaused = anyAuthPaused || mediaOutcome.authPaused
-            totalPermanentFailed += mediaOutcome.permanentFailedCount
-            if (mediaOutcome.lastPermanentError.isNotBlank()) {
-                lastPermanentError = mediaOutcome.lastPermanentError
-            }
+            totalSynced += outcome.syncedCount
+            anyRetryNeeded = anyRetryNeeded || outcome.retryNeeded
+            anyAuthPaused = anyAuthPaused || outcome.authPaused
+            totalPermanentFailed += outcome.permanentFailedCount
+            if (outcome.lastPermanentError.isNotBlank()) lastPermanentError = outcome.lastPermanentError
         }
 
         if (totalSynced > 0) {
@@ -227,15 +225,7 @@ object ShareUploadCoordinator {
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
-                        val updates = batch.associate { entry ->
-                            entry.id to nextRetryState(entry, "网络或响应异常")
-                        }
-                        runCatching { store.settle(updates) }
-                        BatchStats(retryNeeded = updates.values.any { it != null })
-                    } finally {
-                        synchronized(claimLock) {
-                            batch.forEach { inFlightIds.remove(it.id) }
-                        }
+                        settleBatchResults(store, batch, List(batch.size) { IngestResult(false, error = "网络或响应异常") })
                     }
                 }
             }.awaitAll()
@@ -263,11 +253,10 @@ object ShareUploadCoordinator {
                             val file = File(entry.localFilePath)
                             val canonicalParent = runCatching { file.canonicalFile.parentFile }.getOrNull()
                             if (queueRoot == null || canonicalParent != queueRoot || !file.isFile || file.length() <= 0L) {
-                                runCatching { store.settle(mapOf(entry.id to null)) }
-                                return@withPermit BatchStats(
-                                    permanentFailedCount = 1,
-                                    lastPermanentError = "本地暂存文件已失效：${entry.filename.ifBlank { "附件" }}",
-                                )
+                                val error = "本地暂存文件已失效：${entry.filename.ifBlank { "附件" }}"
+                                val failed = entry.copy(permanentlyFailed = true, lastError = error)
+                                if (!store.settle(mapOf(entry.id to failed))) return@withPermit BatchStats(retryNeeded = true)
+                                return@withPermit BatchStats(permanentFailedCount = 1, lastPermanentError = error)
                             }
 
                             val api = EchoBoxApiClient(store, server)
@@ -276,8 +265,7 @@ object ShareUploadCoordinator {
                             // Reconcile already-committed large media before re-uploading on retry
                             if (entry.attempts > 0 && file.length() > RECEIPT_CHECK_MIN_BYTES) {
                                 if (api.checkReceipt(msgId)) {
-                                    runCatching { store.settle(mapOf(entry.id to null)) }
-                                    return@withPermit BatchStats(syncedCount = 1)
+                                    return@withPermit settleBatchResults(store, listOf(entry), listOf(IngestResult(true)))
                                 }
                             }
 
@@ -305,13 +293,7 @@ object ShareUploadCoordinator {
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
-                        val updated = nextRetryState(entry, "网络或响应异常")
-                        runCatching { store.settle(mapOf(entry.id to updated)) }
-                        BatchStats(retryNeeded = updated != null)
-                    } finally {
-                        synchronized(claimLock) {
-                            inFlightIds.remove(entry.id)
-                        }
+                        settleBatchResults(store, listOf(entry), listOf(IngestResult(false, error = "网络或响应异常")))
                     }
                 }
             }.awaitAll()
@@ -347,16 +329,17 @@ object ShareUploadCoordinator {
                     )
                     authPaused = true
                 }
-                res.httpCode in setOf(400, 413, 415, 422) || (!res.retryable && res.httpCode in 400..499) -> {
-                    updates[entry.id] = null
+                !res.retryable && res.httpCode in 400..499 -> {
+                    val error = res.error.ifBlank { "HTTP ${res.httpCode}" }
+                    updates[entry.id] = entry.copy(permanentlyFailed = true, lastError = error)
                     permanentFailed++
                     val label = entry.filename.ifBlank { entry.rawText.take(28) }.ifBlank { "内容" }
-                    lastPermanentError = "${label}：${res.error.ifBlank { "HTTP ${res.httpCode}" }}"
+                    lastPermanentError = "$label：$error"
                 }
                 else -> {
                     val next = nextRetryState(entry, res.error.ifBlank { "网络异常" })
                     updates[entry.id] = next
-                    if (next == null) {
+                    if (next.permanentlyFailed) {
                         permanentFailed++
                         val label = entry.filename.ifBlank { entry.rawText.take(28) }.ifBlank { "内容" }
                         lastPermanentError = "${label}：多次重试仍未成功"
@@ -367,7 +350,7 @@ object ShareUploadCoordinator {
             }
         }
 
-        runCatching { store.settle(updates) }
+        if (!store.settle(updates)) return BatchStats(retryNeeded = true)
         return BatchStats(
             syncedCount = synced,
             retryNeeded = retryNeeded,
@@ -377,10 +360,13 @@ object ShareUploadCoordinator {
         )
     }
 
-    private fun nextRetryState(entry: OfflineQueueEntry, errorMsg: String): OfflineQueueEntry? {
+    internal fun nextRetryState(entry: OfflineQueueEntry, errorMsg: String): OfflineQueueEntry {
         val nextAttempts = entry.attempts + 1
-        return if (nextAttempts >= MAX_ATTEMPTS) null
-        else entry.copy(attempts = nextAttempts, lastError = errorMsg)
+        return entry.copy(
+            attempts = nextAttempts,
+            lastError = errorMsg,
+            permanentlyFailed = entry.permanentlyFailed || nextAttempts >= MAX_ATTEMPTS,
+        )
     }
 
     private fun mergeStats(items: List<BatchStats>): BatchStats {
@@ -588,8 +574,9 @@ object ShareUploadCoordinator {
     fun pruneOrphanedStagedFiles(context: Context) {
         val store = ServerConfigStore.getInstance(context.applicationContext)
         if (!store.storageAvailable) return
+        val queue = store.loadOfflineQueueStrict() as? QueueLoadResult.Ok ?: return
         val dir = store.offlineQueueDir
-        val referenced = store.getOfflineQueue()
+        val referenced = queue.entries
             .mapNotNull { entry ->
                 entry.localFilePath.takeIf { it.isNotBlank() }?.let {
                     runCatching { File(it).canonicalPath }.getOrNull()

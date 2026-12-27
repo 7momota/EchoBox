@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import math
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -400,6 +401,8 @@ async def ingest_voice(
     ),
     container: AppContainer = Depends(get_container),
 ) -> IngestResponse:
+    if duration_sec is not None and not (math.isfinite(duration_sec) and 0 <= duration_sec <= 86400):
+        raise HTTPException(status_code=422, detail="录音时长参数无效")
     raw_bytes = await file.read(MAX_VOICE_UPLOAD_BYTES + 1)
     if not raw_bytes:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="上传的录音文件为空")
@@ -417,7 +420,7 @@ async def ingest_voice(
         "filename": filename,
         "card_title": (clean_note[:36] if clean_note else "语音速记"),
     }
-    if duration_sec is not None and duration_sec >= 0:
+    if duration_sec is not None:
         extra["duration_sec"] = round(float(duration_sec), 1)
     payload = IngestPayload(
         connector=(connector or "app_voice").strip() or "app_voice",

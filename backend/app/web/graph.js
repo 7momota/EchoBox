@@ -990,14 +990,14 @@
     ];
 
     function _radarPlatformMeta(pid) {
-      const list = state.radarPlatforms?.length ? state.radarPlatforms : _DEFAULT_RADAR_PLATFORMS;
+      const list = (Array.isArray(state.radarPlatforms) && state.radarPlatforms.length) ? state.radarPlatforms : _DEFAULT_RADAR_PLATFORMS;
       return list.find(p => p.id === pid) || _DEFAULT_RADAR_PLATFORMS.find(p => p.id === pid) || { id: pid, label: pid, icon: '📡', needs_cookie: false, cookie_configured: false };
     }
 
     function renderRadarPlatformPicker() {
       const picker = document.getElementById('radarPlatformPicker');
       if (!picker) return;
-      const plats = state.radarPlatforms?.length ? state.radarPlatforms : _DEFAULT_RADAR_PLATFORMS;
+      const plats = (Array.isArray(state.radarPlatforms) && state.radarPlatforms.length) ? state.radarPlatforms : _DEFAULT_RADAR_PLATFORMS;
       if (!Array.isArray(state.radarSelectedPlatforms) || !state.radarSelectedPlatforms.length) {
         state.radarSelectedPlatforms = plats.map(p => p.id);
       }
@@ -1058,7 +1058,7 @@
 
     function renderRadarQueryList(listEl) {
       if (!listEl) return;
-      const list = state.radarQueries || [];
+      const list = Array.isArray(state.radarQueries) ? state.radarQueries : [];
       if (!list.length) {
         listEl.innerHTML = '<div class="card empty">🔥 尚未配置关键词探测任务。在上方输入关键词、勾选小黑盒 / 完美世界竞技 / B站 / 小红书 / 抖音并设定频率，即可自动追踪全网最新消息！</div>';
         return;
@@ -1068,8 +1068,8 @@
         const stTxt = !q.is_enabled ? '已暂停' : (q.last_status === 'error' ? '异常' : (q.last_status === 'partial' ? '部分异常' : '探测中'));
         const kwChips = String(q.keywords || '').split(/[,，|;；\r\n]+/).map(s => s.trim()).filter(Boolean)
           .map(kw => `<span class="radar-kw-chip"># ${esc(kw)}</span>`).join('');
-        const pStatusMap = q.platform_status || {};
-        const platStrip = (q.platforms || []).map(pid => {
+        const pStatusMap = (q.platform_status && typeof q.platform_status === 'object') ? q.platform_status : {};
+        const platStrip = (Array.isArray(q.platforms) ? q.platforms : []).map(pid => {
           const meta = _radarPlatformMeta(pid);
           const st = pStatusMap[pid];
           if (st) {
@@ -1118,11 +1118,12 @@
 
     function renderRadarFeedList(listEl) {
       if (!listEl) return;
-      if (!state.radarFeeds.length) {
+      const feeds = Array.isArray(state.radarFeeds) ? state.radarFeeds : [];
+      if (!feeds.length) {
         listEl.innerHTML = '<div class="card empty">📡 尚未配置 RSS / Atom 订阅源，可点上方预设或粘贴任意订阅链接自动巡检。</div>';
         return;
       }
-      listEl.innerHTML = state.radarFeeds.map(f => {
+      listEl.innerHTML = feeds.map(f => {
         const stCls = f.last_status === 'error' ? 'b-failed' : (f.is_enabled ? 'radar-st-active' : 'radar-st-paused');
         const stTxt = f.last_status === 'error' ? '异常' : (f.is_enabled ? '巡检中' : '已暂停');
         return `
@@ -1159,6 +1160,7 @@
       const presetEl = document.getElementById('radarPresetsStrip');
       const qPresetEl = document.getElementById('radarQueryPresetsStrip');
       if (!document.getElementById('radarPlatformPicker')?.childElementCount) renderRadarPlatformPicker();
+      let rendering = false;
       try {
         const [queries, platforms, qPresets, feeds, presets] = await Promise.all([
           tabRead('/api/v1/radar/queries', 'radar'),
@@ -1167,12 +1169,14 @@
           tabRead('/api/v1/radar/feeds', 'radar'),
           state.radarPresets.length ? Promise.resolve(state.radarPresets) : tabRead('/api/v1/radar/presets', 'radar'),
         ]);
-        if (unchanged('Radar', [queries, platforms, qPresets, feeds, presets])) return;
-        state.radarQueries = queries || [];
+        const nextSig = [queries, platforms, qPresets, feeds, presets];
+        if (signatures.has('Radar') && sameResponse(signatures.get('Radar'), nextSig)) return;
+        rendering = true;
+        state.radarQueries = Array.isArray(queries) ? queries : [];
         state.radarPlatforms = (Array.isArray(platforms) && platforms.length) ? platforms : _DEFAULT_RADAR_PLATFORMS;
-        state.radarQueryPresets = qPresets || [];
-        state.radarFeeds = feeds || [];
-        state.radarPresets = presets || [];
+        state.radarQueryPresets = Array.isArray(qPresets) ? qPresets : [];
+        state.radarFeeds = Array.isArray(feeds) ? feeds : [];
+        state.radarPresets = Array.isArray(presets) ? presets : [];
         renderRadarPlatformPicker();
         if (qPresetEl) {
           qPresetEl.innerHTML = state.radarQueryPresets.map((p, idx) =>
@@ -1186,7 +1190,9 @@
           ).join('');
         }
         renderRadarFeedList(listEl);
+        signatures.set('Radar', nextSig);
       } catch (e) {
+        if (rendering) signatures.delete('Radar');
         if (e.name === 'AbortError' || !state.token || signatures.has('Radar')) return;
         if (qListEl) qListEl.innerHTML = `<div class="card empty">加载关键词探测失败：${esc(e.message)}</div>`;
         if (listEl) listEl.innerHTML = `<div class="card empty">加载情报雷达失败：${esc(e.message)}</div>`;

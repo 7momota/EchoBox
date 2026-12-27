@@ -6,6 +6,7 @@ import io
 import logging
 import os
 import re
+import secrets
 import urllib.parse
 import weakref
 from dataclasses import dataclass
@@ -280,7 +281,8 @@ async def download_and_store_article_images(
     client = get_shared_http_client()
     now = datetime.now(timezone.utc)
     subdir = f"{now.year:04d}/{now.month:02d}"
-    thumb_rel_candidate = f"{subdir}/{item_id}_thumb.webp"
+    nonce = secrets.token_hex(4)
+    thumb_rel_candidate = f"{subdir}/{item_id}_{nonce}_thumb.webp"
     sem = _get_download_sem()
 
     async def _download_raw(target_url: str) -> bytes | None:
@@ -318,7 +320,7 @@ async def download_and_store_article_images(
                         logger.debug("Fallback article image fetch failed for %s: %s", cand.fallback_url, exc)
                 if not raw_bytes:
                     return None
-                rel_path = f"{subdir}/{item_id}_img{cand_idx}.webp"
+                rel_path = f"{subdir}/{item_id}_{nonce}_img{cand_idx}.webp"
                 return await asyncio.to_thread(
                     _compress_and_persist_one_sync,
                     raw_bytes,

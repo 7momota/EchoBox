@@ -249,28 +249,40 @@ def _extract_entry_link(node: Any, *, is_atom: bool, base_url: str | None = None
 
 def parse_feed_xml(xml_bytes: bytes, *, base_url: str | None = None) -> list[dict[str, str]]:
     """Parse RSS 2.0, Atom 1.0 / GitHub Releases, or RDF/RSS 1.0 XML bytes safely (XXE-proof)."""
+    return _parse_feed_xml(xml_bytes, base_url=base_url, recover=True)[0]
+
+
+def _parse_feed_xml_checked(
+    xml_bytes: bytes, *, base_url: str | None = None,
+) -> tuple[list[dict[str, str]], bool]:
+    return _parse_feed_xml(xml_bytes, base_url=base_url, recover=False)
+
+
+def _parse_feed_xml(
+    xml_bytes: bytes, *, base_url: str | None, recover: bool,
+) -> tuple[list[dict[str, str]], bool]:
     if not xml_bytes or not isinstance(xml_bytes, (bytes, bytearray)):
-        return []
+        return [], False
 
     raw = bytes(xml_bytes)
     if raw.startswith(b"\xef\xbb\xbf"):
         raw = raw[3:]
     raw = raw.lstrip()
     if not raw:
-        return []
+        return [], False
 
     parser = etree.XMLParser(
         resolve_entities=False,
         no_network=True,
-        recover=True,
+        recover=recover,
         huge_tree=False,
     )
     try:
         root = etree.fromstring(raw, parser=parser)
     except Exception:
-        return []
-    if root is None:
-        return []
+        return [], False
+    if root is None or (not recover and _local_name(root.tag) not in {"feed", "rss", "rdf", "channel"}):
+        return [], False
 
     is_atom = _local_name(root.tag) == "feed"
     if is_atom:
@@ -316,7 +328,7 @@ def parse_feed_xml(xml_bytes: bytes, *, base_url: str | None = None) -> list[dic
         published = _find_first_child_text(children, published_fields)
         guid = _find_first_child_text(children, guid_fields) or hashlib.sha1(f"{link}\n{title}".encode()).hexdigest()
         entries.append(dict(title=title, link=link, summary=summary, published=published, guid=guid))
-    return entries
+    return entries, True
 
 
 def _split_keywords(expr: str | None) -> list[str]:
@@ -577,7 +589,7 @@ class RadarService:
                     responses = await batch([payload for _, payload in chunk], priority=2)
                 else:
                     responses = [await self.item_service.ingest(chunk[0][1], priority=2)]
-                for (stats, _), response in zip(chunk, responses, strict=False):
+                for (stats, _), response in zip(chunk, responses, strict=True):
                     if getattr(response, "deduplicated", False):
                         duplicates += 1
                         if stats is not None:
@@ -590,8 +602,9 @@ class RadarService:
                 failed = True
                 logger.warning("Radar ingest failed for %s: %s", source_id, type(exc).__name__)
                 for stats, _ in chunk:
-                    if stats is not None and not stats.error:
-                        stats.error = f"入库失败: {str(exc)[:160]}"
+                    if stats is not None:
+                        stats.ok = False
+                        stats.error = f"入库失败: {type(exc).__name__}"
         return inserted, duplicates, failed
 
     async def _finish_feed(self, feed_id, etag, modified, count=0) -> None:
@@ -603,12 +616,13 @@ class RadarService:
                        updated_at = ? WHERE id = ?""", (etag, modified, now, count, now, feed_id))
             await conn.commit()
 
-    async def _record_poll_error(self, feed_id: str, error_message: str) -> None:
+    async def _record_poll_error(self, feed_id: str, error_message: str, *, ingested: int = 0) -> None:
         now = utc_now_iso()
         async with self.db.connect() as conn:
             await conn.execute(
                 """UPDATE radar_feeds SET last_checked_at = ?, last_status = 'error', last_error = ?,
-                       updated_at = ? WHERE id = ?""", (now, error_message[:500], now, feed_id))
+                       total_ingested = total_ingested + ?, updated_at = ? WHERE id = ?""",
+                (now, error_message[:500], ingested, now, feed_id))
             await conn.commit()
 
     async def poll_feed(self, feed_id: str, force: bool = False) -> RadarPollResult:
@@ -643,7 +657,12 @@ class RadarService:
                                     resp.headers.get("last-modified") or modified)
             return RadarPollResult(feed_id=feed_id, feed_name=feed_name, ok=True, not_modified=True)
 
-        entries = await asyncio.to_thread(parse_feed_xml, resp.content, base_url=resp.url or row["feed_url"])
+        entries, parse_ok = await asyncio.to_thread(
+            _parse_feed_xml_checked, resp.content, base_url=resp.url or row["feed_url"])
+        if not parse_ok:
+            message = "订阅源 XML 解析失败"
+            await self._record_poll_error(feed_id, message)
+            return RadarPollResult(feed_id=feed_id, feed_name=feed_name, ok=False, error=message)
         include = _split_keywords(row["keyword_include"])
         exclude = _split_keywords(row["keyword_exclude"])
         prepared = []
@@ -682,11 +701,15 @@ class RadarService:
 
         ingested, duplicates, failed = await self._batch_ingest_payloads(pending, feed_id)
         # Preserve both validators on truncation or failure so the next poll can retry unseen entries.
-        if not (failed or truncated):
-            etag, modified = resp.headers.get("etag"), resp.headers.get("last-modified")
-        await self._finish_feed(feed_id, etag, modified, ingested)
+        error = "部分或全部条目入库失败" if failed else None
+        if error:
+            await self._record_poll_error(feed_id, error, ingested=ingested)
+        else:
+            if not truncated:
+                etag, modified = resp.headers.get("etag"), resp.headers.get("last-modified")
+            await self._finish_feed(feed_id, etag, modified, ingested)
         result = RadarPollResult(
-            feed_id=feed_id, feed_name=feed_name, ok=True, fetched_entries=len(entries),
+            feed_id=feed_id, feed_name=feed_name, ok=not failed, error=error, fetched_entries=len(entries),
             matched_entries=len(prepared), ingested_count=ingested, skipped_duplicates=skipped + duplicates,
             not_modified=False,
         )
@@ -814,11 +837,16 @@ class RadarService:
             stats.checked_at = now
         seen: set[str] = set()
         pending: list[tuple[RadarPlatformProbeStats | None, IngestPayload]] = []
+        per_platform_queued: dict[str, int] = {}
         for stats, cand, canonical, ext_id in prepared:
             key = canonical or ext_id
             if key in seen or ext_id in seen or ext_id in existing_ids or (canonical and canonical in existing_urls):
                 stats.skipped_duplicates += 1
                 continue
+            queued = per_platform_queued.get(stats.platform, 0)
+            if queued >= query.max_items_per_platform:
+                continue
+            per_platform_queued[stats.platform] = queued + 1
             seen.update((key, ext_id))
             label = PLATFORM_LABELS.get(stats.platform, stats.platform)
             lines = [cand.title, cand.url, f"作者：{cand.author}" if cand.author else "", cand.summary]
@@ -827,9 +855,11 @@ class RadarService:
                 user_note=f"[关键词探测 · {label} · {query.name}]", collection_id=query.collection_id,
                 external_msg_id=ext_id,
             )))
-        ingested, _, _ = await self._batch_ingest_payloads(pending, query_id)
+        ingested, _, ingest_failed = await self._batch_ingest_payloads(pending, query_id)
         ok_count = sum(s.ok for s in stats_list)
         status = "ok" if ok_count == len(stats_list) else "partial" if ok_count else "error"
+        if ingest_failed and status == "ok":
+            status = "partial" if ingested else "error"
         messages = [f"{PLATFORM_LABELS.get(s.platform, s.platform)}: {s.error}"
                     for s in stats_list if not s.ok and s.error]
         error = "；".join(messages)[:500] or ("全部平台探测失败" if status == "error" else None)

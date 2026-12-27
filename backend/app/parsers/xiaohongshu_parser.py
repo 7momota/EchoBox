@@ -112,13 +112,16 @@ def extract_xhs_note_from_html(
                         likes = c.get("likeCount") or c.get("like_count") or 0
                         if ctext:
                             comments.append(f"[👍{likes}] {ctext[:220]}" if likes else ctext[:220])
-        elif detail_map:
+        elif not note_id and detail_map:
             first_entry = next(iter(detail_map.values()))
             if isinstance(first_entry, dict):
                 note_obj = first_entry.get("note") if isinstance(first_entry.get("note"), dict) else first_entry
 
         if not note_obj and isinstance(note_section.get("note"), dict):
-            note_obj = note_section["note"]
+            cand = note_section["note"]
+            cand_id = cand.get("noteId") or cand.get("id")
+            if not note_id or not cand_id or str(cand_id) == note_id:
+                note_obj = cand
 
         if isinstance(note_obj, dict) and (note_obj.get("title") or note_obj.get("desc") or note_obj.get("imageList")):
             title = str(note_obj.get("title") or "").strip()

@@ -55,6 +55,7 @@ class ShareReceiveActivity : AppCompatActivity() {
         val displayName: String,
         val mimeType: String,
         val sizeBytes: Long,
+        val hasReadGrant: Boolean,
     )
 
     private data class PreparedPreview(
@@ -182,7 +183,20 @@ class ShareReceiveActivity : AppCompatActivity() {
             val entries = mutableListOf<OfflineQueueEntry>()
             var skippedCount = 0
 
-            val validMetas = rawUris.mapNotNull { uri -> resolveUriMeta(uri) }
+            // A provider may disclose MIME metadata without granting read access.
+            val validMetas = mutableListOf<ShareUriMeta>()
+            for (uri in rawUris) {
+                if (uri.scheme != "content") continue
+                val meta = resolveUriMeta(uri)
+                if (meta == null || !meta.hasReadGrant) {
+                    withContext(Dispatchers.Main) {
+                        setContentView(R.layout.activity_share_receive)
+                        prepareShare()
+                    }
+                    return@launch
+                }
+                validMetas.add(meta)
+            }
             val usableMetas = mutableListOf<ShareUriMeta>()
             for (meta in validMetas) {
                 if (meta.sizeBytes > ShareUploadCoordinator.MAX_UPLOAD_BYTES) {
@@ -194,8 +208,9 @@ class ShareReceiveActivity : AppCompatActivity() {
 
             if (usableMetas.size == 1 && WeChatZipHelper.looksLikeZipCandidate(usableMetas[0].displayName, usableMetas[0].mimeType)) {
                 val meta = usableMetas[0]
-                val stagedZip = copyUriRawToQueue(meta.uri)
-                if (stagedZip != null) {
+                val copy = copyUriRawToQueue(meta.uri)
+                if (copy is CopyResult.Success) {
+                    val stagedZip = copy.file
                     val zipPreview = WeChatZipHelper.inspectStagedZip(stagedZip, meta.displayName)
                     when {
                         zipPreview.isChatExport && zipPreview.mode == "urls" && zipPreview.links.isNotEmpty() -> {
@@ -279,12 +294,7 @@ class ShareReceiveActivity : AppCompatActivity() {
                 return@launch
             }
 
-            val savedOk = runCatching {
-                if (srv == store.getActiveServer()) {
-                    store.enqueueAll(entries, srv)
-                    true
-                } else false
-            }.getOrDefault(false)
+            val savedOk = store.enqueueAll(entries, srv)
 
             if (!savedOk) {
                 entries.forEach { e -> if (e.localFilePath.isNotBlank()) runCatching { File(e.localFilePath).delete() } }
@@ -484,17 +494,23 @@ class ShareReceiveActivity : AppCompatActivity() {
         if (validMetas.size == 1) {
             val single = validMetas[0]
             if (WeChatZipHelper.looksLikeZipCandidate(single.displayName, single.mimeType)) {
-                val staged = copyUriRawToQueue(single.uri)
-                if (staged != null) {
-                    val preview = WeChatZipHelper.inspectStagedZip(staged, single.displayName)
-                    zipPreview = preview
-                    if (preview.isChatExport && preview.mode in setOf("urls", "chat_text")) {
-                        runCatching { staged.delete() }
-                    } else {
-                        stagedZip = staged
+                when (val copy = copyUriRawToQueue(single.uri)) {
+                    is CopyResult.Success -> {
+                        val preview = WeChatZipHelper.inspectStagedZip(copy.file, single.displayName)
+                        zipPreview = preview
+                        if (preview.isChatExport && preview.mode in setOf("urls", "chat_text")) {
+                            runCatching { copy.file.delete() }
+                        } else {
+                            stagedZip = copy.file
+                        }
                     }
-                } else {
-                    zipPreview = WeChatZipHelper.inspectWeChatZip(contentResolver, single.uri, single.displayName)
+                    CopyResult.TooLarge -> {
+                        validMetas.clear()
+                        oversizedCount++
+                    }
+                    CopyResult.Failed -> {
+                        zipPreview = WeChatZipHelper.inspectWeChatZip(contentResolver, single.uri, single.displayName)
+                    }
                 }
             }
         }
@@ -684,12 +700,7 @@ class ShareReceiveActivity : AppCompatActivity() {
                 return@launch
             }
 
-            val committed = runCatching {
-                if (srv == store.getActiveServer()) {
-                    store.enqueueAll(entries, srv)
-                    true
-                } else false
-            }.getOrDefault(false)
+            val committed = store.enqueueAll(entries, srv)
 
             if (!committed) {
                 entries.forEach { e -> if (e.localFilePath.isNotBlank()) runCatching { File(e.localFilePath).delete() } }
@@ -792,6 +803,7 @@ class ShareReceiveActivity : AppCompatActivity() {
             displayName = displayName?.takeIf { it.isNotBlank() } ?: "share_${System.currentTimeMillis()}",
             mimeType = mime?.takeIf { it.isNotBlank() } ?: "application/octet-stream",
             sizeBytes = sizeBytes,
+            hasReadGrant = permitted,
         )
     }
 
@@ -821,12 +833,18 @@ class ShareReceiveActivity : AppCompatActivity() {
         }.getOrNull()
     }
 
-    private fun copyUriRawToQueue(uri: Uri): File? {
-        if (uri.scheme != "content") return null
+    private sealed class CopyResult {
+        data class Success(val file: File) : CopyResult()
+        object TooLarge : CopyResult()
+        object Failed : CopyResult()
+    }
+
+    private fun copyUriRawToQueue(uri: Uri): CopyResult {
+        if (uri.scheme != "content") return CopyResult.Failed
         val dest = File(store.offlineQueueDir, "${UUID.randomUUID()}.upload")
         var complete = false
         try {
-            val stream = contentResolver.openInputStream(uri) ?: return null
+            val stream = contentResolver.openInputStream(uri) ?: return CopyResult.Failed
             stream.use { input ->
                 FileOutputStream(dest).use { output ->
                     val buf = ByteArray(64 * 1024)
@@ -835,15 +853,15 @@ class ShareReceiveActivity : AppCompatActivity() {
                         val n = input.read(buf)
                         if (n <= 0) break
                         total += n
-                        if (total > ShareUploadCoordinator.MAX_UPLOAD_BYTES) return null
+                        if (total > ShareUploadCoordinator.MAX_UPLOAD_BYTES) return CopyResult.TooLarge
                         output.write(buf, 0, n)
                     }
                 }
             }
             complete = dest.isFile && dest.length() > 0L
-            return dest.takeIf { complete }
+            return if (complete) CopyResult.Success(dest) else CopyResult.Failed
         } catch (_: Exception) {
-            return null
+            return CopyResult.Failed
         } finally {
             if (!complete) runCatching { dest.delete() }
         }

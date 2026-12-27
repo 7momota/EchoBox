@@ -307,8 +307,9 @@ class LazyPlaywrightManager:
         timeout_sec: float = 10.0,
         wait_until: str = "domcontentloaded",
         capture_html: bool = False,
-    ) -> tuple[list[tuple[str, dict[str, Any]]], str]:
+    ) -> tuple[list[tuple[str, dict[str, Any]]], str] | None:
         collected: list[tuple[str, dict[str, Any]]] = []
+        failed = False
         html = ""
         first = asyncio.Event()
 
@@ -327,18 +328,29 @@ class LazyPlaywrightManager:
                 navigation = asyncio.create_task(
                     page.goto(url, wait_until=wait_until, timeout=max(1, int(timeout_sec * 1000)))
                 )
+                response_ready = asyncio.create_task(first.wait())
                 try:
                     with suppress(TimeoutError):
                         async with asyncio.timeout(timeout_sec):
-                            await first.wait()
-                            await asyncio.sleep(0.6)
-                    if capture_html:
+                            await asyncio.wait((navigation, response_ready), return_when=asyncio.FIRST_COMPLETED)
+                            if navigation.done() and (navigation.cancelled() or navigation.exception()):
+                                failed = True
+                            else:
+                                await response_ready
+                                await asyncio.sleep(0.6)
+                    if capture_html and not failed:
                         html = await _read_page(page.content(), timeout=2.0)
                 finally:
                     navigation.cancel()
-                    await asyncio.gather(navigation, return_exceptions=True)
+                    response_ready.cancel()
+                    nav_result, _ = await asyncio.gather(navigation, response_ready, return_exceptions=True)
+                    if isinstance(nav_result, Exception) or (navigation.cancelled() and not html):
+                        failed = True
         except Exception as exc:
             logger.warning("Playwright interception failed: %s", type(exc).__name__)
+            return None
+        if failed and not collected:
+            return None
         return collected.copy(), html
 
     async def fetch_rendered_html(

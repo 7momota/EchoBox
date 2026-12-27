@@ -1165,8 +1165,9 @@ async def mcp_rpc_endpoint(
         except ValueError as exc:
             return _jsonrpc_result(req_id, _tool_err(str(exc)), headers=session_headers)
         except Exception as exc:
-            logger.warning("MCP tool '%s' failed: %s", tool_name, exc)
-            return _jsonrpc_result(req_id, _tool_err(str(exc)), headers=session_headers)
+            logger.warning("MCP tool '%s' failed: %s", tool_name, type(exc).__name__)
+            error = _tool_err(f"Tool execution failed ({type(exc).__name__})")
+            return _jsonrpc_result(req_id, error, headers=session_headers)
 
     # --- resources/list ---
     if method == "resources/list":
@@ -1195,11 +1196,11 @@ async def mcp_rpc_endpoint(
                     headers=session_headers,
                 )
         except Exception as exc:
-            logger.warning("MCP resource read '%s' failed: %s", uri, exc)
+            logger.warning("MCP resource read '%s' failed: %s", uri, type(exc).__name__)
             return _jsonrpc_error(
                 req_id,
                 -32603,
-                f"Internal error while reading resource '{uri}': {exc}",
+                f"Internal error while reading resource '{uri}' ({type(exc).__name__})",
                 headers=session_headers,
             )
 

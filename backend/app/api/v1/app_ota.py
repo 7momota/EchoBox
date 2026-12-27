@@ -9,10 +9,10 @@ import tempfile
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock
-from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from app.api.deps import AppContainer, get_container
 from app.core.security import require_access_token, require_owner
@@ -25,6 +25,33 @@ MAX_APK_UPLOAD_BYTES = 120 * 1024 * 1024  # 120 MB
 _MAX_APK_STEM_LENGTH = 120
 _SAFE_APK_NAME_RE = re.compile(rf"^[A-Za-z0-9._-]{{1,{_MAX_APK_STEM_LENGTH}}}\.apk$", re.IGNORECASE | re.ASCII)
 _PUBLISH_LOCK = Lock()
+
+
+class ReleaseNotice(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    version_code: int = Field(ge=1)
+    version_name: str = Field(default="", max_length=64)
+
+
+class ReleaseMetadata(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", validate_assignment=True)
+
+    version_code: int = Field(ge=1)
+    version_name: str = Field(min_length=1, max_length=64, pattern=r"\S")
+    apk_filename: str
+    sha256: str = Field(default="", pattern=r"^(?:[0-9a-fA-F]{64})?$")
+    size_bytes: int = Field(ge=0)
+    changelog: str = ""
+    force_update: bool = False
+    published_at: str = ""
+
+    @field_validator("apk_filename")
+    @classmethod
+    def safe_filename(cls, value: str) -> str:
+        if not _SAFE_APK_NAME_RE.fullmatch(value):
+            raise ValueError("Invalid APK filename")
+        return value
 
 
 @lru_cache(maxsize=8)
@@ -44,14 +71,22 @@ def get_latest_apk_code(releases_dir: Path) -> int:
         return 0
 
 
-def _read_latest_meta_sync(releases_dir: Path) -> dict[str, Any] | None:
-    meta_file = releases_dir / "latest.json"
-    if not meta_file.is_file():
-        return None
+def _read_latest_meta_sync(releases_dir: Path) -> ReleaseMetadata | None:
     try:
-        data = json.loads(meta_file.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except Exception:
+        data = json.loads((releases_dir / "latest.json").read_text(encoding="utf-8"))
+        return ReleaseMetadata.model_validate(data)
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
+
+
+def _read_release_notice_sync(releases_dir: Path) -> ReleaseNotice | None:
+    try:
+        data = json.loads((releases_dir / "latest.json").read_text(encoding="utf-8"))
+        if isinstance(data, dict) and "apk_filename" in data:
+            meta = ReleaseMetadata.model_validate(data)
+            return ReleaseNotice(version_code=meta.version_code, version_name=meta.version_name)
+        return ReleaseNotice.model_validate(data)
+    except (OSError, ValueError, TypeError, RecursionError):
         return None
 
 
@@ -65,10 +100,9 @@ async def watch_app_releases(container: AppContainer) -> None:
             continue
         code = get_latest_apk_code(releases)
         if code and code != bus.latest_apk_code:
-            meta = await asyncio.to_thread(_read_latest_meta_sync, releases)
-            if meta and meta.get("version_code") == code and code == get_latest_apk_code(releases):
-                name = meta.get("version_name")
-                bus.notify_app_update(code, name[:40] if isinstance(name, str) else "")
+            notice = await asyncio.to_thread(_read_release_notice_sync, releases)
+            if notice and notice.version_code == code and code == get_latest_apk_code(releases):
+                bus.notify_app_update(code, notice.version_name[:40])
 
 
 def _finalize_release_sync(
@@ -82,22 +116,23 @@ def _finalize_release_sync(
     changelog: str,
     force_update: bool,
     monotonic: bool = False,
-) -> dict[str, Any]:
-    meta: dict[str, Any] = {
-        "version_code": int(version_code),
-        "version_name": version_name.strip(),
-        "apk_filename": clean_name,
-        "sha256": sha256,
-        "size_bytes": int(size_bytes),
-        "changelog": changelog.strip(),
-        "force_update": bool(force_update),
-        "published_at": utc_now_iso(),
-    }
+) -> ReleaseMetadata:
+    try:
+        meta = ReleaseMetadata.model_validate({
+            "version_code": version_code,
+            "version_name": version_name.strip(),
+            "apk_filename": clean_name,
+            "sha256": sha256,
+            "size_bytes": size_bytes,
+            "changelog": changelog.strip(),
+            "force_update": force_update,
+            "published_at": utc_now_iso(),
+        })
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="发布信息无效") from exc
     with _PUBLISH_LOCK:
-        if monotonic:
-            old = _read_latest_meta_sync(releases_dir)
-            if old and int(old.get("version_code") or 0) >= int(version_code):
-                raise HTTPException(status_code=409, detail="发布版本必须高于已上线版本")
+        if monotonic and get_latest_apk_code(releases_dir) >= meta.version_code:
+            raise HTTPException(status_code=409, detail="发布版本必须高于已上线版本")
         apk_path = releases_dir / clean_name
         stem = apk_path.stem
         revision = 2
@@ -106,11 +141,11 @@ def _finalize_release_sync(
             suffix = f"-{revision}"
             apk_path = releases_dir / f"{stem[:_MAX_APK_STEM_LENGTH - len(suffix)]}{suffix}.apk"
             revision += 1
-        meta["apk_filename"] = apk_path.name
+        meta.apk_filename = apk_path.name
         meta_file = releases_dir / "latest.json"
         tmp_meta = meta_file.with_name("latest.json.tmp")
         try:
-            tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_meta.write_text(meta.model_dump_json(indent=2), encoding="utf-8")
             os.replace(tmp_apk, apk_path)
             try:
                 os.replace(tmp_meta, meta_file)
@@ -135,18 +170,15 @@ async def get_app_version(
 ) -> AppVersionResponse:
     releases_dir = container.settings.releases_path
     meta = await asyncio.to_thread(_read_latest_meta_sync, releases_dir)
-    if not meta or not meta.get("apk_filename"):
+    if meta is None:
         return AppVersionResponse(has_release=False, has_update=False)
 
-    filename = str(meta["apk_filename"])
+    filename = meta.apk_filename
     apk_file = (releases_dir / filename).resolve()
     if not apk_file.is_relative_to(releases_dir.resolve()) or not apk_file.is_file():
         return AppVersionResponse(has_release=False, has_update=False)
 
-    ver_code = int(meta.get("version_code") or 0)
-    download_url = (
-        f"/api/v1/app/apk/{filename}" if _SAFE_APK_NAME_RE.fullmatch(filename) else "/api/v1/app/apk/latest"
-    )
+    download_url = f"/api/v1/app/apk/{filename}"
     # A legacy Android install may still check over HTTP. Send supported clients
     # straight to TLS for the binary, without a cross-scheme redirect losing auth.
     origin = container.settings.echobox_legacy_ota_origin.rstrip("/")
@@ -155,16 +187,9 @@ async def get_app_version(
         download_url = origin + download_url
     return AppVersionResponse(
         has_release=True,
-        has_update=ver_code > current_version_code,
-        version_code=ver_code,
-        version_name=str(meta.get("version_name") or ""),
-        apk_filename=filename,
+        has_update=meta.version_code > current_version_code,
         download_url=download_url,
-        sha256=str(meta.get("sha256") or ""),
-        size_bytes=int(meta.get("size_bytes") or apk_file.stat().st_size),
-        changelog=str(meta.get("changelog") or ""),
-        force_update=bool(meta.get("force_update", False)),
-        published_at=str(meta.get("published_at") or ""),
+        **meta.model_dump(),
     )
 
 
@@ -245,19 +270,12 @@ async def publish_app_release(
     finally:
         if tmp_apk is not None:
             tmp_apk.unlink(missing_ok=True)
-    container.event_bus.notify_app_update(meta["version_code"], meta["version_name"])
+    container.event_bus.notify_app_update(meta.version_code, meta.version_name)
     return AppVersionResponse(
         has_release=True,
         has_update=True,
-        version_code=meta["version_code"],
-        version_name=meta["version_name"],
-        apk_filename=meta["apk_filename"],
-        download_url=f"/api/v1/app/apk/{meta['apk_filename']}",
-        sha256=meta["sha256"],
-        size_bytes=meta["size_bytes"],
-        changelog=meta["changelog"],
-        force_update=meta["force_update"],
-        published_at=meta["published_at"],
+        download_url=f"/api/v1/app/apk/{meta.apk_filename}",
+        **meta.model_dump(),
     )
 
 
@@ -271,9 +289,9 @@ async def download_latest_apk(
 ) -> FileResponse:
     releases_dir = container.settings.releases_path.resolve()
     meta = await asyncio.to_thread(_read_latest_meta_sync, releases_dir)
-    if not meta or not meta.get("apk_filename"):
+    if meta is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="当前尚未发布任何 APK")
-    target = (releases_dir / str(meta["apk_filename"])).resolve()
+    target = (releases_dir / meta.apk_filename).resolve()
     if not target.is_relative_to(releases_dir) or not target.is_file():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到最新 APK 文件")
     return FileResponse(

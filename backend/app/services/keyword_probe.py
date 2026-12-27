@@ -23,7 +23,7 @@ from app.parsers.common import DESKTOP_CHROME_UA, clean_cookie_header, make_head
 logger = logging.getLogger(__name__)
 
 _HTTP_PROBE_CONCURRENCY = 3
-_MAX_SEARCH_KEYWORDS = 4
+_MAX_SEARCH_KEYWORDS = 5
 _MAX_PROBE_HTTP_BYTES = 2 * 1024 * 1024  # 2 MB cap per search/news HTTP response
 _BUVID_TTL_SEC = 12 * 3600.0
 
@@ -203,6 +203,14 @@ def _excluded(cand, terms):
         return False
     text = f"{cand.title}\n{cand.summary}\n{cand.author}".lower()
     return any(term in text for term in terms)
+
+
+def _select_keywords(
+    keywords: list[str], *, max_count: int = _MAX_SEARCH_KEYWORDS, offset: int = 0,
+) -> list[str]:
+    if len(keywords) <= max_count:
+        return keywords
+    return [keywords[(offset + i) % len(keywords)] for i in range(max_count)]
 
 
 def _finalize(candidates, terms, limit):
@@ -495,7 +503,7 @@ async def probe_bilibili(
                 return f"B站搜索返回错误 (code={code}{f': {msg}' if msg else ''})"
             return parse_bilibili_search_json(payload)
 
-    results = await asyncio.gather(*(search(kw) for kw in keywords[:_MAX_SEARCH_KEYWORDS]))
+    results = await asyncio.gather(*(search(kw) for kw in _select_keywords(keywords)))
     if all(isinstance(result, str) for result in results):
         return PlatformProbeOutcome("bilibili", False, error=results[0])
     raw = [item for result in results if isinstance(result, list) for item in result]
@@ -570,7 +578,7 @@ async def _probe_playwright_search(
     raw: list[ProbeCandidate] = []
     hit_wall = had_success = False
     last_error = None
-    for kw in keywords[:_MAX_SEARCH_KEYWORDS]:
+    for kw in _select_keywords(keywords):
         try:
             result = await fetch(build_url(kw), cookie_header=cookie, cookie_domain=cookie_domain,
                                  url_substrings=url_substrings, timeout_sec=timeout_sec, capture_html=capture_html)
@@ -653,7 +661,8 @@ async def probe_platforms_for_keywords(
     *, keywords: str, keyword_exclude: str = "", platforms: list[str],
     cookies: dict[str, str] | None = None, max_items_per_platform: int = 5, enable_playwright: bool = True,
 ) -> list[PlatformProbeOutcome]:
-    words = split_probe_keywords(keywords)
+    words = _select_keywords(split_probe_keywords(keywords), offset=int(time.time() // 300))
+    candidate_limit = min(40, max(max_items_per_platform * 3, max_items_per_platform + 15))
     exclude = [t.lower() for t in split_probe_keywords(keyword_exclude)]
     ordered = dict.fromkeys(p for p in platforms if p in PLATFORM_META_MAP)
     http_sem = asyncio.Semaphore(_HTTP_PROBE_CONCURRENCY)
@@ -662,7 +671,7 @@ async def probe_platforms_for_keywords(
 
     async def run(platform):
         try:
-            options = dict(exclude_terms=exclude, limit=max_items_per_platform)
+            options = dict(exclude_terms=exclude, limit=candidate_limit)
             if platform == "perfectworld":
                 return await probe_perfectworld(words, http_sem=http_sem, **options)
             cookie = str((cookies or {}).get(PLATFORM_META_MAP[platform]["cookie_key"]) or "")

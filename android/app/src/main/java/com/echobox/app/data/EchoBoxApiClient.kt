@@ -62,6 +62,28 @@ data class IngestResult(
     val retryable: Boolean = !ok && (httpCode == 0 || httpCode == 408 || httpCode == 429 || httpCode in 500..599),
 )
 
+private fun invalidReceipt(code: Int) =
+    IngestResult(false, error = "服务器返回无效入库回执", httpCode = code)
+
+internal fun ingestReceipt(code: Int, field: (String) -> Any?): IngestResult {
+    fun id(key: String): String = when (val value = field(key)) {
+        is String -> value.trim()
+        is Number -> value.toString()
+        else -> ""
+    }
+    val itemId = id("item_id").ifBlank { id("id") }
+    val status = (field("status") as? String)?.trim().orEmpty()
+    val deduplicated = field("deduplicated") == true
+    if (field("ok") == false || status.lowercase() in setOf("error", "failed", "failure", "rejected") ||
+        (itemId.isBlank() && status.isBlank() && !deduplicated)
+    ) return invalidReceipt(code)
+    return IngestResult(
+        ok = true, httpCode = code, itemId = itemId, deduplicated = deduplicated,
+        existingTitle = field("existing_title") as? String ?: "",
+        noteAppended = field("note_appended") == true,
+    )
+}
+
 data class CollectionItem(val id: String, val name: String)
 
 data class WidgetTodoItem(
@@ -220,11 +242,8 @@ class EchoBoxApiClient(
             if (entry.collectionId.isNotBlank()) put("collection_id", entry.collectionId)
         }
 
-    private fun success(j: JSONObject, code: Int) = IngestResult(
-        ok = true, httpCode = code, itemId = j.optString("item_id", ""),
-        deduplicated = j.optBoolean("deduplicated"), existingTitle = j.optString("existing_title", ""),
-        noteAppended = j.optBoolean("note_appended"),
-    )
+    private fun success(j: JSONObject?, code: Int): IngestResult =
+        if (j == null) invalidReceipt(code) else ingestReceipt(code, j::opt)
 
     private suspend fun send(client: OkHttpClient, req: Request, count: Int? = null): List<IngestResult> {
         fun failed(code: Int = 0, msg: String? = null) = List(count ?: 1) {
@@ -237,11 +256,16 @@ class EchoBoxApiClient(
                 if (!resp.isSuccessful) {
                     return failed(resp.code, parseError(rawBody, "上传失败 (HTTP ${resp.code})"))
                 }
-                val json = JSONObject(rawBody.ifBlank { "{}" })
+                val json = runCatching {
+                    val input = org.json.JSONTokener(rawBody)
+                    val obj = input.nextValue() as JSONObject
+                    require(input.nextClean() == '\u0000')
+                    obj
+                }.getOrNull()
                 if (count == null) return listOf(success(json, resp.code))
-                val rows = json.getJSONArray("results")
-                if (rows.length() != count) return failed()
-                List(count) { success(rows.getJSONObject(it), resp.code) }
+                val rows = json?.optJSONArray("results")
+                if (rows == null || rows.length() != count) return List(count) { invalidReceipt(resp.code) }
+                List(count) { success(rows.optJSONObject(it), resp.code) }
             }
         } catch (e: CancellationException) {
             throw e

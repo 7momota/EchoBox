@@ -469,8 +469,11 @@
               const gObj = snGallery[gIdx];
               const gRel = typeof gObj === 'string' ? gObj : (gObj?.path || '');
               if (gRel) {
-                const lbIdx = lbImages.findIndex(x => x.url === mediaUrl(gRel));
-                return `<div style="margin:8px 0;"><img decoding="async" loading="lazy" src="${mediaUrl(gRel)}" data-action="open-lightbox" data-idx="${lbIdx >= 0 ? lbIdx : 0}" style="max-width:100%;max-height:320px;border-radius:10px;border:1px solid var(--border);cursor:zoom-in;" alt="${esc(m[2] || '配图')}" /></div>`;
+                const gUrl = mediaUrl(gRel);
+                if (gUrl) {
+                  const lbIdx = lbImages.findIndex(x => x.url === gUrl);
+                  return `<div style="margin:8px 0;"><img decoding="async" loading="lazy" src="${esc(gUrl)}" data-action="open-lightbox" data-idx="${lbIdx >= 0 ? lbIdx : 0}" style="max-width:100%;max-height:320px;border-radius:10px;border:1px solid var(--border);cursor:zoom-in;" alt="${esc(m[2] || '配图')}" /></div>`;
+                }
               }
             }
             return `<p>${esc(p)}</p>`;
@@ -530,25 +533,32 @@
 
     function renderDetailMedia(d) {
       let html = '';
-      // Build unified Lightbox image list for this item
+      // Build ONE unified filtered Lightbox list & valid gallery list so thumbnail data-idx always matches
+      const mUrl = d.media_path ? mediaUrl(d.media_path) : '';
       const lbImages = [];
-      if (d.media_path && d.source_type === 'image') {
-        lbImages.push({ url: mediaUrl(d.media_path), caption: d.parsed_title || '原图', name: `echobox_${d.id}.webp` });
+      const hasPrimaryImage = Boolean(mUrl && d.source_type !== 'document' && d.source_type !== 'voice');
+      if (hasPrimaryImage) {
+        lbImages.push({ url: mUrl, caption: d.parsed_title || '原图', name: `echobox_${d.id}.webp` });
       }
       const gallery = Array.isArray(d.parsed_meta?.gallery) ? d.parsed_meta.gallery : [];
+      const validGallery = [];
       gallery.forEach((g, idx) => {
         const rel = typeof g === 'string' ? g : (g?.path || '');
-        if (!rel) return;
-        const cap = (typeof g === 'object' && g?.caption) ? g.caption : `配图 ${idx + 1}`;
-        lbImages.push({ url: mediaUrl(rel), caption: cap, name: `echobox_${d.id}_${idx + 1}.webp` });
+        const gUrl = rel ? mediaUrl(rel) : '';
+        if (!gUrl) return;
+        const cap = (typeof g === 'object' && g?.caption) ? g.caption : `配图 ${validGallery.length + 1}`;
+        const lbIdx = lbImages.length;
+        const entry = { url: gUrl, caption: cap, name: `echobox_${d.id}_${idx + 1}.webp`, lbIdx };
+        lbImages.push({ url: entry.url, caption: entry.caption, name: entry.name });
+        validGallery.push(entry);
       });
       state._detailLightboxList = lbImages;
 
       if (d.media_path) {
-        const mUrl = mediaUrl(d.media_path);
         if (d.source_type === 'document') {
           const fname = d.parsed_meta?.filename || '原文档';
-          const pagesHint = d.parsed_meta?.pages ? `（共 ${d.parsed_meta.pages} 页）` : '';
+          const pages = safeInt(d.parsed_meta?.pages);
+          const pagesHint = pages ? `（共 ${pages} 页）` : '';
           html += `<div class="block-box" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
             <span style="min-width:0;overflow-wrap:anywhere;">📄 <b>${esc(fname)}</b> <span class="sub">${esc(pagesHint)}</span></span>
             <button class="btn btn-sm btn-primary" data-action="download-doc" data-path="${esc(d.media_path)}" data-name="${esc(fname)}">下载原文档</button>
@@ -557,32 +567,25 @@
           const durTxt = d.parsed_meta?.duration_sec ? `（${Math.round(Number(d.parsed_meta.duration_sec))} 秒）` : '';
           html += `<div class="block-box">
             <div class="block-head"><span>🎙️ 原始语音录音 ${esc(durTxt)}</span><button class="btn btn-xs" data-action="download-doc" data-path="${esc(d.media_path)}" data-name="${esc(d.parsed_meta?.filename || 'voice.m4a')}">下载音频</button></div>
-            <audio class="audio-player" controls preload="metadata" src="${mUrl}"></audio>
+            ${mUrl ? `<audio class="audio-player" controls preload="metadata" src="${esc(mUrl)}"></audio>` : ''}
             ${d.parsed_meta?.transcript ? `<details><summary class="sub" style="cursor:pointer;">查看完整语音转写原文</summary><div style="margin-top:6px;font-size:13.5px;white-space:pre-wrap;">${esc(d.parsed_meta.transcript)}</div></details>` : ''}
           </div>`;
-        } else {
-          html += `<div style="margin-bottom:12px;"><img src="${mUrl}" decoding="async" data-action="open-lightbox" data-idx="0" title="点击全屏缩放查看原图" style="max-width:100%;max-height:360px;border-radius:12px;border:1px solid var(--border);cursor:zoom-in;" /></div>`;
+        } else if (hasPrimaryImage) {
+          html += `<div style="margin-bottom:12px;"><img src="${esc(mUrl)}" decoding="async" data-action="open-lightbox" data-idx="0" title="点击全屏缩放查看原图" style="max-width:100%;max-height:360px;border-radius:12px;border:1px solid var(--border);cursor:zoom-in;" /></div>`;
         }
       }
 
-      if (gallery.length) {
-        const totalFound = Number(d.parsed_meta?.images_total_found || gallery.length);
-        const extraHint = totalFound > gallery.length ? `（原帖共 ${totalFound} 张，已取前 ${gallery.length} 张识图）` : '（点击全屏缩放 / 滑切）';
-        const baseOffset = (d.media_path && d.source_type === 'image') ? 1 : 0;
-        const cards = gallery.map((g, idx) => {
-          const rel = typeof g === 'string' ? g : (g?.path || '');
-          if (!rel) return '';
-          const cap = (typeof g === 'object' && g?.caption) ? g.caption : `配图 ${idx + 1}`;
-          const gUrl = mediaUrl(rel);
-          return `<button type="button" class="gallery-card" data-action="open-lightbox" data-idx="${baseOffset + idx}" title="查看大图：${esc(cap)}">
-            <img class="gallery-img" src="${gUrl}" alt="${esc(cap)}" loading="lazy" decoding="async" />
-            <div class="gallery-cap">${esc(cap)}</div>
-          </button>`;
-        }).join('');
-        if (cards) {
-          const gTitle = d.source_type === 'bilibili' ? '🎬 视频关键帧画面' : '🖼️ 文章配图';
-          html += `<div class="block-box"><div class="block-head"><span>${gTitle}</span><span class="sub">共 ${gallery.length} 张 ${esc(extraHint)}</span></div><div class="gallery-grid">${cards}</div></div>`;
-        }
+      if (validGallery.length) {
+        const totalFound = Math.max(validGallery.length, safeInt(d.parsed_meta?.images_total_found || validGallery.length));
+        const extraHint = totalFound > validGallery.length ? `（原帖共 ${totalFound} 张，已取前 ${validGallery.length} 张识图）` : '（点击全屏缩放 / 滑切）';
+        const cards = validGallery.map(entry =>
+          `<button type="button" class="gallery-card" data-action="open-lightbox" data-idx="${entry.lbIdx}" title="查看大图：${esc(entry.caption)}">
+            <img class="gallery-img" src="${esc(entry.url)}" alt="${esc(entry.caption)}" loading="lazy" decoding="async" />
+            <div class="gallery-cap">${esc(entry.caption)}</div>
+          </button>`
+        ).join('');
+        const gTitle = d.source_type === 'bilibili' ? '🎬 视频关键帧画面' : '🖼️ 文章配图';
+        html += `<div class="block-box"><div class="block-head"><span>${gTitle}</span><span class="sub">共 ${validGallery.length} 张 ${esc(extraHint)}</span></div><div class="gallery-grid">${cards}</div></div>`;
       }
       document.getElementById('detailMediaSlot').innerHTML = html;
     }
@@ -904,9 +907,12 @@
       const request = fetchDetailItem(id);
       request.then(d => {
         if (d?.thumb_path && mediaReady && !navigator.connection?.saveData) {
-          const image = new Image();
-          image.decoding = 'async';
-          image.src = mediaUrl(d.thumb_path);
+          const thumbUrl = mediaUrl(d.thumb_path);
+          if (thumbUrl) {
+            const image = new Image();
+            image.decoding = 'async';
+            image.src = thumbUrl;
+          }
         }
       }).catch(() => {});
       return request;
@@ -1771,8 +1777,17 @@
 
     function openLightbox(images, startIdx = 0) {
       if (!Array.isArray(images) || !images.length) return;
-      state.lightboxImages = images;
-      state.lightboxIdx = Math.max(0, Math.min(images.length - 1, Number(startIdx) || 0));
+      const requestedIdx = Number.isFinite(Number(startIdx)) ? Math.trunc(Number(startIdx)) : 0;
+      const valid = [];
+      let mappedIdx = -1;
+      images.forEach((img, i) => {
+        if (!img || typeof img.url !== 'string' || !img.url) return;
+        if (i === requestedIdx) mappedIdx = valid.length;
+        valid.push(img);
+      });
+      if (!valid.length) return;
+      state.lightboxImages = valid;
+      state.lightboxIdx = mappedIdx >= 0 ? mappedIdx : Math.max(0, Math.min(valid.length - 1, requestedIdx));
       document.getElementById('lightboxModal')?.classList.add('open');
       _renderLightboxSlide();
     }

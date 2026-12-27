@@ -619,8 +619,11 @@ class BilibiliParser(BaseParser):
         cid = view.get("cid")
         duration = int(view.get("duration") or 0)
         part_title = ""
-        if isinstance(pages, list) and len(pages) >= page_num >= 1:
-            selected_page = pages[page_num - 1]
+        effective_page = page_num
+        if isinstance(pages, list) and pages and page_num > len(pages):
+            effective_page = 1
+        if isinstance(pages, list) and len(pages) >= effective_page >= 1:
+            selected_page = pages[effective_page - 1]
             if isinstance(selected_page, dict) and selected_page.get("cid"):
                 cid = selected_page["cid"]
                 if selected_page.get("duration"):
@@ -669,15 +672,18 @@ class BilibiliParser(BaseParser):
                     subtitle_source = "asr_audio"
 
         # Build rich structured prompt context for LLM
-        display_title = f"{title}（P{page_num}: {part_title}）" if part_title else title
+        display_title = f"{title}（P{effective_page}: {part_title}）" if part_title else title
         has_transcript_or_outline = bool(subtitle_text or official_outline or official_summary)
         degraded_reason: str | None = None if has_transcript_or_outline else "bilibili_no_subtitle"
 
         sections = [
             f"视频标题：{display_title}",
             f"UP主：{owner} | 时长：{format_timestamp(duration)} | BV号：{bvid}"
-            + (f" | 分P：P{page_num}/{len(pages)}" if len(pages) > 1 else ""),
+            + (f" | 分P：P{effective_page}/{len(pages)}" if len(pages) > 1 else ""),
         ]
+        if effective_page != page_num:
+            degraded_reason = degraded_reason or f"bilibili_page_out_of_range_p{page_num}"
+            sections.append(f"【说明】请求的 P{page_num} 超出总分P数（{len(pages)}），已回退至 P1。")
         if video_tags:
             sections.append(f"视频官方标签：{' / '.join(video_tags[:10])}")
         if data.user_note:
@@ -727,7 +733,8 @@ class BilibiliParser(BaseParser):
                 "bvid": bvid,
                 "aid": aid,
                 "cid": cid,
-                "page": page_num,
+                "page": effective_page,
+                "requested_page": page_num,
                 "author": owner,
                 "duration": duration,
                 "cover_url": cover_url,

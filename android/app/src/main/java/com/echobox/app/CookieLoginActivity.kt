@@ -22,10 +22,11 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.echobox.app.data.EchoBoxApiClient
 import com.echobox.app.data.ServerConfigStore
+import com.echobox.app.data.ServerProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
+import java.net.URI
 
 class CookieLoginActivity : AppCompatActivity() {
 
@@ -33,6 +34,7 @@ class CookieLoginActivity : AppCompatActivity() {
         val title: String,
         val startUrl: String,
         val cookieDomains: List<String>,
+        val allowedNavHostSuffixes: Set<String>,
         val userAgent: String,
         val requiredAnyKeys: Set<String>,
         val hint: String,
@@ -45,6 +47,7 @@ class CookieLoginActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var progressBar: ProgressBar
     private lateinit var store: ServerConfigStore
+    private lateinit var pinnedServer: ServerProfile
     private lateinit var api: EchoBoxApiClient
 
     private var heyboxAutoOpenDone = false
@@ -56,7 +59,8 @@ class CookieLoginActivity : AppCompatActivity() {
         setContentView(R.layout.activity_cookie_login)
 
         store = ServerConfigStore.getInstance(this)
-        api = EchoBoxApiClient(store)
+        pinnedServer = store.getActiveServer()
+        api = EchoBoxApiClient(store, pinnedServer)
         platform = intent.getStringExtra(EXTRA_PLATFORM)?.lowercase().orEmpty().ifBlank { "bilibili" }
         spec = buildPlatformSpec(platform)
 
@@ -86,7 +90,7 @@ class CookieLoginActivity : AppCompatActivity() {
             displayZoomControls = false
             javaScriptCanOpenWindowsAutomatically = true
             setSupportMultipleWindows(false)
-            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             cacheMode = WebSettings.LOAD_DEFAULT
             userAgentString = spec.userAgent
         }
@@ -128,20 +132,17 @@ class CookieLoginActivity : AppCompatActivity() {
         }
 
         webView.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                val scheme = request.url?.scheme?.lowercase().orEmpty()
-                if (scheme == "http" || scheme == "https") {
-                    return false
-                }
-                // Block custom app schemes (heybox://, snssdk1128://, bilibili://, weixin://, intent://)
-                // so WebView never crashes with ERR_UNKNOWN_URL_SCHEME during web login.
-                return true
-            }
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                !isAllowedHost(request.url.toString(), spec.allowedNavHostSuffixes)
+
+            @Deprecated("For older WebView implementations")
+            override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean =
+                !isAllowedHost(url, spec.allowedNavHostSuffixes)
 
             override fun onPageFinished(view: WebView, url: String) {
                 super.onPageFinished(view, url)
                 lifecycleScope.launch(Dispatchers.IO) { CookieManager.getInstance().flush() }
-                if (platform == "heybox" && url.contains("xiaoheihe.cn", ignoreCase = true)) {
+                if (platform == "heybox" && isAllowedHost(url, setOf("xiaoheihe.cn"))) {
                     injectHeyboxMobileLoginFix(view, autoOpen = !heyboxAutoOpenDone)
                     heyboxAutoOpenDone = true
                 }
@@ -195,6 +196,7 @@ class CookieLoginActivity : AppCompatActivity() {
             "heybox" -> PlatformSpec(
                 title = "🎮 登录小黑盒同步 Cookie",
                 startUrl = "https://www.xiaoheihe.cn/app/bbs/home",
+                allowedNavHostSuffixes = setOf("xiaoheihe.cn", "max-c.com", "qq.com", "gtimg.com", "geetest.com"),
                 cookieDomains = listOf(
                     "https://www.xiaoheihe.cn/",
                     "https://api.xiaoheihe.cn/",
@@ -210,6 +212,10 @@ class CookieLoginActivity : AppCompatActivity() {
             "douyin" -> PlatformSpec(
                 title = "🎵 登录抖音同步 Cookie",
                 startUrl = "https://www.douyin.com/",
+                allowedNavHostSuffixes = setOf(
+                    "douyin.com", "iesdouyin.com", "bytedance.com", "snssdk.com",
+                    "zijieapi.com", "byteimg.com", "byted-static.com", "geetest.com",
+                ),
                 cookieDomains = listOf(
                     "https://www.douyin.com/",
                     "https://douyin.com/",
@@ -226,6 +232,7 @@ class CookieLoginActivity : AppCompatActivity() {
             "xiaohongshu" -> PlatformSpec(
                 title = "📕 登录小红书同步 Cookie",
                 startUrl = "https://www.xiaohongshu.com/",
+                allowedNavHostSuffixes = setOf("xiaohongshu.com", "xhscdn.com", "geetest.com"),
                 cookieDomains = listOf(
                     "https://www.xiaohongshu.com/",
                     "https://edith.xiaohongshu.com/",
@@ -240,6 +247,7 @@ class CookieLoginActivity : AppCompatActivity() {
             "zhihu" -> PlatformSpec(
                 title = "📘 登录知乎同步 Cookie",
                 startUrl = "https://www.zhihu.com/signin",
+                allowedNavHostSuffixes = setOf("zhihu.com", "zhimg.com", "geetest.com"),
                 cookieDomains = listOf(
                     "https://www.zhihu.com/",
                     "https://zhuanlan.zhihu.com/",
@@ -254,6 +262,7 @@ class CookieLoginActivity : AppCompatActivity() {
             else -> PlatformSpec(
                 title = "📺 登录 B站同步 Cookie",
                 startUrl = "https://passport.bilibili.com/h5-app/passport/login",
+                allowedNavHostSuffixes = setOf("bilibili.com", "biligame.com", "geetest.com"),
                 cookieDomains = listOf(
                     "https://www.bilibili.com/",
                     "https://api.bilibili.com/",
@@ -301,17 +310,16 @@ class CookieLoginActivity : AppCompatActivity() {
                   document.head.appendChild(st);
                 }
                 var autoOpen = ${if (autoOpen) "true" else "false"};
-                var hasAuth = /(?:^|;\s*)(?:user_pkey|pkey)=[^;]+/i.test(document.cookie || '');
-                if (autoOpen && !hasAuth && !document.querySelector('.website-login')) {
+                if (autoOpen && !document.querySelector('.website-login')) {
                   var tries = 0;
                   var timer = setInterval(function() {
                     tries++;
-                    if (document.querySelector('.website-login') || /(?:^|;\s*)(?:user_pkey|pkey)=[^;]+/i.test(document.cookie || '')) {
+                    if (document.querySelector('.website-login')) {
                       clearInterval(timer);
                       return;
                     }
                     var btn = document.querySelector('.login-btn');
-                    if (btn) {
+                    if (btn && btn.getClientRects().length && getComputedStyle(btn).visibility === 'visible') {
                       btn.click();
                       clearInterval(timer);
                     } else if (tries >= 20) {
@@ -335,70 +343,74 @@ class CookieLoginActivity : AppCompatActivity() {
     }
 
     private fun collectAndSyncCookiesAfterFlush(cm: CookieManager, btnSync: Button) {
-        webView.evaluateJavascript("document.cookie || ''") { jsRaw ->
-            val jsCookieStr = runCatching {
-                if (jsRaw.isNullOrBlank() || jsRaw == "null") ""
-                else JSONArray("[$jsRaw]").optString(0, "")
-            }.getOrDefault("")
+        fun cancelSync() {
+            btnSync.isEnabled = true
+            Toast.makeText(this, "服务器配置已切换，已取消同步 Cookie", Toast.LENGTH_LONG).show()
+        }
+        if (store.getActiveServer().id != pinnedServer.id) return cancelSync()
 
-            val mergedMap = linkedMapOf<String, String>()
-            fun parseInto(raw: String) {
-                for (pair in raw.split(";")) {
-                    val idx = pair.indexOf('=')
-                    if (idx > 0) {
-                        val k = pair.substring(0, idx).trim()
-                        val v = pair.substring(idx + 1).trim()
-                        if (k.isNotEmpty() && v.isNotEmpty() && !v.equals("null", ignoreCase = true) && !v.equals("undefined", ignoreCase = true)) {
-                            mergedMap[k] = v
-                        }
+        val mergedMap = linkedMapOf<String, String>()
+        for (domain in spec.cookieDomains) {
+            val raw = cm.getCookie(domain).orEmpty()
+            for (pair in raw.split(";")) {
+                val idx = pair.indexOf('=')
+                if (idx > 0) {
+                    val k = pair.substring(0, idx).trim()
+                    val v = pair.substring(idx + 1).trim()
+                    if (k.isNotEmpty() && v.isNotEmpty() && !v.equals("null", ignoreCase = true) && !v.equals("undefined", ignoreCase = true)) {
+                        mergedMap[k] = v
                     }
                 }
             }
+        }
 
-            // Merge document.cookie first, then CookieManager across all platform domains (which also includes HttpOnly cookies)
-            parseInto(jsCookieStr)
-            val allUrls = (spec.cookieDomains + listOfNotNull(webView.url)).distinct()
-            for (u in allUrls) {
-                parseInto(cm.getCookie(u).orEmpty())
+        if (mergedMap.isEmpty()) {
+            btnSync.isEnabled = true
+            Toast.makeText(this, "尚未检测到登录 Cookie，请先完成账号登录", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val requiredLower = spec.requiredAnyKeys.mapTo(hashSetOf<String>()) { it.lowercase() }
+        if (requiredLower.isNotEmpty() && mergedMap.keys.none { it.lowercase() in requiredLower }) {
+            btnSync.isEnabled = true
+            Toast.makeText(this, spec.missingAuthMsg, Toast.LENGTH_LONG).show()
+            return
+        }
+
+        val cookieHeader = mergedMap.entries.joinToString("; ") { "${it.key}=${it.value}" }
+        lifecycleScope.launch(Dispatchers.IO) {
+            if (store.getActiveServer().id != pinnedServer.id) {
+                withContext(Dispatchers.Main) { cancelSync() }
+                return@launch
             }
-
-            if (mergedMap.isEmpty()) {
-                btnSync.isEnabled = true
-                Toast.makeText(this, "尚未检测到登录 Cookie，请先完成账号登录", Toast.LENGTH_SHORT).show()
-                return@evaluateJavascript
-            }
-
-            val requiredLower = spec.requiredAnyKeys.mapTo(hashSetOf<String>()) { it.lowercase() }
-            if (requiredLower.isNotEmpty() && mergedMap.keys.none { it.lowercase() in requiredLower }) {
-                btnSync.isEnabled = true
-                Toast.makeText(this, spec.missingAuthMsg, Toast.LENGTH_LONG).show()
-                return@evaluateJavascript
-            }
-
-            val cookieHeader = mergedMap.entries.joinToString("; ") { "${it.key}=${it.value}" }
-            lifecycleScope.launch(Dispatchers.IO) {
-                val (savedOk, saveMsg) = api.updatePlatformCookie(platform, cookieHeader)
-                val (doneOk, prefix, displayMsg) = when {
-                    !savedOk -> Triple(false, "❌ ", saveMsg)
-                    spec.verifyAfterSync -> {
-                        val (testOk, testMsg) = api.testPlatformCookie(platform)
-                        Triple(testOk, if (testOk) "✅ " else "⚠️ ", testMsg)
-                    }
-                    else -> Triple(true, "✅ ", saveMsg)
+            val (savedOk, saveMsg) = api.updatePlatformCookie(platform, cookieHeader)
+            val (doneOk, prefix, displayMsg) = when {
+                !savedOk -> Triple(false, "❌ ", saveMsg)
+                spec.verifyAfterSync -> {
+                    val (testOk, testMsg) = api.testPlatformCookie(platform)
+                    Triple(testOk, if (testOk) "✅ " else "⚠️ ", testMsg)
                 }
-                withContext(Dispatchers.Main) {
-                    btnSync.isEnabled = true
-                    Toast.makeText(this@CookieLoginActivity, prefix + displayMsg, Toast.LENGTH_LONG).show()
-                    if (doneOk) {
-                        setResult(RESULT_OK, Intent().putExtra(EXTRA_PLATFORM, platform))
-                        finish()
-                    }
+                else -> Triple(true, "✅ ", saveMsg)
+            }
+            withContext(Dispatchers.Main) {
+                btnSync.isEnabled = true
+                Toast.makeText(this@CookieLoginActivity, prefix + displayMsg, Toast.LENGTH_LONG).show()
+                if (doneOk) {
+                    setResult(RESULT_OK, Intent().putExtra(EXTRA_PLATFORM, platform))
+                    finish()
                 }
             }
         }
     }
 
-    companion object {
+    internal companion object {
+        fun isAllowedHost(url: String?, suffixes: Set<String>): Boolean {
+            val uri = runCatching { URI(url ?: return false) }.getOrNull() ?: return false
+            if (!"https".equals(uri.scheme, ignoreCase = true) || uri.rawUserInfo != null) return false
+            val host = uri.host?.lowercase() ?: return false
+            return suffixes.any { host == it || host.endsWith(".$it") }
+        }
+
         const val EXTRA_PLATFORM = "extra_platform"
         private const val DESKTOP_CHROME_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"

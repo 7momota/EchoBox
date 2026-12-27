@@ -5,6 +5,8 @@ import json
 import logging
 import random
 import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date
 from hashlib import sha256
@@ -407,8 +409,10 @@ def normalize_quality_audit_payload(
 ) -> dict[str, Any]:
     """Coerce weak-LLM JSON quirks for Stage-2 quality & risk audit output."""
     out: dict[str, Any] = {"schema_version": 1}
-    raw_level = str(data.get("quality_level") or "normal").strip().lower()
-    level = _QUALITY_LEVEL_ALIASES.get(raw_level, "normal")
+    raw_level = str(data.get("quality_level") or "").strip().lower()
+    if raw_level not in _QUALITY_LEVEL_ALIASES:
+        raise ValueError("Invalid or missing quality_level in audit output")
+    level = _QUALITY_LEVEL_ALIASES[raw_level]
 
     default_score = {"high": 4, "normal": 3, "low": 2, "caution": 1}.get(level, 3)
     try:
@@ -662,46 +666,62 @@ async def prepare_item_prompt(
     return ItemPrompt(system, user, slot, info, extract)
 
 
+@dataclass
+class _ClientEntry:
+    client: AsyncOpenAI
+    in_use: int = 0
+    retired: bool = False
+
+    async def close(self) -> None:
+        try:
+            await self.client.close()
+        except Exception as exc:
+            logger.warning("LLM client close failed (%s)", type(exc).__name__)
+
+
 class LLMService:
     """OpenAI-compatible LLM orchestration, pooled clients, retry budgets and usage tracking."""
 
     def __init__(self, settings_service: SettingsService, usage_service: Any = None) -> None:
         self.settings_service = settings_service
         self.usage_service = usage_service
-        self._clients: dict[tuple[str, str], AsyncOpenAI] = {}
+        self._clients: dict[tuple[str, str], _ClientEntry] = {}
         self._no_json_mode_models: set[tuple[str, str]] = set()
 
     def _get_client(self, base_url: str, api_key: str) -> AsyncOpenAI:
+        """Construct a client on cache miss. The acquisition context owns its lifetime."""
+        return AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=90.0, max_retries=0)
+
+    @asynccontextmanager
+    async def _acquire_client(self, base_url: str, api_key: str) -> AsyncIterator[AsyncOpenAI]:
         key = (base_url.strip(), api_key.strip())
-        client = self._clients.get(key)
-        if client is None:
-            # Cap cached clients to prevent unbounded growth if user rotates keys repeatedly
+        entry = self._clients.get(key)
+        evicted = None
+        if entry is None:
+            entry = _ClientEntry(self._get_client(*key))
             if len(self._clients) >= 8:
-                oldest_key = next(iter(self._clients))
-                old = self._clients.pop(oldest_key, None)
-                if old is not None:
-                    try:
-                        asyncio.get_running_loop().create_task(old.close())
-                    except RuntimeError:
-                        pass
-            client = AsyncOpenAI(
-                api_key=key[1],
-                base_url=key[0],
-                timeout=90.0,
-                max_retries=0,
-            )
-            self._clients[key] = client
-        return client
+                evicted = self._clients.pop(next(iter(self._clients)))
+                evicted.retired = True
+            self._clients[key] = entry
+
+        # Reserve before the first await. Active contexts own retired clients until release.
+        entry.in_use += 1
+        try:
+            if evicted is not None and not evicted.in_use:
+                await evicted.close()
+            yield entry.client
+        finally:
+            entry.in_use -= 1
+            if entry.retired and not entry.in_use:
+                await entry.close()
 
     async def close(self) -> None:
-        clients = list(self._clients.values())
+        entries = list(self._clients.values())
         self._clients.clear()
         self._no_json_mode_models.clear()
-        for c in clients:
-            try:
-                await c.close()
-            except Exception:
-                pass
+        for entry in entries:
+            entry.retired = True
+        await asyncio.gather(*(entry.close() for entry in entries if not entry.in_use))
 
     @staticmethod
     def _is_retryable_error(exc: Exception) -> bool:
@@ -753,41 +773,41 @@ class LLMService:
         if prefer_json and model_key not in self._no_json_mode_models:
             kwargs["response_format"] = {"type": "json_object"}
 
-        client = self._get_client(llm_cfg["base_url"], api_key)
         resp: Any = None
         last_exc: Exception | None = None
         max_attempts = 2 if operation == "quality_audit" else 4
-        for attempt in range(max_attempts):
-            try:
-                resp = await client.chat.completions.create(**kwargs)
-                break
-            except Exception as exc:
-                last_exc = exc
-                err_l = str(exc).lower()
-                if prefer_json and "response_format" in kwargs and any(
-                    k in err_l
-                    for k in ("response_format", "json_object", "json mode", "unsupported parameter")
-                ):
-                    kwargs.pop("response_format", None)
-                    if len(self._no_json_mode_models) < 64:
-                        self._no_json_mode_models.add(model_key)
-                    continue
-                # A persisted summary job owns its retry budget. Never multiply attempts here.
-                if operation == "summarize" and item_id:
+        async with self._acquire_client(llm_cfg["base_url"], api_key) as client:
+            for attempt in range(max_attempts):
+                try:
+                    resp = await client.chat.completions.create(**kwargs)
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    err_l = str(exc).lower()
+                    if prefer_json and "response_format" in kwargs and any(
+                        k in err_l
+                        for k in ("response_format", "json_object", "json mode", "unsupported parameter")
+                    ):
+                        kwargs.pop("response_format", None)
+                        if len(self._no_json_mode_models) < 64:
+                            self._no_json_mode_models.add(model_key)
+                        continue
+                    # A persisted summary job owns its retry budget. Never multiply attempts here.
+                    if operation == "summarize" and item_id:
+                        raise
+                    if attempt < max_attempts - 1 and self._is_retryable_error(exc):
+                        delay = (0.8 * (2**attempt)) + random.uniform(0.05, 0.35)
+                        logger.warning(
+                            "Transient LLM error on %s (%s), retrying in %.2fs (attempt %d/%d)",
+                            operation,
+                            type(exc).__name__,
+                            delay,
+                            attempt + 1,
+                            max_attempts,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
                     raise
-                if attempt < max_attempts - 1 and self._is_retryable_error(exc):
-                    delay = (0.8 * (2**attempt)) + random.uniform(0.05, 0.35)
-                    logger.warning(
-                        "Transient LLM error on %s (%s), retrying in %.2fs (attempt %d/%d)",
-                        operation,
-                        type(exc).__name__,
-                        delay,
-                        attempt + 1,
-                        max_attempts,
-                    )
-                    await asyncio.sleep(delay)
-                    continue
-                raise
         if resp is None and last_exc is not None:
             raise last_exc
 

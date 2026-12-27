@@ -3,6 +3,7 @@ package com.echobox.app.data
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
+import java.io.DataInputStream
 import java.io.File
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -53,9 +54,28 @@ internal object PrivateSnapshots {
     }.getOrDefault(false)
 
     @Synchronized
+    fun deleteForPrefix(root: File, prefix: String) {
+        if (prefix.isBlank()) return
+        root.listFiles()?.forEach { file ->
+            if (file.name.startsWith("${prefix}_") && file.name.endsWith(".sec") && file.isFile) {
+                runCatching { AtomicFile(file).delete() }
+            }
+        }
+    }
+
+    @Synchronized
     fun read(root: File, name: String): String? = runCatching {
-        val record = AtomicFile(File(root, "$name.sec")).readFully()
-        require(record.size in 28..(LIMIT + 28))
+        val target = File(root, "$name.sec")
+        if (!target.isFile) return null
+        val size = target.length()
+        require(size in 28L..(LIMIT + 28L))
+        val record = ByteArray(size.toInt())
+        AtomicFile(target).openRead().use { input ->
+            // AtomicFile may restore a backup between the length check and openRead.
+            require(input.channel.size() == size)
+            DataInputStream(input).readFully(record)
+            require(input.channel.size() == size)
+        }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, secret(), GCMParameterSpec(128, record, 0, 12))
         cipher.updateAAD(name.toByteArray(Charsets.UTF_8))

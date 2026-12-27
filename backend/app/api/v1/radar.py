@@ -125,7 +125,7 @@ async def poll_radar_feed(
     except LookupError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(exc),
+            detail="找不到该订阅源",
         ) from exc
 
 
@@ -265,5 +265,5 @@ async def probe_radar_query(
     except LookupError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(exc),
+            detail="找不到该关键词探测任务",
         ) from exc

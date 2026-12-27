@@ -433,7 +433,7 @@
         const cats = (state.facets?.categories || []).slice(0, 6);
         const tags = (state.facets?.tags || []).slice(0, 8);
         const pills = [
-          ...cats.map(c => `<button class="pill ${state.categoryFilter === c.name ? 'active' : ''}" data-action="filter-category" data-val="${esc(c.name)}">${esc(c.name)} · ${c.count}</button>`),
+          ...cats.map(c => `<button class="pill ${state.categoryFilter === c.name ? 'active' : ''}" data-action="filter-category" data-val="${esc(c.name)}">${esc(c.name)} · ${safeInt(c.count)}</button>`),
           ...tags.map(t => `<button class="pill ${state.tagFilter === t.name ? 'active' : ''}" data-action="filter-tag" data-val="${esc(t.name)}">#${esc(t.name)}</button>`),
         ];
         strip.innerHTML = pills.join('');
@@ -543,7 +543,8 @@
         }
         tags = `<div class="row feed-tags">${tags}</div>`;
       }
-      const thumb = it.thumb_path ? `<img class="feed-thumb" ${mediaReady ? 'src' : 'data-media'}="${mediaUrl(it.thumb_path)}" alt="缩略图" loading="lazy" decoding="async" />` : '';
+      const thumbUrl = it.thumb_path ? mediaUrl(it.thumb_path) : '';
+      const thumb = thumbUrl ? `<img class="feed-thumb" ${mediaReady ? 'src' : 'data-media'}="${esc(thumbUrl)}" alt="缩略图" loading="lazy" decoding="async" />` : '';
       const remBadge = it.remind_at ? `<span class="sub" title="稍后提醒：${esc(formatLocalTime(it.remind_at))}">⏰</span>` : '';
       const collapseBackBtn = (isQ && !inQView && isExpanded)
         ? `<button class="btn btn-xs" data-action="toggle-collapse-card" data-id="${esc(it.id)}">收起</button>` : '';

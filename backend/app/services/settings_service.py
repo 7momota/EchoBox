@@ -5,6 +5,7 @@ import copy
 import json
 import re
 import struct
+import weakref
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -52,7 +53,16 @@ class SettingsService:
         self.kf_gate = KfGate(self)
         self.pair_gate = DevicePairGate()
         self._cache: dict[str, dict[str, Any] | None] = {}
-        self._studio_lock = asyncio.Lock()
+        self._config_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+            weakref.WeakKeyDictionary()
+        )
+
+    def _get_config_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._config_locks.get(loop)
+        if lock is None:
+            lock = self._config_locks[loop] = asyncio.Lock()
+        return lock
 
     def invalidate_cache(self, key: str | None = None) -> None:
         if key is None:
@@ -60,8 +70,10 @@ class SettingsService:
         else:
             self._cache.pop(key, None)
 
-    async def _get_raw(self, key: str, *, copy_result: bool = True) -> dict[str, Any] | None:
-        if key in self._cache:
+    async def _get_raw(
+        self, key: str, *, copy_result: bool = True, bypass_cache: bool = False
+    ) -> dict[str, Any] | None:
+        if not bypass_cache and key in self._cache:
             cached = self._cache[key]
             if cached is None:
                 return None
@@ -71,12 +83,12 @@ class SettingsService:
                 "SELECT value_encrypted FROM app_settings WHERE key = ?", (key,)
             )
             row = await cur.fetchone()
-        if not row:
-            self._cache[key] = None
-            return None
-        decrypted = self.crypto.decrypt(row["value_encrypted"])
-        parsed = json.loads(decrypted)
-        self._cache[key] = parsed
+        parsed = json.loads(self.crypto.decrypt(row["value_encrypted"])) if row else None
+        if bypass_cache:
+            self._cache[key] = parsed
+        else:
+            # A concurrent writer may have populated the cache during the SELECT.
+            parsed = self._cache.setdefault(key, parsed)
         return copy.deepcopy(parsed) if copy_result else parsed
 
     async def _set_raw(self, key: str, value: dict[str, Any], is_secret: bool = False) -> None:
@@ -128,8 +140,8 @@ class SettingsService:
         }
         return {**default_asr, **(stored.get("asr") or {})}
 
-    async def get_cookies(self) -> dict[str, str]:
-        stored = await self._get_raw("cookies") or {}
+    async def get_cookies(self, *, bypass_cache: bool = False) -> dict[str, str]:
+        stored = await self._get_raw("cookies", bypass_cache=bypass_cache) or {}
         return {
             "bilibili_sessdata": str(stored.get("bilibili_sessdata") or ""),
             "heybox_cookie": str(stored.get("heybox_cookie") or ""),
@@ -142,18 +154,18 @@ class SettingsService:
         stored = await self._get_raw("prompts") or {}
         return {**DEFAULT_PROMPTS, **{k: str(v) for k, v in stored.items() if v}}
 
-    async def _read_studio(self) -> PromptStudioConfig:
-        raw = await self._get_raw("prompt_studio", copy_result=False)
+    async def _read_studio(self, *, bypass_cache: bool = False) -> PromptStudioConfig:
+        raw = await self._get_raw("prompt_studio", copy_result=False, bypass_cache=bypass_cache)
         return PromptStudioConfig.model_validate(raw or {})
 
     async def get_prompt_studio(self) -> PromptStudioConfig:
-        async with self._studio_lock:
+        async with self._get_config_lock():
             return await self._read_studio()
 
     async def update_prompt_studio(self, req: PromptStudioUpdateRequest) -> PromptStudioConfig:
         # Serialize partial edits so concurrent updates to different scenarios survive.
-        async with self._studio_lock:
-            config = await self._read_studio()
+        async with self._get_config_lock():
+            config = await self._read_studio(bypass_cache=True)
             if req.user_profile is not None:
                 config.user_profile = req.user_profile
             if req.global_tuning is not None:
@@ -167,13 +179,13 @@ class SettingsService:
             return config
 
     async def reset_prompt_studio(self, scenario: str | None = None) -> PromptStudioConfig:
-        async with self._studio_lock:
+        async with self._get_config_lock():
             if scenario is None:
                 config = PromptStudioConfig()
             else:
                 if scenario not in STUDIO_SCENARIO_LABELS:
                     raise ValueError("未知的提示词场景")
-                config = await self._read_studio()
+                config = await self._read_studio(bypass_cache=True)
                 config.scenario_tunings.pop(scenario, None)
             await self._set_raw("prompt_studio", config.model_dump(), is_secret=True)
             return config
@@ -245,7 +257,13 @@ class SettingsService:
         for slot in (payload.text, payload.vision, payload.asr):
             if slot and slot.base_url:
                 _validate_base_url(slot.base_url)
-        stored_raw = await self._get_raw("llm") or {}
+        async with self._get_config_lock():
+            await self._update_llm_locked(payload)
+        return await self.get_masked_settings()
+
+    async def _update_llm_locked(self, payload: LlmSettingsUpdate) -> None:
+        # Refresh the shared blob once before resolving inherited slot defaults.
+        stored_raw = await self._get_raw("llm", bypass_cache=True) or {}
         stored_had_vision = isinstance(stored_raw.get("vision"), dict) and bool(stored_raw["vision"])
         had_explicit_vision = stored_had_vision
 
@@ -314,43 +332,46 @@ class SettingsService:
             to_store.pop("vision", None)
 
         await self._set_raw("llm", to_store, is_secret=True)
-        return await self.get_masked_settings()
 
     async def update_cookies(self, payload: CookieSettingsUpdate) -> dict[str, Any]:
-        current = await self.get_cookies()
-        if payload.bilibili_sessdata is not None:
-            current["bilibili_sessdata"] = payload.bilibili_sessdata.strip()
-        if payload.heybox_cookie is not None:
-            current["heybox_cookie"] = payload.heybox_cookie.strip()
-        if payload.douyin_cookie is not None:
-            current["douyin_cookie"] = payload.douyin_cookie.strip()
-        if payload.xiaohongshu_cookie is not None:
-            current["xiaohongshu_cookie"] = payload.xiaohongshu_cookie.strip()
-        if payload.zhihu_cookie is not None:
-            current["zhihu_cookie"] = payload.zhihu_cookie.strip()
-        await self._set_raw("cookies", current, is_secret=True)
-        clear_probe_cache()
+        async with self._get_config_lock():
+            current = await self.get_cookies(bypass_cache=True)
+            if payload.bilibili_sessdata is not None:
+                current["bilibili_sessdata"] = payload.bilibili_sessdata.strip()
+            if payload.heybox_cookie is not None:
+                current["heybox_cookie"] = payload.heybox_cookie.strip()
+            if payload.douyin_cookie is not None:
+                current["douyin_cookie"] = payload.douyin_cookie.strip()
+            if payload.xiaohongshu_cookie is not None:
+                current["xiaohongshu_cookie"] = payload.xiaohongshu_cookie.strip()
+            if payload.zhihu_cookie is not None:
+                current["zhihu_cookie"] = payload.zhihu_cookie.strip()
+            await self._set_raw("cookies", current, is_secret=True)
+            clear_probe_cache()
         return await self.get_masked_settings()
 
     async def update_prompts(self, payload: PromptSettingsUpdate) -> dict[str, Any]:
-        current = await self._get_raw("prompts") or {}
-        for k, v in payload.prompts.items():
-            if k not in DEFAULT_PROMPTS:
-                continue
-            cleaned = (v or "").strip()
-            if cleaned:
-                current[k] = cleaned
-            else:
-                # Allow resetting a custom prompt back to built-in default
-                current.pop(k, None)
-        await self._set_raw("prompts", current, is_secret=False)
+        async with self._get_config_lock():
+            current = await self._get_raw("prompts", bypass_cache=True) or {}
+            for k, v in payload.prompts.items():
+                if k not in DEFAULT_PROMPTS:
+                    continue
+                cleaned = (v or "").strip()
+                if cleaned:
+                    current[k] = cleaned
+                else:
+                    # Allow resetting a custom prompt back to built-in default
+                    current.pop(k, None)
+            await self._set_raw("prompts", current, is_secret=False)
         return await self.get_masked_settings()
 
     async def update_digest_schedule(self, payload: DigestScheduleUpdate) -> dict[str, Any]:
-        data = payload.model_dump()
-        if data["wecom_push_url"]:
-            data["wecom_push_url"] = self.settings.card_link(data["wecom_push_url"])
-        await self._set_raw("digest_schedule", data, is_secret=False)
+        async with self._get_config_lock():
+            stored = await self._get_raw("digest_schedule", bypass_cache=True) or {}
+            data = {**DigestScheduleUpdate().model_dump(), **stored, **payload.model_dump(exclude_unset=True)}
+            if data["wecom_push_url"]:
+                data["wecom_push_url"] = self.settings.card_link(data["wecom_push_url"])
+            await self._set_raw("digest_schedule", data, is_secret=False)
         return await self.get_masked_settings()
 
     async def test_connection(self, target: str) -> TestConnectionResponse:

@@ -157,12 +157,16 @@ const Inquiry = (() => {
       body.innerHTML = `<div class="iq-intro"><div>
         <small>${item?'添加依据':'我的研究'}</small><h2>${item?'放到哪个问题？':'哪些判断值得再看？'}</h2>
         <p>${item ? esc(item.title) : `${items.filter(q=>!q.paused).length} 个跟踪中 · ${items.filter(q=>q.due).length} 个待回访`}</p></div>${orbit()}</div>
-        <div class="iq-list">${items.map(q => `<button class="iq-row" data-iq="board" ${attr(q.id)} ${q.paused && item ? 'disabled':''}>
+        <div class="iq-list">${items.map(q => {
+          const fresh = safeInt(q.fresh);
+          const marked = safeInt(q.marked);
+          return `<button class="iq-row" data-iq="board" ${attr(q.id)} ${q.paused && item ? 'disabled':''}>
           <span class="iq-line"><small>${q.paused ? '已暂停' : q.due ? '今天回访' : q.due_at ? day(q.due_at)+' 回访' : '尚未判断'}</small>
-          ${q.fresh?`<b>${q.fresh} 条新线索</b>`:''}</span><strong>${esc(q.question)}</strong>
+          ${fresh?`<b>${fresh} 条新线索</b>`:''}</span><strong>${esc(q.question)}</strong>
           ${q.last_judgment?`<span class="iq-preview">${esc(q.last_judgment)}</span>`:''}
-          <span class="iq-line"><span>${q.marked} 条依据 · ${esc(q.terms.slice(0,2).join(' / '))}</span>${ebIcon('arrow')}</span>
-        </button>`).join('')}</div>`;
+          <span class="iq-line"><span>${marked} 条依据 · ${esc(q.terms.slice(0,2).join(' / '))}</span>${ebIcon('arrow')}</span>
+        </button>`;
+        }).join('')}</div>`;
       foot.innerHTML = btn('new',ebIcon('plus')+'新建问题','btn-primary');
     } catch (e) {
       if (e?.name === 'AbortError' || current !== session) return;
@@ -263,7 +267,7 @@ const Inquiry = (() => {
       ${!board.paused ? `<div class="iq-choices">
         ${Object.keys(label).map(k=>btn('mark',label[k], 'iq-'+k,`${attr(s.id)} data-side="${k}" aria-pressed="${s.side===k}"`)).join('')}
         ${btn('mark',marked?'移除':'忽略','iq-text',`${attr(s.id)} data-side="${marked?'remove':'dismissed'}"`)}
-      </div>` : `<small>${label[s.side]}</small>`}
+      </div>` : `<small>${esc(label[s.side] || '')}</small>`}
     </article>`;
   }
   function comparePassages() {
@@ -273,7 +277,7 @@ const Inquiry = (() => {
     const passage = id => {
       const s = sources.get(id);
       if (!s) return '';
-      return `<div class="iq-match"><small>${label[s.side]} · ${s.kind}</small><h4>${sourceText(s,s.title)}</h4><p>${esc(s.text)}</p></div>`;
+      return `<div class="iq-match"><small>${esc(label[s.side] || '')} · ${esc(s.kind)}</small><h4>${sourceText(s,s.title)}</h4><p>${esc(s.text)}</p></div>`;
     };
     const opposite = pairs.some(p=>p.opposite);
     return `<details class="iq-compare"><summary>${opposite?'相似摘录被分到相反立场':'几条依据可能引用了同一段话'}</summary>
@@ -284,10 +288,11 @@ const Inquiry = (() => {
   function evidence() {
     const {marked, candidates, dismissed, removed, history, paused} = board;
     const changes = Object.keys(board.changes).length;
+    const removedCount = safeInt(removed);
     return `${history.length ? `<div class="iq-last">
        <small>上次判断 · ${date(history[0].created_at)}</small><p>${esc(history[0].judgment)}</p>
        <p class="iq-note">改变条件 · ${esc(history[0].reversal)}</p>
-       ${changes+removed?`<b>依据有变化 · ${changes} 条新增或变更，${removed} 条移除或不可用</b>`:''}
+       ${changes+removedCount?`<b>依据有变化 · ${changes} 条新增或变更，${removedCount} 条移除或不可用</b>`:''}
        </div>`:''}
       ${comparePassages()}
       ${!paused && candidates.length ? `<h3>待判断 <small>${candidates.length} 条</small></h3>
@@ -296,7 +301,7 @@ const Inquiry = (() => {
       ${marked.length ? `<h3>我的依据 <small>${marked.length} 条</small></h3>${marked.map(s=>evidenceRow(s,true)).join('')}`:''}
       ${board.unavailable?.length && !paused ? `<details class="iq-ignored"><summary>暂不可用的依据 · ${board.unavailable.length}</summary>
         <p class="iq-note">这些收藏已归档、待解析或不符合质量筛选。可保留等待恢复，也可解除关联腾出名额。原收藏和历史判断都会保留。</p>
-        ${board.unavailable.map((s,i)=>`<p class="iq-line">${i+1} · ${label[s.side]}${btn('detach','解除关联','iq-text',attr(s.id))}</p>`).join('')}</details>`:''}
+        ${board.unavailable.map((s,i)=>`<p class="iq-line">${i+1} · ${esc(label[s.side] || '')}${btn('detach','解除关联','iq-text',attr(s.id))}</p>`).join('')}</details>`:''}
       ${dismissed.length && !paused?`<details class="iq-ignored"><summary>最近忽略的材料 · ${dismissed.length}</summary>
         ${dismissed.map(s=>`<p class="iq-line">${esc(s.title)}${btn('mark','恢复','iq-text',`${attr(s.id)} data-side="remove"`)}</p>`).join('')}</details>`:''}
       <p class="iq-note iq-end">匹配最近 360 条未归档收藏的标题、摘要和标签，同时查找历史标签和实体。每次最多展示 12 条候选，同一链接只推荐一次。</p>`;
@@ -312,7 +317,7 @@ const Inquiry = (() => {
         <summary>请 AI 做反方推演</summary>
         <p class="iq-note">只发送问题和你勾选的 1 至 6 段材料给已配置的模型。不会附带你的判断、批注或聊天记录。请先确认摘录适合发送。</p>
         ${board.marked.map(s=>`<label class="iq-pick"><input type="checkbox" data-iq-pick="${esc(s.id)}" ${picked.has(s.id)?'checked':''} ${s.text.length<5?'disabled':''}/>
-          <span><b>${label[s.side]} · ${esc(s.title)}</b><small>${s.kind}</small>${esc(s.text || '文字不足，请换一条材料')}</span></label>`).join('')}
+          <span><b>${esc(label[s.side] || '')} · ${esc(s.title)}</b><small>${esc(s.kind)}</small>${esc(s.text || '文字不足，请换一条材料')}</span></label>`).join('')}
         ${btn('ai','推演所选材料（'+picked.size+'）','btn-ai',`id="iqAsk" ${!picked.size?'disabled':''}`)}
         <div id="iqResult" aria-live="polite">${resultHtml()}</div>
       </details>
@@ -345,7 +350,7 @@ const Inquiry = (() => {
         <h4>${esc(record.judgment)}</h4><b>改变想法的条件</b><p>${esc(record.reversal)}</p>
         ${record.action?`<p class="iq-task">${ebIcon('check')} ${record.action_done===null?'已移出待办':record.action_done?'已完成':'待验证'} · ${esc(record.action)}</p>`:''}
         <details class="iq-record-sources"><summary>当时的依据 · ${record.sources.length} 条</summary>
-        ${record.sources.map(s=>`<p><small>${label[s.side]}　</small>${s.title?sourceText(s,s.title):'已移除或不可用'}</p>`).join('')}</details>
+        ${record.sources.map(s=>`<p><small>${esc(label[s.side] || '')}　</small>${s.title?sourceText(s,s.title):'已移除或不可用'}</p>`).join('')}</details>
       </article>`;
   }
   function timeline() {

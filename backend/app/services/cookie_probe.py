@@ -23,7 +23,7 @@ _CacheKey = tuple[str, bytes]
 _cache: dict[_CacheKey, tuple[float, TestConnectionResponse]] = {}
 _locks: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, _CacheKey], asyncio.Lock] = WeakValueDictionary()
 _NAMES = {"bilibili": "B站", "heybox": "小黑盒", "douyin": "抖音", "xiaohongshu": "小红书", "zhihu": "知乎"}
-_RISK_CODES = {403, 429, 461, 471}
+_RISK_CODES = {403, 412, 429, 461, 471}
 _RISK_HINTS = ("验证码", "安全验证", "人机验证", "风控", "captcha", "verifycenter", "访问受限")
 
 
@@ -64,10 +64,23 @@ async def _bilibili(raw: str) -> tuple[bool, str]:
         },
         timeout=12.0, follow_redirects=False,
     )
-    data = _dict(resp.json().get("data"))
-    if data.get("isLogin"):
+    if resp.status_code in _RISK_CODES:
+        return _risk("bilibili")
+    if resp.status_code != 200:
+        return False, f"B站接口返回 HTTP {resp.status_code}，暂无法确认登录态，请稍后重试"
+    try:
+        payload = _dict(resp.json())
+    except ValueError:
+        return False, "B站接口返回格式异常"
+    code = payload.get("code")
+    data = _dict(payload.get("data"))
+    if code == 0 and data.get("isLogin") is True:
         return _success("bilibili", raw, data.get("uname"))
-    return False, "B站 Cookie 已失效，请重新粘贴 SESSDATA"
+    if code == -101 or (code == 0 and data.get("isLogin") is False):
+        return False, "B站 Cookie 已失效，请重新粘贴 SESSDATA"
+    if not isinstance(code, int):
+        code = None
+    return False, f"B站接口返回异常状态 (code={code})，暂无法确认登录态，请稍后重试"
 
 
 async def _heybox(raw: str) -> tuple[bool, str]:
@@ -198,7 +211,23 @@ async def _douyin(raw: str) -> tuple[bool, str]:
 
 
 async def _zhihu(raw: str) -> tuple[bool, str]:
-    return True, "已保存知乎 Cookie（将在下次抓取知乎回答/专栏时生效）"
+    resp = await get_shared_http_client().get(
+        "https://www.zhihu.com/api/v4/me",
+        headers=make_headers("https://www.zhihu.com/", {"Cookie": raw}),
+        timeout=12.0, follow_redirects=False,
+    )
+    if resp.status_code == 200:
+        try:
+            payload = _dict(resp.json())
+        except ValueError:
+            return False, "知乎接口返回格式异常"
+        if any(payload.get(key) for key in ("id", "name", "url_token")):
+            return _success("zhihu", raw, payload.get("name") or payload.get("url_token"))
+    if resp.status_code == 401:
+        return False, "知乎 Cookie 登录态已失效，请重新获取并同步"
+    if resp.status_code in _RISK_CODES:
+        return _risk("zhihu")
+    return False, f"知乎接口返回 HTTP {resp.status_code}，暂无法确认登录态，请稍后重试"
 
 
 _PROBES = {"bilibili": _bilibili, "heybox": _heybox, "xiaohongshu": _xiaohongshu, "douyin": _douyin, "zhihu": _zhihu}

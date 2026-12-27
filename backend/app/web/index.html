@@ -4108,6 +4108,11 @@
         .replace(/'/g, '&#39;');
     }
 
+    function safeInt(v) {
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 0;
+    }
+
     function safeHttpUrl(raw) {
       if (!raw) return '';
       try {
@@ -4177,6 +4182,7 @@
 
     function formatNum(n) {
       n = Number(n || 0);
+      if (!Number.isFinite(n)) n = 0;
       if (n >= 1000000) return (n / 1000000).toFixed(2) + 'M';
       if (n >= 1000) return (n / 1000).toFixed(1) + 'K';
       return String(n);
@@ -4631,6 +4637,7 @@
     }
 
     async function submitIngest(extraOpts = {}) {
+      const epoch = sessionEpoch;
       const btn = document.getElementById('btnSendIngest');
       const rawText = (extraOpts.rawText !== undefined ? extraOpts.rawText : document.getElementById('ingestText').value).trim();
       const userNote = (extraOpts.userNote !== undefined ? extraOpts.userNote : document.getElementById('ingestNote').value).trim();
@@ -4644,7 +4651,16 @@
           user_note: userNote || null,
           collection_id: state.collectionId || null,
         });
-        window.EchoBoxNative.queueOfflineIngest(queued);
+        let ok;
+        try {
+          ok = window.EchoBoxNative.queueOfflineIngest(queued);
+        } catch {
+          ok = false;
+        }
+        if (ok === false) {
+          showToast('❌ 本地离线暂存失败，请保留内容稍后重试');
+          return;
+        }
         document.getElementById('ingestText').value = '';
         document.getElementById('ingestNote').value = '';
         showToast('📡 当前断网，已暂存本地队列，联网后后台自动补发');
@@ -4663,6 +4679,7 @@
           if (combinedNote) fd.append('user_note', combinedNote);
           if (state.collectionId) fd.append('collection_id', state.collectionId);
           ingestRes = await apiFetch('/api/v1/ingest/media', { method: 'POST', body: fd });
+          if (epoch !== sessionEpoch || !state.token) return;
           clearSelectedFile();
         } else {
           const res = await apiJson('/api/v1/ingest', 'POST', {
@@ -4673,6 +4690,7 @@
             force_duplicate: Boolean(extraOpts.forceDuplicate),
             append_note_on_duplicate: Boolean(extraOpts.appendNote),
           });
+          if (epoch !== sessionEpoch || !state.token) return;
           if (res && res.deduplicated) {
             if (res.note_appended) {
               hideDupPrompt();
@@ -4707,14 +4725,25 @@
           await loadFeed(false);
         }
       } catch (e) {
+        if (epoch !== sessionEpoch || !state.token) return;
         if (!state.selectedFile && isAndroidNative() && window.EchoBoxNative.queueOfflineIngest && /Failed to fetch|NetworkError/i.test(String(e.message || ''))) {
-          window.EchoBoxNative.queueOfflineIngest(JSON.stringify({
+          const queued = JSON.stringify({
             connector: 'android_offline',
             raw_text: rawText,
             user_note: userNote || null,
             collection_id: state.collectionId || null,
-          }));
+          });
+          let ok;
+          try {
+            ok = window.EchoBoxNative.queueOfflineIngest(queued);
+          } catch {
+            ok = false;
+          }
           setOfflineMode(true);
+          if (ok === false) {
+            showToast('❌ 本地离线暂存失败，请保留内容稍后重试');
+            return;
+          }
           document.getElementById('ingestText').value = '';
           document.getElementById('ingestNote').value = '';
           showToast('📡 网络不可用，已自动加入离线续传队列');
@@ -4722,7 +4751,7 @@
         }
         showToast('❌ ' + e.message);
       } finally {
-        btn.disabled = false;
+        if (epoch === sessionEpoch && btn) btn.disabled = false;
       }
     }
 
@@ -4804,30 +4833,41 @@
         showToast('当前浏览器不支持直接录音，可点「📎 传图/文档」上传音频文件');
         return;
       }
+      const epoch = sessionEpoch;
+      let stream = null;
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (epoch !== sessionEpoch || !state.token) {
+          stream.getTracks().forEach(t => t.stop());
+          _setVoiceUi(false);
+          return;
+        }
         const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
           ? 'audio/webm;codecs=opus'
           : (MediaRecorder.isTypeSupported('audio/mp4') ? 'audio/mp4' : '');
         const rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+        const activeStream = stream;
         state.voiceMode = 'web';
+        state.voiceStream = activeStream;
         state.voiceRecorder = rec;
         state.voiceChunks = [];
         state.voiceCancelRequested = false;
         state.voiceStartMs = Date.now();
         rec.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) state.voiceChunks.push(ev.data); };
         rec.onstop = async () => {
-          stream.getTracks().forEach(t => t.stop());
+          activeStream.getTracks().forEach(t => t.stop());
+          if (state.voiceStream === activeStream) state.voiceStream = null;
           clearInterval(state.voiceTimer);
           state.voiceTimer = null;
           _setVoiceUi(false);
-          if (state.voiceCancelRequested) return;
+          if (state.voiceCancelRequested || epoch !== sessionEpoch || !state.token) return;
           const durSec = Math.max(0.5, (Date.now() - state.voiceStartMs) / 1000);
           const blob = new Blob(state.voiceChunks, { type: rec.mimeType || 'audio/webm' });
           if (blob.size < 200) return showToast('录音时间太短，已忽略');
           await uploadVoiceBlob(blob, durSec);
         };
         rec.start();
+        stream = null;
         _setVoiceUi(true, 0);
         clearInterval(state.voiceTimer);
         state.voiceTimer = setInterval(() => {
@@ -4836,6 +4876,11 @@
         }, 500);
         showToast('🎙️ 开始录音，说完再点一次停止发送');
       } catch (e) {
+        if (stream) {
+          stream.getTracks().forEach(t => t.stop());
+          if (state.voiceStream === stream) state.voiceStream = null;
+        }
+        if (epoch !== sessionEpoch) return;
         _setVoiceUi(false);
         showToast('❌ 无法开启麦克风权限（HTTPS 或 Android 客户端支持录音）');
       }
@@ -5388,8 +5433,8 @@
         const u = await tabRead('/api/v1/settings/usage', 'settings');
         if (unchanged('Usage', u)) return;
         const fmt = (b) => ({
-          tok: `${formatNum(b.total_tokens)} tokens`,
-          cost: `${b.calls} 次调用 · 约 ¥${Number(b.est_rmb || 0).toFixed(3)}`,
+          tok: `${formatNum(b?.total_tokens)} tokens`,
+          cost: `${safeInt(b?.calls)} 次调用 · 约 ¥${Number(b?.est_rmb || 0).toFixed(3)}`,
         });
         document.getElementById('usageBadge').textContent = '今日 ' + fmt(u.today).tok;
         const t = fmt(u.today), m = fmt(u.month), a = fmt(u.all_time);
@@ -5400,7 +5445,7 @@
         document.getElementById('uAllTok').textContent = a.tok;
         document.getElementById('uAllCost').textContent = a.cost;
         const ops = Object.entries(u.by_operation || {}).map(([k, v]) =>
-          `<span class="tag">${esc(OP_LABELS[k] || k)}：${v.calls}次 / ${formatNum(v.total_tokens)}</span>`
+          `<span class="tag">${esc(OP_LABELS[k] || k)}：${safeInt(v?.calls)}次 / ${esc(formatNum(v?.total_tokens))}</span>`
         ).join(' ');
         document.getElementById('usageOpBreakdown').innerHTML = ops || '<span class="sub">开始调用 AI 后这里会自动统计明细</span>';
       } catch {}
@@ -5947,6 +5992,7 @@
 
     async function testConn(target) {
       const isCookie = String(target || '').startsWith('cookie_');
+      const epoch = sessionEpoch;
       if (isCookie) {
         const name = _COOKIE_PROBE_LABELS[target] || target;
         state.cookieProbeMap[target] = { cls: '', label: `⏳ ${name}检测中...`, message: '' };
@@ -5955,12 +6001,14 @@
       showToast('正在测试连接...');
       try {
         const res = await apiJson('/api/v1/settings/test', 'POST', { target });
+        if (epoch !== sessionEpoch || !state.token) return;
         if (isCookie) {
           state.cookieProbeMap[target] = _cookieProbePillFromRes(target, res);
           renderCookieProbeResults();
         }
         showToast((res.ok ? '✅ ' : '❌ ') + res.message);
       } catch (e) {
+        if (epoch !== sessionEpoch || !state.token) return;
         if (isCookie) {
           const name = _COOKIE_PROBE_LABELS[target] || target;
           state.cookieProbeMap[target] = { cls: 'err', label: `❌ ${name}异常`, message: e.message || '' };
@@ -6011,6 +6059,7 @@
         renderCookieProbeResults();
         showToast(errCnt ? `检测完成：${okCnt} 项有效，${errCnt} 项异常` : `✅ 全部 ${okCnt} 项已配置 Cookie 状态正常`);
       } finally {
+        if (epoch !== sessionEpoch) return;
         if (btn) { btn.disabled = false; btn.textContent = '一键检测全部'; }
       }
     }

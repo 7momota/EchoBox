@@ -82,14 +82,16 @@ const Study = (() => {
     el('studyDate').textContent = `${dt.getMonth()+1} 月 ${dt.getDate()} 日   ·   周${'日一二三四五六'[dt.getDay()]}`;
     const startBtn = el('btnStudyStart');
     const histBtn = el('btnStudyHistory');
-    const hasCards = !!plan?.cards.length;
-    const goal = plan?.goal || 3, count = plan?.completed || 0;
-    const topics = plan?.cards.filter(c => c.peer).length;
+    const cards = Array.isArray(plan?.cards) ? plan.cards : [];
+    const hasCards = !!cards.length;
+    const goal = safeInt(plan?.goal) || 3, count = safeInt(plan?.completed);
+    const topics = cards.filter(c => c.peer).length;
     el('studyHeading').textContent = count >= goal ? '今日已达标' : '今日研读';
     let caption = '从收藏中挑几篇，留给今天。';
     if (plan) {
-      const detail = plan.cards.some(c => c.revisit) ? '有新线索可回访' : plan.due ? `${plan.due} 篇待复习` : topics ? `${topics} 组对读` : '复述要点，回看原文';
-      caption = hasCards ? `${count ? `已研读 ${count} 篇` : `精选 ${plan.cards.length} 篇`} · ${detail}` :
+      const due = safeInt(plan.due);
+      const detail = cards.some(c => c.revisit) ? '有新线索可回访' : due ? `${due} 篇待复习` : topics ? `${topics} 组对读` : '复述要点，回看原文';
+      caption = hasCards ? `${count ? `已研读 ${count} 篇` : `精选 ${cards.length} 篇`} · ${detail}` :
         count ? `今天已研读 ${count} 篇 · 暂时没有待复习内容` : '收藏有摘要或正文的内容后，就能开始研读。';
     }
     if (planError && !plan) caption = '暂未连接到研读服务';
@@ -225,9 +227,9 @@ const Study = (() => {
   }
 
   function sourcePanel(s, label) {
-    const clean = s => s.replace(/[\s。,.，！!?？]+/g, '');
+    const clean = v => String(v || '').replace(/[\s。,.，！!?？]+/g, '');
     const summary = clean(s.summary);
-    const points = s.points.filter(p => !summary.includes(clean(p)));
+    const points = (Array.isArray(s.points) ? s.points : []).filter(p => !summary.includes(clean(p)));
     const distinctExcerpt = s.excerpt && !summary.includes(clean(s.excerpt));
     return `<article class="study-source">
       <div class="study-meta"><strong>${esc(label)}</strong> <span>${esc(srcName(s))} · ${esc(day(s.created_at))}</span></div>
@@ -242,12 +244,15 @@ const Study = (() => {
   // ambiguous source gets a free-recall question alone.
   function makeExercise(card) {
     const src = card.source;
-    const candidates = [...new Set([...src.keywords, ...(card.peer?.keywords || [])])]
-      .filter(k => k.length >= 2 && k.length <= 14);
-    for (const [kind, text] of [['原文', src.excerpt], ['摘要', src.summary],
-      ...src.points.map(p => ['要点', p])]) {
-      if (!text || text.length < 12) continue;
-      const matches = src.keywords.filter(k => candidates.includes(k) && text.includes(k));
+    const srcKeywords = Array.isArray(src?.keywords) ? src.keywords : [];
+    const peerKeywords = Array.isArray(card.peer?.keywords) ? card.peer.keywords : [];
+    const candidates = [...new Set([...srcKeywords, ...peerKeywords])]
+      .filter(k => typeof k === 'string' && k.length >= 2 && k.length <= 14);
+    const srcPoints = Array.isArray(src?.points) ? src.points : [];
+    for (const [kind, text] of [['原文', src?.excerpt], ['摘要', src?.summary],
+      ...srcPoints.map(p => ['要点', p])]) {
+      if (typeof text !== 'string' || text.length < 12) continue;
+      const matches = srcKeywords.filter(k => candidates.includes(k) && text.includes(k));
       matches.sort((a,b) => Number(src.title.includes(a)) - Number(src.title.includes(b)) || b.length-a.length);
       for (const word of matches) {
         const start = text.indexOf(word);
@@ -303,9 +308,9 @@ const Study = (() => {
     body.innerHTML = `<div class="study-question">
       <div class="study-meta"><strong>${esc(card.reason)}</strong><span>${esc(srcName(source))} · ${esc(day(source.created_at))}</span></div>
       <h2>${esc(source.title)}</h2>
-      ${card.revisit ? `<div class="sub">回看 ${esc(day(card.revisit.created_at))} 的复述 · ${esc(card.peer.title)}</div>` : ''}
+      ${card.revisit ? `<div class="sub">回看 ${esc(day(card.revisit.created_at))} 的复述${card.peer?.title ? ` · ${esc(card.peer.title)}` : ''}</div>` : ''}
       <div id="studyExercise"></div>
-      <p>${current.exercise && card.prompt.includes(current.exercise.word) ? '这段话有哪些适用条件？试着举一个自己的例子。' : esc(card.prompt)}</p>
+      <p>${current.exercise && typeof card.prompt === 'string' && card.prompt.includes(current.exercise.word) ? '这段话有哪些适用条件？试着举一个自己的例子。' : esc(card.prompt || '')}</p>
       <label for="studyAnswer">我的复述 <small>选填</small></label>
       <textarea id="studyAnswer" rows="3" maxlength="1000" placeholder="试着用自己的话说说，哪里可以用到它？"></textarea>
       <div id="studyKeywords"></div>
@@ -356,11 +361,13 @@ const Study = (() => {
     invalidateFocusables();
     drawExercise();
     keywords();
+    const shared = Array.isArray(c.shared) ? c.shared : [];
+    const intervals = c.intervals && typeof c.intervals === 'object' ? c.intervals : {};
     el('studyEvidence').innerHTML = `
       ${c.previous_reflection ? `<div class="study-earlier"><b>上次我是这样想的</b><p>${esc(c.previous_reflection)}</p></div>` : ''}
       ${c.revisit ? `<div class="study-earlier"><b>${esc(day(c.revisit.created_at))} · 我当时的判断</b><p>${esc(c.revisit.reflection)}</p></div>` : ''}
       <h3>${c.revisit ? '新材料与旧依据' : c.peer ? '两篇对读' : '回看要点'}</h3>
-      ${c.shared.length ? `<p class="study-link">${ebIcon('link')}共同线索 · ${c.shared.map(esc).join('、')}</p>` : ''}
+      ${shared.length ? `<p class="study-link">${ebIcon('link')}共同线索 · ${shared.map(esc).join('、')}</p>` : ''}
       <div class="study-pair ${c.peer ? 'paired' : ''}">
         ${sourcePanel(c.source, c.revisit ? '新材料' : '本篇')}
         ${c.peer ? sourcePanel(c.peer, c.revisit ? '上次研读' : '关联收藏') : ''}
@@ -377,7 +384,7 @@ const Study = (() => {
     el('studyAction').value = current.action;
     if (current.feedback) showFeedback();
     footer.innerHTML = `<div class="study-schedule" aria-label="自评并保存">${Object.entries(grades).map(([key, label]) =>
-      `<button data-study="grade" data-grade="${key}" class="btn ${key==='clear' ? 'btn-primary' : ''}">${label}<small>${c.intervals[key]} 天后复习</small></button>`
+      `<button data-study="grade" data-grade="${key}" class="btn ${key==='clear' ? 'btn-primary' : ''}">${label}<small>${safeInt(intervals[key])} 天后复习</small></button>`
     ).join('')}</div>`;
     if (scroll) {
       const seq = session;
@@ -460,7 +467,7 @@ const Study = (() => {
       loadPlan(true);
       if (++index < deck.length) {
         showCard();
-        showToast(`已保存${row.todo_id ? '并加入待办' : ''} · ${row.interval_days} 天后复习`);
+        showToast(`已保存${row.todo_id ? '并加入待办' : ''} · ${safeInt(row.interval_days)} 天后复习`);
       } else finish();
     } catch (err) {
       if (seq === session) {
@@ -483,28 +490,30 @@ const Study = (() => {
       <h2>研读了 ${done.length} 篇</h2>
       <p>留下 ${notes} 条复述 · 新增 ${actions} 项待办</p>
       </div>
-      ${done.map(d => `<div class="study-schedule-row">${sourceLink(d.item_id,d.title)}<span>${d.interval_days} 天后</span></div>`).join('')}
+      ${done.map(d => `<div class="study-schedule-row">${sourceLink(d.item_id,d.title)}<span>${safeInt(d.interval_days)} 天后</span></div>`).join('')}
       <div class="study-actions study-complete"><button class="btn" data-study="history">查看研读本</button>
       <button class="btn btn-primary" data-study="close">完成</button></div>`;
   }
 
   function weekPanel() {
     if (!plan) return '';
-    const max = Math.max(1, ...plan.week);
-    const days = plan.week.map((n, idx) => {
+    const week = (Array.isArray(plan.week) ? plan.week : []).map(safeInt);
+    const max = Math.max(1, ...week);
+    const days = week.map((n, idx) => {
       const d = new Date(plan.local_date + 'T12:00:00');
       d.setDate(d.getDate() + idx - 6);
-      return `<div><b>${n}</b><i style="height:${3+Math.round(n/max*30)}px"></i><span>${idx === 6 ? '今天' : ['日','一','二','三','四','五','六'][d.getDay()]}</span></div>`;
+      const weekday = Number.isNaN(d.valueOf()) ? '' : ['日','一','二','三','四','五','六'][d.getDay()];
+      return `<div><b>${n}</b><i style="height:${3+Math.round(n/max*30)}px"></i><span>${idx === 6 ? '今天' : weekday}</span></div>`;
     }).join('');
     return `<section class="study-week">
-      <div><div class="sub">近七天研读</div><b>${plan.week.reduce((a,b)=>a+b,0)} 篇次</b>
-      <p>${plan.saved_notes} 条复述<br/>${plan.due} 篇待复习</p></div>
+      <div><div class="sub">近七天研读</div><b>${week.reduce((a,b)=>a+b,0)} 篇次</b>
+      <p>${safeInt(plan.saved_notes)} 条复述<br/>${safeInt(plan.due)} 篇待复习</p></div>
       <div class="study-chart" aria-label="每天研读的不同收藏数">${days}</div></section>`;
   }
 
   function entryRow(entry) {
     return `<article class="study-entry">
-      <div class="study-meta"><span>${esc(day(entry.created_at))} · ${grades[entry.rating]}</span>
+      <div class="study-meta"><span>${esc(day(entry.created_at))} · ${esc(grades[entry.rating] || '')}</span>
         ${entry.latest && entry.available ? `<span>${esc(day(entry.due_at))} 复习</span>` : ''}</div>
       ${sourceLink(entry.item_id,entry.title)}
       ${entry.reflection ? `<p>${esc(entry.reflection)}</p>` : ''}

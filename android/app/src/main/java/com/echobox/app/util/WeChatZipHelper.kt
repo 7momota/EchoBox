@@ -25,11 +25,13 @@ data class WeChatZipPreview(
     val chatText: String = "",
     val extraProse: String = "",
     val attachmentCount: Int = 0,
+    val limitExceeded: Boolean = false,
 )
 
 object WeChatZipHelper {
 
     const val MAX_ENTRIES = 100
+    const val MAX_COMPRESSED_BYTES = 20L * 1024L * 1024L
     const val MAX_TOTAL_UNCOMPRESSED_BYTES = 35L * 1024L * 1024L
     const val MAX_CHAT_TXT_BYTES = 512 * 1024
     const val MAX_CHAT_TEXT_CHARS = 95_000
@@ -74,51 +76,35 @@ object WeChatZipHelper {
      */
     fun inspectStagedZip(file: File, filename: String = file.name): WeChatZipPreview {
         if (!file.isFile || file.length() <= 0L) return WeChatZipPreview()
-        return try {
-            val utf8Scan = try {
-                scanZipFile(file, Charsets.UTF_8)
-            } catch (_: IllegalArgumentException) {
-                null
-            } catch (_: ZipException) {
-                null
-            }
-            val scan = if (utf8Scan == null || utf8Scan.sawMalformedName) {
-                runCatching { scanZipFile(file, GB18030) }.getOrNull() ?: utf8Scan
-            } else {
-                utf8Scan
-            } ?: return WeChatZipPreview()
-
-            buildPreviewFromScan(scan, filename)
-        } catch (_: Exception) {
-            WeChatZipPreview()
-        }
+        if (file.length() > MAX_COMPRESSED_BYTES) return WeChatZipPreview(limitExceeded = true)
+        return inspect(filename) { scanZipFile(file, it) }
     }
 
     fun inspectWeChatZip(context: Context, uri: Uri, filename: String = ""): WeChatZipPreview =
         inspectWeChatZip(context.contentResolver, uri, filename)
 
-    fun inspectWeChatZip(resolver: ContentResolver, uri: Uri, filename: String = ""): WeChatZipPreview {
+    fun inspectWeChatZip(resolver: ContentResolver, uri: Uri, filename: String = ""): WeChatZipPreview =
+        inspectStream(filename) { resolver.openInputStream(uri) }
+
+    internal fun inspectStream(filename: String, open: () -> InputStream?): WeChatZipPreview =
+        inspect(filename) { charset -> open()?.use { scanZipStream(it, charset) } }
+
+    private fun inspect(filename: String, scan: (Charset) -> ZipScanResult?): WeChatZipPreview {
         return try {
-            val utf8Scan = try {
-                resolver.openInputStream(uri)?.use { rawIn ->
-                    scanZipStream(rawIn, Charsets.UTF_8)
-                }
+            val utf8 = try {
+                scan(Charsets.UTF_8)
             } catch (_: IllegalArgumentException) {
                 null
             } catch (_: ZipException) {
                 null
             }
-            val scan = if (utf8Scan == null || utf8Scan.sawMalformedName) {
-                runCatching {
-                    resolver.openInputStream(uri)?.use { rawIn ->
-                        scanZipStream(rawIn, GB18030)
-                    }
-                }.getOrNull() ?: utf8Scan
-            } else {
-                utf8Scan
-            } ?: return WeChatZipPreview()
-
-            buildPreviewFromScan(scan, filename)
+            val result = if (utf8 == null || utf8.sawMalformedName) {
+                scan(GB18030) ?: utf8
+            } else utf8
+            buildPreviewFromScan(result ?: return WeChatZipPreview(), filename)
+        } catch (_: ZipLimitExceededException) {
+            // Never retry a budget failure with a different charset.
+            WeChatZipPreview(limitExceeded = true)
         } catch (_: Exception) {
             WeChatZipPreview()
         }
@@ -147,15 +133,11 @@ object WeChatZipHelper {
             while (entries.hasMoreElements()) {
                 val entry = entries.nextElement()
                 entryCount++
-                if (entryCount > MAX_ENTRIES) return ZipScanResult(valid = false)
+                if (entryCount > MAX_ENTRIES) throw ZipLimitExceededException()
 
-                val entrySize = entry.size
-                if (entrySize > 0L) {
-                    totalUncompressed += entrySize
-                    if (totalUncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES) {
-                        return ZipScanResult(valid = false)
-                    }
-                }
+                val entrySize = entry.size.coerceAtLeast(0L)
+                if (entrySize > MAX_TOTAL_UNCOMPRESSED_BYTES - totalUncompressed) throw ZipLimitExceededException()
+                totalUncompressed += entrySize
 
                 if (entry.isDirectory) continue
 
@@ -184,24 +166,21 @@ object WeChatZipHelper {
             if (entryCount == 0) return ZipScanResult(valid = false)
 
             // Only decompress the single chosen .txt entry; attachments are NEVER decompressed.
-            val chatBytes = namedChatEntry?.let { entry ->
-                BufferedInputStream(zf.getInputStream(entry), STREAM_BUFFER_BYTES).use {
-                    readCapped(it, MAX_CHAT_TXT_BYTES)
+            val chosen = namedChatEntry ?: fallbackTxtEntry
+            val bytes = chosen?.let { entry ->
+                val otherBytes = totalUncompressed - entry.size.coerceAtLeast(0L)
+                val preview = ByteArrayOutputStream()
+                zf.getInputStream(entry).use {
+                    drainBounded(it, MAX_TOTAL_UNCOMPRESSED_BYTES - otherBytes, preview)
                 }
-            }
-            val fallbackBytes = if (chatBytes == null && fallbackTxtEntry != null) {
-                BufferedInputStream(zf.getInputStream(fallbackTxtEntry), STREAM_BUFFER_BYTES).use {
-                    readCapped(it, MAX_CHAT_TXT_BYTES)
-                }
-            } else {
-                null
+                preview.toByteArray()
             }
 
             return ZipScanResult(
                 valid = true,
                 sawMalformedName = sawMalformed,
-                chatTextBytes = chatBytes,
-                fallbackTxtBytes = fallbackBytes,
+                chatTextBytes = bytes.takeIf { namedChatEntry != null },
+                fallbackTxtBytes = bytes.takeIf { namedChatEntry == null },
                 txtCount = txtCount,
                 attachmentCount = attachmentCount,
             )
@@ -214,59 +193,30 @@ object WeChatZipHelper {
         var txtCount = 0
         var attachmentCount = 0
         var entryCount = 0
-        var totalUncompressed = 0L
+        var remaining = MAX_TOTAL_UNCOMPRESSED_BYTES
         var sawMalformed = false
 
-        BufferedInputStream(rawIn, STREAM_BUFFER_BYTES).use { buffered ->
+        BufferedInputStream(BoundedInputStream(rawIn), STREAM_BUFFER_BYTES).use { buffered ->
             ZipInputStream(buffered, charset).use { zis ->
                 while (true) {
                     val entry = zis.nextEntry ?: break
-                    entryCount++
-                    if (entryCount > MAX_ENTRIES) return ZipScanResult(valid = false)
+                    if (++entryCount > MAX_ENTRIES || entry.size > remaining) throw ZipLimitExceededException()
 
-                    val entrySize = entry.size
-                    if (entrySize > 0L) {
-                        totalUncompressed += entrySize
-                        if (totalUncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES) {
-                            return ZipScanResult(valid = false)
-                        }
-                    }
+                    val name = entry.name.replace('\\', '/')
+                    if (name.contains('\uFFFD')) sawMalformed = true
+                    if (isNonArchiveMarker(name)) return ZipScanResult(valid = false)
+                    val base = name.substringAfterLast('/').lowercase()
+                    val ignored = entry.isDirectory || isIgnoredMetadataPath(name) ||
+                        base.isBlank() || base.startsWith("._")
+                    val txt = !ignored && base.endsWith(".txt")
+                    if (txt) txtCount++ else if (!ignored) attachmentCount++
+                    val named = txt && isNamedChatFile(base) && chatTextBytes == null
+                    val capture = if (named || (txt && txtCount == 1)) ByteArrayOutputStream() else null
 
-                    if (entry.isDirectory) {
-                        zis.closeEntry()
-                        continue
-                    }
-
-                    val rawName = entry.name
-                    if (rawName.contains('\uFFFD')) sawMalformed = true
-                    val normName = rawName.replace('\\', '/')
-                    if (isNonArchiveMarker(normName)) {
-                        zis.closeEntry()
-                        return ZipScanResult(valid = false)
-                    }
-                    if (isIgnoredMetadataPath(normName)) {
-                        zis.closeEntry()
-                        continue
-                    }
-
-                    val base = normName.substringAfterLast('/')
-                    if (base.isBlank() || base.startsWith("._")) {
-                        zis.closeEntry()
-                        continue
-                    }
-
-                    val baseLow = base.lowercase()
-                    if (baseLow.endsWith(".txt")) {
-                        txtCount++
-                        if (isNamedChatFile(baseLow) && chatTextBytes == null) {
-                            chatTextBytes = readCapped(zis, MAX_CHAT_TXT_BYTES)
-                        } else if (fallbackTxtBytes == null && txtCount == 1) {
-                            fallbackTxtBytes = readCapped(zis, MAX_CHAT_TXT_BYTES)
-                        }
-                    } else {
-                        attachmentCount++
-                    }
-                    zis.closeEntry()
+                    // nextEntry/closeEntry would inflate any unread tail outside the budget.
+                    remaining = drainBounded(zis, remaining, capture)
+                    if (named) chatTextBytes = capture?.toByteArray()
+                    else if (capture != null) fallbackTxtBytes = capture.toByteArray()
                 }
             }
         }
@@ -400,17 +350,39 @@ object WeChatZipHelper {
             baseLow.startsWith("聊天记录") ||
             baseLow.startsWith("chathistory")
 
-    private fun readCapped(input: InputStream, maxBytes: Int): ByteArray {
-        val out = ByteArrayOutputStream(minOf(maxBytes, 64 * 1024))
-        val buf = ByteArray(16 * 1024)
-        var remaining = maxBytes
-        while (remaining > 0) {
-            val n = input.read(buf, 0, minOf(buf.size, remaining))
-            if (n <= 0) break
-            out.write(buf, 0, n)
-            remaining -= n
+    private class ZipLimitExceededException : java.io.IOException()
+
+    private class BoundedInputStream(private val source: InputStream) : InputStream() {
+        private var remaining = MAX_COMPRESSED_BYTES
+
+        override fun read(): Int {
+            val byte = source.read()
+            if (byte >= 0 && --remaining < 0) throw ZipLimitExceededException()
+            return byte
         }
-        return out.toByteArray()
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+            val n = source.read(buffer, offset, minOf(length, remaining.toInt() + 1))
+            if (n > remaining) throw ZipLimitExceededException()
+            if (n > 0) remaining -= n
+            return n
+        }
+
+        override fun close() = source.close()
+    }
+
+    private fun drainBounded(input: InputStream, remainingBudget: Long, capture: ByteArrayOutputStream?): Long {
+        var remaining = remainingBudget
+        val buffer = ByteArray(STREAM_BUFFER_BYTES)
+        while (true) {
+            val n = input.read(buffer, 0, minOf(buffer.size, remaining.toInt() + 1))
+            if (n < 0) return remaining
+            if (n == 0 || n > remaining) throw ZipLimitExceededException()
+            remaining -= n
+            if (capture != null && capture.size() < MAX_CHAT_TXT_BYTES) {
+                capture.write(buffer, 0, minOf(n, MAX_CHAT_TXT_BYTES - capture.size()))
+            }
+        }
     }
 
     internal fun truncateChatText(text: String, maxChars: Int = MAX_CHAT_TEXT_CHARS): String {
