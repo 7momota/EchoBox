@@ -462,6 +462,18 @@ def build_action_messages(
     }
 
 
+_ATTACHMENT_HINT = re.compile(
+    r"【(?:文章配图|图文配图|视频关键画面|推文配图)说明】[^\r\n]*"
+    r"|如已附带视频关键帧画面，[^；\r\n]*；"
+    r"|(?:已提取并附带|已附带|已附上)\s*(?:\d+\s*张)?(?:图片|配图|关键帧|图集)[^。\r\n]*。?"
+)
+
+
+def without_attachment_hints(text: str) -> str:
+    """Remove generated vision instructions, including those in cached parser output."""
+    return _ATTACHMENT_HINT.sub("", text).strip()
+
+
 def build_audit_messages(
     *,
     source_type: str,
@@ -476,6 +488,7 @@ def build_audit_messages(
     is_personal_memo: bool = False,
     audit_mode: AuditMode = "balanced",
     has_visual_input: bool = False,
+    limited_evidence: bool = False,
     prompts_map: dict[str, str] | None = None,
     max_chars: int = 9000,
 ) -> tuple[str, str]:
@@ -501,7 +514,7 @@ def build_audit_messages(
         expected_scope = "visual"
     elif not raw_text:
         expected_scope = "summary_only"
-    elif comp_meta.get("truncated"):
+    elif limited_evidence or comp_meta.get("truncated"):
         expected_scope = "partial"
     else:
         expected_scope = "full"
@@ -543,7 +556,8 @@ def build_audit_messages(
             + "\n</source_material>"
         )
 
-    return system_prompt, "\n\n".join(sections)
+    user = "\n\n".join(sections)
+    return system_prompt, user if has_visual_input else without_attachment_hints(user)
 
 
 def build_digest_messages(

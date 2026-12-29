@@ -4,7 +4,7 @@ import re
 import urllib.parse
 from typing import Annotated, Any, Literal, Union
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 SummaryLens = Literal["default", "concise", "deep", "study", "action", "critical", "chat_minutes", "translate"]
 AiActionKind = Literal["checklist", "flashcards", "counter_questions"]
@@ -154,6 +154,7 @@ class SummaryOutput(BaseModel):
 
 
 class QualityAuditOutput(BaseModel):
+    _skipped: bool = PrivateAttr(default=False)
     schema_version: int = 1
     quality_level: Literal["high", "normal", "low", "caution"] = "normal"
     signal_score: int = Field(default=3, ge=1, le=5)
@@ -385,6 +386,12 @@ class ItemListItem(BaseModel):
     source_type: str
     status: str
     degraded_reason: str | None = None
+    summary_degraded_reason: str | None = None
+    audit_status: str | None = None
+    audit_attempts: int = 0
+    audit_next_retry_at: str | None = None
+    audit_error: str | None = None
+    audit_input_fingerprint: str | None = None
     error_message: str | None = None
     raw_url: str | None = None
     canonical_url: str | None = None

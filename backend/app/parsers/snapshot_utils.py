@@ -3,12 +3,41 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 logger = logging.getLogger(__name__)
+
+
+_Result = TypeVar("_Result")
+
+
+async def run_media_writer(writer: Callable[..., _Result], *args: Any) -> _Result:
+    """A running thread cannot be cancelled. Drain it before the attempt directory is removed."""
+    task = asyncio.create_task(asyncio.to_thread(writer, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
+def write_versioned_media(media_root: Path, subdir: str, item_id: str, suffix: str, data: bytes) -> str:
+    """Never replace a file already owned by a committed item, even on a nonce collision."""
+    rel = f"{subdir}/{item_id}_{uuid.uuid4().hex[:12]}_{suffix}"
+    target = media_root / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("xb") as out:
+        try:
+            out.write(data)
+            out.flush()
+        except BaseException:
+            out.close()
+            target.unlink(missing_ok=True)
+            raise
+    return rel
 
 
 def _save_snapshot_sync(
@@ -17,16 +46,10 @@ def _save_snapshot_sync(
     payload: dict[str, Any],
 ) -> str:
     now = datetime.now(timezone.utc)
-    rel_path = f"{now.year:04d}/{now.month:02d}/{item_id}_snapshot.json"
-    out_file = media_root / rel_path
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-    tmp_file = out_file.with_name(out_file.name + ".tmp")
-    tmp_file.write_text(
-        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-        encoding="utf-8",
+    return write_versioned_media(
+        media_root, f"{now.year:04d}/{now.month:02d}", item_id, "snapshot.json",
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
     )
-    os.replace(tmp_file, out_file)
-    return rel_path.replace("\\", "/")
 
 
 async def save_offline_snapshot(
@@ -66,7 +89,7 @@ async def save_offline_snapshot(
         payload["extra"] = extra
 
     try:
-        return await asyncio.to_thread(_save_snapshot_sync, item_id, media_root, payload)
+        return await run_media_writer(_save_snapshot_sync, item_id, media_root, payload)
     except Exception as exc:
         logger.warning("Failed to save offline snapshot for %s: %s", item_id, exc)
         return None

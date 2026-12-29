@@ -5,12 +5,13 @@ import json
 import logging
 import random
 import re
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date
 from hashlib import sha256
-from typing import Any, cast, get_args
+from typing import Any, Literal, cast, get_args
 from urllib.parse import urlsplit
 
 from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, InternalServerError, RateLimitError
@@ -83,7 +84,12 @@ def _chat_answer(reply: str) -> str:
 def _complete_json_object(content: str) -> bool:
     # A closed inner block can end in "}" even when its parent is incomplete.
     try:
-        return isinstance(json.loads(_strip_reasoning(content)), dict)
+        text = _strip_reasoning(content)
+        if text.startswith("```") and text.endswith("```"):
+            text = text[3:-3].strip()
+            if text[:4].lower() == "json":
+                text = text[4:].lstrip()
+        return isinstance(json.loads(text), dict)
     except ValueError:
         return False
 
@@ -149,6 +155,63 @@ def _parse_time_sec(val: Any) -> int:
     return 0
 
 
+class InvalidModelOutput(ValueError):
+    """An empty, truncated or non-displayable response can be retried by the queue."""
+
+
+_JSON_FIELD_LINE = re.compile(
+    r'(?im)^[ \t>#+*~\x60-]*(?:\d+[.)][ \t]*)?(?:\[[ xX]\][ \t]*)?'
+    r'(?:["\x27][^"\x27\r\n]+["\x27]|schema_version|tldr|blocks|extracted_todos|search_keywords)'
+    r'[ \t*\x60]*[:：].*$'
+)
+_FILLER = re.compile(
+    r"(?:(?:[嗯唔哦噢啊好呀哈呃额哎哼啦呢]|好的|可以|收到|明白了?|知道了?|是的?|行|ok(?:ay)?)+|"
+    r"yes|no|null|none|true|false|json|暂无(?:内容|摘要)?|无|模型未返回内容|核心要点|(?:AI)?(?:总结|摘要))",
+    re.I,
+)
+
+
+def _meaningful(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    for line in _JSON_FIELD_LINE.sub("", value).splitlines():
+        line = line.strip().lstrip("#>*+- ").strip()
+        if line.startswith(("{", "[{", "\x60\x60\x60")):
+            continue
+        words = "".join(c for c in line if c.isalnum())
+        if words and not (len(words) == 1 and words.isascii() and words.isalpha()) and not _FILLER.fullmatch(words):
+            return True
+    return False
+
+
+def is_usable_summary(summary: SummaryOutput, fallback: bool, source_title: str = "") -> bool:
+    """Check the final display payload. Titles, metadata and todos are not a summary."""
+    if not fallback and summary.blocks and all(b.type == "markdown_fallback" for b in summary.blocks):
+        return False
+    title = source_title.strip()
+    placeholders = {title, title[:120], summary.title.strip()} if fallback else set()
+
+    def valid(text: str) -> bool:
+        return text.strip().lstrip("# ").strip() not in placeholders and _meaningful(text)
+
+    if valid(summary.tldr):
+        return True
+    for block in summary.blocks:
+        if block.type == "markdown_fallback" and fallback and valid(block.markdown):
+            return True
+        if block.type == "note_highlight" and _meaningful(block.content):
+            return True
+        if block.type in ("key_points", "comments_insight") and any(map(_meaningful, block.items)):
+            return True
+        if block.type == "comments_insight" and _meaningful(block.sentiment):
+            return True
+        if block.type == "timeline" and any(_meaningful(i.summary) for i in block.items):
+            return True
+        if block.type == "entities" and any(_meaningful(i.value) for i in block.items):
+            return True
+    return False
+
+
 def normalize_summary_payload(
     data: dict[str, Any],
     default_bvid: str | None = None,
@@ -167,6 +230,9 @@ def normalize_summary_payload(
     out["title"] = out["title"].strip() if isinstance(out.get("title"), str) else ""
     out["category"] = str(out.get("category") or "未分类").strip() or "未分类"
     out["tldr"] = out["tldr"].strip() if isinstance(out.get("tldr"), str) else ""
+
+    if not _meaningful(out["tldr"]):
+        out["tldr"] = ""
 
     raw_kw = out.get("search_keywords")
     if isinstance(raw_kw, list):
@@ -197,7 +263,7 @@ def normalize_summary_payload(
                     nb["youtube_id"] = default_youtube_id
                 items = []
                 for entry in nb.get("items") or []:
-                    if isinstance(entry, dict):
+                    if isinstance(entry, dict) and _meaningful(entry.get("summary")):
                         t_sec = _parse_time_sec(entry.get("time_sec", entry.get("time_label")))
                         t_label = str(entry.get("time_label") or f"{t_sec // 60:02d}:{t_sec % 60:02d}")
                         items.append(
@@ -214,15 +280,15 @@ def normalize_summary_payload(
                 raw_pts = blk.get("items")
                 if isinstance(raw_pts, str):
                     raw_pts = [raw_pts]
-                pts = [str(p).strip() for p in (raw_pts or []) if p is not None and str(p).strip()]
+                pts = [p.strip() for p in raw_pts if _meaningful(p)] if isinstance(raw_pts, list) else []
                 if pts:
                     clean_blocks.append({"type": "key_points", "title": btitle or "核心要点", "items": pts})
             elif btype == "comments_insight":
                 raw_cs = blk.get("items")
                 if isinstance(raw_cs, str):
                     raw_cs = [raw_cs]
-                cs = [str(c).strip() for c in (raw_cs or []) if c is not None and str(c).strip()]
-                sent = str(blk.get("sentiment") or "").strip()
+                cs = [c.strip() for c in raw_cs if _meaningful(c)] if isinstance(raw_cs, list) else []
+                sent = blk["sentiment"].strip() if _meaningful(blk.get("sentiment")) else ""
                 if cs or sent:
                     clean_blocks.append(
                         {
@@ -238,20 +304,20 @@ def normalize_summary_payload(
                     if isinstance(ent, dict):
                         lbl = str(ent.get("label") or "").strip()
                         val_raw = ent.get("value")
-                        val = "" if val_raw is None else str(val_raw).strip()
-                        if lbl or val:
+                        val = str(val_raw).strip() if isinstance(val_raw, (str, int, float)) else ""
+                        if _meaningful(val):
                             ents.append({"label": lbl or "项目", "value": val})
                 if ents:
                     clean_blocks.append({"type": "entities", "title": btitle or "关键信息", "items": ents})
             elif btype == "note_highlight":
                 content = str(blk.get("content") or "").strip()
-                if content:
+                if _meaningful(blk.get("content")):
                     clean_blocks.append({
                         "type": "note_highlight", "title": btitle or "灵感备忘", "content": content,
                     })
             elif btype == "markdown_fallback":
                 md = str(blk.get("markdown") or "").strip()
-                if md:
+                if _meaningful(blk.get("markdown")):
                     clean_blocks.append({
                         "type": "markdown_fallback", "title": btitle or "AI 总结", "markdown": md,
                     })
@@ -278,7 +344,7 @@ def normalize_summary_payload(
                 "priority": prio if prio in ("low", "high") else "normal",
             })
     out["extracted_todos"] = clean_todos
-    if not (out["tldr"] or clean_blocks or clean_todos):
+    if not (out["tldr"] or clean_blocks):
         raise ValueError("Summary contains no usable content")
     return out
 
@@ -404,7 +470,8 @@ def parse_summary_output(
         summary = SummaryOutput.model_validate(normalized)
         if not summary.title:
             summary.title = fallback_title
-        return summary, False
+        fallback = bool(summary.blocks) and all(b.type == "markdown_fallback" for b in summary.blocks)
+        return summary, fallback
     except Exception as exc:
         logger.warning("LLM JSON validation failed, using markdown_fallback: %s", type(exc).__name__)
         clean = _strip_reasoning(raw_text)
@@ -412,8 +479,7 @@ def parse_summary_output(
         fields = _recover_summary_fields(clean) if broken_json else {}
         title = fields.get("title") or fallback_title.strip() or "AI 总结"
         first_line = ""
-        # Match JSON keys before removing Markdown prefixes such as "- [ ]".
-        markdown = "" if broken_json else re.sub(r'(?m)^[ \t]*"[^"\r\n]+"[ \t]*:.*$', "", clean).strip()
+        markdown = "" if broken_json else _JSON_FIELD_LINE.sub("", clean).strip()
         for raw_line in markdown.splitlines():
             line = raw_line.strip().lstrip("#>-* ")
             if line and not line.startswith("```"):
@@ -619,6 +685,27 @@ def _normalize_action(action: AiActionKind, data: dict, content: str, anchor: da
     return {key: result}
 
 
+def usable_images(parsed: ParsedContent) -> list[ImageAttachment]:
+    """Drop empty attachment placeholders before choosing the slot or claiming visual evidence."""
+    return [image for image in parsed.all_images() if image.base64_data and image.base64_data.strip()]
+
+
+def audit_evidence_scope(
+    parsed: ParsedContent, visual: bool,
+) -> Literal["full", "partial", "summary_only", "visual"]:
+    if visual:
+        return "visual"
+    content = (parsed.content or "").strip()
+    if not content:
+        return "summary_only"
+    if (len(content) > 9000 or parsed.degraded_reason or parsed.source_type == SourceType.IMAGE
+            or parsed.all_images() or (parsed.meta or {}).get("gallery") or (parsed.meta or {}).get("images_count")
+            or (parsed.meta or {}).get("images_total_found")
+            or prompt_builder.without_attachment_hints(content) != content):
+        return "partial"
+    return "full"
+
+
 def _image_content(text: str, images: list[ImageAttachment]) -> str | list[dict[str, Any]]:
     if not images:
         return text
@@ -682,10 +769,15 @@ async def prepare_item_prompt(
     meta = parsed.meta or {}
     tz = getattr(getattr(settings, "settings", None), "tz", "Asia/Shanghai")
     anchor = parse_anchor_datetime(created_at or meta.get("created_at"), tz)
+    cfg = await settings.get_llm_config()
+    images = usable_images(parsed)
+    vision_key = (cfg.get("vision") or {}).get("api_key") or ""
+    can_see = parsed.source_type == SourceType.IMAGE or vision_key.strip()
+    slot = "vision" if images and can_see else "text"
     common: dict[str, Any] = dict(
         source_type=parsed.source_type,
         title=parsed.title,
-        content=parsed.content,
+        content=parsed.content if slot == "vision" else prompt_builder.without_attachment_hints(parsed.content),
         meta=meta,
         user_note=str(meta.get("user_note") or ""),
         anchor_dt=anchor,
@@ -710,11 +802,6 @@ async def prepare_item_prompt(
             degraded_reason=parsed.degraded_reason,
             custom_instruction=instruction,
         )
-    cfg = await settings.get_llm_config()
-    images = parsed.all_images()
-    vision_key = (cfg.get("vision") or {}).get("api_key") or ""
-    can_see = parsed.source_type == SourceType.IMAGE or vision_key.strip()
-    slot = "vision" if images and can_see else "text"
     if slot == "vision":
         digest = sha256(info["input_hash"].encode())
         for image in images:
@@ -738,6 +825,10 @@ class _ClientEntry:
             logger.warning("LLM client close failed (%s)", type(exc).__name__)
 
 
+_JSON_MODE_TTL_SEC = 30 * 60
+_MODEL_TIMEOUT_SEC = 90.0
+
+
 class LLMService:
     """OpenAI-compatible LLM orchestration, pooled clients, retry budgets and usage tracking."""
 
@@ -745,11 +836,11 @@ class LLMService:
         self.settings_service = settings_service
         self.usage_service = usage_service
         self._clients: dict[tuple[str, str], _ClientEntry] = {}
-        self._no_json_mode_models: set[tuple[str, str]] = set()
+        self._no_json_mode_models: dict[tuple[str, str], float] = {}
 
     def _get_client(self, base_url: str, api_key: str) -> AsyncOpenAI:
         """Construct a client on cache miss. The acquisition context owns its lifetime."""
-        return AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=90.0, max_retries=0)
+        return AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=_MODEL_TIMEOUT_SEC, max_retries=0)
 
     @asynccontextmanager
     async def _acquire_client(self, base_url: str, api_key: str) -> AsyncIterator[AsyncOpenAI]:
@@ -784,10 +875,32 @@ class LLMService:
 
     @staticmethod
     def _is_retryable_error(exc: Exception) -> bool:
-        if isinstance(exc, (RateLimitError, APIConnectionError, APITimeoutError, InternalServerError)):
+        if isinstance(exc, (InvalidModelOutput, RateLimitError, APIConnectionError, APITimeoutError, InternalServerError)):
             return True
         sc = getattr(exc, "status_code", None)
         return sc in (429, 500, 502, 503, 504)
+
+    @staticmethod
+    def _json_mode_rejected(exc: Exception) -> bool:
+        """Use the provider's actual error field, never other parameters echoed in a request."""
+        if getattr(exc, "status_code", None) not in (None, 400, 422):
+            return False
+        body = getattr(exc, "body", None)
+        if isinstance(body, dict):
+            body = body.get("error", body)
+        error = body if isinstance(body, dict) else {}
+        param = str(error.get("param") or getattr(exc, "param", "") or "").lower().split(".")[0]
+        if param:
+            return param in ("response_format", "json_object")
+        message = str(error.get("message") or exc).lower()
+        if not re.search(r"\b(response_format|json_object)\b", message):
+            return False
+        if re.search(r"\b(temperature|top_p|max_tokens|frequency_penalty|presence_penalty)\b", message):
+            return False
+        return bool(re.search(
+            r"unsupported|not (?:support|allowed|permitted|available)|only supports?|invalid|unknown|"
+            r"unexpected|unrecognized|extra_forbidden|不支持|不兼容|不允许|无效", message,
+        ))
 
     @staticmethod
     def _is_vision_rejected_error(exc: Exception) -> bool:
@@ -827,8 +940,13 @@ class LLMService:
             "messages": messages,
             "temperature": temperature,
         }
+        if max_tokens is None and operation in ("summarize", "quality_audit"):
+            max_tokens = _MAX_TOKENS[operation]
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
+        if self._no_json_mode_models.get(model_key, 0) <= time.monotonic():
+            self._no_json_mode_models.pop(model_key, None)
+        compatibility_retry = False
         if prefer_json and model_key not in self._no_json_mode_models:
             kwargs["response_format"] = {"type": "json_object"}
 
@@ -843,17 +961,13 @@ class LLMService:
                     failures += 1
                     if failures >= max_attempts:
                         raise
-                    err_l = str(exc).lower()
-                    if prefer_json and "response_format" in kwargs and any(
-                        k in err_l
-                        for k in ("response_format", "json_object", "json mode", "unsupported parameter")
-                    ):
-                        kwargs.pop("response_format", None)
-                        if len(self._no_json_mode_models) < 64:
-                            self._no_json_mode_models.add(model_key)
+                    if ("response_format" in kwargs and not self._is_retryable_error(exc)
+                            and self._json_mode_rejected(exc)):
+                        kwargs.pop("response_format")
+                        compatibility_retry = True
                         continue
-                    # Persisted jobs own transport retries. Length recovery is separate.
-                    if operation == "summarize" and item_id:
+                    # Durable item jobs own transport retries, independent of length recovery.
+                    if operation in ("summarize", "quality_audit") and item_id:
                         raise
                     if self._is_retryable_error(exc):
                         delay = (0.8 * (2 ** (failures - 1))) + random.uniform(0.05, 0.35)
@@ -871,11 +985,13 @@ class LLMService:
                 await self._record_usage(resp, operation, slot, llm_cfg["model"], item_id)
                 first_choice = resp.choices[0] if getattr(resp, "choices", None) else None
                 if first_choice is None:
-                    return ""
-                content = (first_choice.message.content or "").strip()
+                    raise InvalidModelOutput("模型未返回任何候选结果")
+                raw = getattr(getattr(first_choice, "message", None), "content", None)
+                content = raw.strip() if isinstance(raw, str) else ""
+                truncated = getattr(first_choice, "finish_reason", None) == "length"
                 if (
                     not length_retried and prefer_json and kwargs.get("max_tokens")
-                    and getattr(first_choice, "finish_reason", None) == "length"
+                    and truncated
                     and not _complete_json_object(content)
                 ):
                     length_retried = True
@@ -886,6 +1002,19 @@ class LLMService:
                         operation, old_budget, kwargs["max_tokens"], len(content),
                     )
                     continue
+                visible = _strip_reasoning(content)
+                # Generic unbudgeted probes preserve the raw length signal. Item jobs always have a budget.
+                if not visible and (max_tokens or operation != "other" or not truncated):
+                    raise InvalidModelOutput("模型返回空内容")
+                if prefer_json and visible and not any(c.isalnum() for c in visible):
+                    raise InvalidModelOutput("模型未返回可用的 JSON 或正文")
+                if prefer_json and max_tokens and truncated and not _complete_json_object(content):
+                    if item_id or operation == "summarize":
+                        raise InvalidModelOutput("模型扩容后仍未返回完整 JSON")
+                elif compatibility_retry and _complete_json_object(content):
+                    if len(self._no_json_mode_models) >= 64:
+                        self._no_json_mode_models.pop(next(iter(self._no_json_mode_models)))
+                    self._no_json_mode_models[model_key] = time.monotonic() + _JSON_MODE_TTL_SEC
                 return content
 
     async def _record_usage(
@@ -917,7 +1046,7 @@ class LLMService:
     async def _item_completion(
         self, parsed: ParsedContent, prompt: ItemPrompt, operation: str, item_id: str | None,
     ) -> str:
-        images = parsed.all_images() if prompt.slot == "vision" else []
+        images = usable_images(parsed) if prompt.slot == "vision" else []
         messages = [
             {"role": "system", "content": prompt.system},
             {"role": "user", "content": _image_content(prompt.user, images)},
@@ -935,7 +1064,7 @@ class LLMService:
         # Do not cache text-only output as a successful visual analysis.
         cfg = await self.settings_service.get_llm_config()
         prompt.meta["model_key"] = _model_key("text", cfg.get("text") or {})
-        messages[1]["content"] = prompt.user
+        messages = [messages[0], {"role": "user", "content": prompt_builder.without_attachment_hints(prompt.user)}]
         return await self._chat_complete(
             slot="text", messages=messages, prefer_json=True, operation=operation,
             max_tokens=_MAX_TOKENS[operation], item_id=item_id,
@@ -956,6 +1085,8 @@ class LLMService:
         )
         if not prompt.extract_todos:
             summary.extracted_todos = []
+        if not is_usable_summary(summary, fallback, parsed.title):
+            raise InvalidModelOutput("模型未返回可展示的摘要，请重试")
         return summary, fallback
 
     async def summarize_item(
@@ -1025,7 +1156,7 @@ class LLMService:
         user_note: str | None = None,
         item_id: str | None = None,
         audit_mode: str | None = None,
-        include_gallery: bool = False,
+        include_gallery: bool = True,
     ) -> QualityAuditOutput:
         if audit_mode is not None and audit_mode not in get_args(AuditMode):
             raise ValueError("未知的鉴真模式")
@@ -1035,7 +1166,7 @@ class LLMService:
             audit_mode = tuning.audit_mode
         content = (parsed.content or "").strip()
         meta = parsed.meta or {}
-        note = user_note or str(meta.get("user_note") or "")
+        note = user_note if user_note is not None else str(meta.get("user_note") or "")
         link = raw_url or meta.get("raw_url") or meta.get("canonical_url") or meta.get("url")
         url = str(link or "").strip()
         flat = summary_to_search_text(summary) if summary else ""
@@ -1047,55 +1178,60 @@ class LLMService:
             and detect_content_kind(parsed.source_type, parsed.title, content, meta) in ("memo", "voice_memo")
         )
         if audit_mode != "deep" and (memo or audit_mode == "fast") and not _RISK.search(material):
-            return QualityAuditOutput(
+            skipped = QualityAuditOutput(
                 quality_level="normal",
                 signal_score=3,
                 verdict_reason=("个人随手备忘，跳过外部内容鉴真。" if memo else "快速模式未命中风险关键词，跳过模型鉴真。"),
                 evidence_scope="summary_only",
             )
+            skipped._skipped = True
+            return skipped
 
         cfg = await self.settings_service.get_llm_config()
-        images = parsed.all_images() if parsed.source_type == SourceType.IMAGE or include_gallery else []
-        if not (cfg.get("vision") or {}).get("api_key"):
-            images = []
-        slot = "vision" if images or not (cfg.get("text") or {}).get("api_key") else "text"
-        system, user = prompt_builder.build_audit_messages(
-            source_type=parsed.source_type,
-            title=(summary.title if summary and summary.title else parsed.title),
-            content=content,
-            summary_category=summary.category if summary else "",
-            summary_tags=summary.tags if summary else [],
-            summary_tldr=summary.tldr if summary else "",
-            summary_flat=flat,
-            raw_url=url,
-            user_note=note,
-            is_personal_memo=memo,
-            audit_mode=cast(AuditMode, audit_mode),
-            has_visual_input=bool(images),
-            prompts_map=await self.settings_service.get_prompts(),
-        )
-        async with asyncio.timeout(90):
-            reply = await self._chat_complete(
-                slot=slot,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": _image_content(user, images)},
-                ],
-                prefer_json=True,
-                temperature=0.15,
-                operation="quality_audit",
-                max_tokens=_MAX_TOKENS["quality_audit"],
-                item_id=item_id,
+        has_text = bool(((cfg.get("text") or {}).get("api_key") or "").strip())
+        has_vision = bool(((cfg.get("vision") or {}).get("api_key") or "").strip())
+        images = usable_images(parsed) if has_vision and (include_gallery or parsed.source_type == SourceType.IMAGE) else []
+        prompts = await self.settings_service.get_prompts()
+        while True:
+            scope = audit_evidence_scope(parsed, bool(images))
+            system, user = prompt_builder.build_audit_messages(
+                source_type=parsed.source_type,
+                title=(summary.title if summary and summary.title else parsed.title),
+                content=content if images else prompt_builder.without_attachment_hints(content),
+                summary_category=summary.category if summary else "",
+                summary_tags=summary.tags if summary else [],
+                summary_tldr=summary.tldr if summary else "",
+                summary_flat=flat,
+                raw_url=url,
+                user_note=note,
+                is_personal_memo=memo,
+                audit_mode=cast(AuditMode, audit_mode),
+                has_visual_input=bool(images),
+                limited_evidence=scope == "partial",
+                prompts_map=prompts,
             )
+            try:
+                reply = await self._chat_complete(
+                    slot="vision" if images or not has_text else "text",
+                    messages=[
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": _image_content(user, images)},
+                    ],
+                    prefer_json=True,
+                    temperature=0.15,
+                    operation="quality_audit",
+                    max_tokens=_MAX_TOKENS["quality_audit"],
+                    item_id=item_id,
+                )
+                break
+            except Exception as exc:
+                if not (images and has_text and self._is_vision_rejected_error(exc)):
+                    raise
+                # Rebuild the whole prompt with the correct evidence boundary.
+                images = []
+
         audit = parse_quality_audit_output(reply, is_personal_memo=memo)
-        if images:
-            audit.evidence_scope = "visual"
-        elif not content:
-            audit.evidence_scope = "summary_only"
-        elif len(content) > 9000 or parsed.degraded_reason or parsed.source_type == SourceType.IMAGE:
-            audit.evidence_scope = "partial"
-        else:
-            audit.evidence_scope = "full"
+        audit.evidence_scope = scope
         audit.evidence_quotes = [q for q in audit.evidence_quotes if q in content and q in user]
         return audit
 

@@ -6,7 +6,6 @@ import hashlib
 import io
 import json
 import logging
-import os
 import re
 import time
 import urllib.parse
@@ -29,6 +28,7 @@ from app.parsers.asr_utils import transcribe_audio_bytes
 from app.parsers.base import BaseParser, ParseInput, ParserContext
 from app.parsers.common import DESKTOP_CHROME_UA, clean_cookie_header, make_headers, safe_int
 from app.parsers.image_parser import normalize_pil_mode
+from app.parsers.snapshot_utils import run_media_writer, write_versioned_media
 
 logger = logging.getLogger(__name__)
 
@@ -508,12 +508,7 @@ def compose_videoshot_sheets(
         w, h = canvas.size
 
         sheet_num = len(attachments) + 1
-        rel_path = f"{subdir}/{item_id}_shot{sheet_num}.webp"
-        out_file = media_root / rel_path
-        out_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp_file = out_file.with_name(out_file.name + ".tmp")
-        tmp_file.write_bytes(webp_bytes)
-        os.replace(tmp_file, out_file)
+        rel_path = write_versioned_media(media_root, subdir, item_id, f"shot{sheet_num}.webp", webp_bytes)
 
         ts_vals = [ts for _, ts in chunk if ts is not None]
         if ts_vals:
@@ -1048,13 +1043,9 @@ class BilibiliParser(BaseParser):
             img.save(buf, format="WEBP", quality=80, method=1)
             thumb_bytes = buf.getvalue()
         now = datetime.now(timezone.utc)
-        rel_thumb = f"{now.year:04d}/{now.month:02d}/{item_id}_thumb.webp"
-        out_file = media_root / rel_thumb
-        out_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp_file = out_file.with_name(out_file.name + ".tmp")
-        tmp_file.write_bytes(thumb_bytes)
-        os.replace(tmp_file, out_file)
-        return rel_thumb.replace("\\", "/")
+        return write_versioned_media(
+            media_root, f"{now.year:04d}/{now.month:02d}", item_id, "thumb.webp", thumb_bytes,
+        )
 
     async def _save_cover_thumb(
         self,
@@ -1073,7 +1064,7 @@ class BilibiliParser(BaseParser):
         try:
             raw = await _download_image(client, url)
             if raw:
-                return await asyncio.to_thread(self._save_cover_thumb_sync, raw, item_id, media_root)
+                return await run_media_writer(self._save_cover_thumb_sync, raw, item_id, media_root)
         except Exception as exc:
             logger.debug("Bilibili cover thumbnail skipped: %s", type(exc).__name__)
         return None
@@ -1122,7 +1113,7 @@ class BilibiliParser(BaseParser):
                 # Avoid shifting timestamps onto later sprite frames when an earlier sprite failed
                 timestamps = []
 
-            return await asyncio.to_thread(
+            return await run_media_writer(
                 compose_videoshot_sheets,
                 sheet_bytes,
                 img_x_len,

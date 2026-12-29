@@ -245,9 +245,9 @@ async def audit_single_item(
     container: AppContainer = Depends(get_container),
 ) -> dict:
     ok = await container.item_service.audit_item(item_id)
-    if not ok:
+    if ok is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="找不到该条情报")
-    return {"item_id": item_id, "queued": True}
+    return {"item_id": item_id, "queued": ok}
 
 
 @router.get("/{item_id}/snapshot", summary="获取站内保存的原文离线快照与本地配图")

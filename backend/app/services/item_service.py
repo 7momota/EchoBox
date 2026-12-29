@@ -92,6 +92,8 @@ logger = logging.getLogger(__name__)
 
 _DETAIL_LIGHT_COLS = (
     "id, group_id, connector, source_type, status, degraded_reason, error_message, "
+    "summary_degraded_reason, audit_status, audit_attempts, audit_next_retry_at, "
+    "audit_error, audit_input_fingerprint, "
     "raw_url, canonical_url, user_note, media_path, thumb_path, parsed_title, "
     "parsed_meta_json, summary_tldr, summary_blocks_json, category, tags_json, "
     "is_read, is_starred, is_archived, remind_at, last_reviewed_at, quality_level, "
@@ -1343,6 +1345,8 @@ class ItemService:
         elif payload.quality_override is not None:
             updates.append("quality_override = ?")
             params.append(int(payload.quality_override))
+        if payload.quality_override or (payload.quality_level is not None and payload.quality_override is not False):
+            updates.extend(["audit_status = 'skipped'", "audit_error = NULL", "audit_next_retry_at = NULL"])
 
         if updates:
             updates.append("updated_at = ?")
@@ -1624,43 +1628,61 @@ class ItemService:
         await self.queue_worker.enqueue(item_id=item_id, reparse=reparse)
         return True
 
-    async def audit_item(self, item_id: str) -> bool:
+    async def _save_audit_requests(self, conn: aiosqlite.Connection, ids: list[str]) -> None:
+        # Hold the write lock from enqueue through commit so a fast worker cannot
+        # finish and then have its result reset to pending by this request.
+        if ids:
+            await conn.executemany(
+                """UPDATE items SET audit_status='pending', audit_attempts=0,
+                   audit_next_retry_at=NULL, audit_error=NULL
+                   WHERE id=? AND quality_override=0 AND status IN ('completed','degraded')""",
+                [(iid,) for iid in ids],
+            )
+        await conn.commit()
+        if ids:
+            self.db.bump_version()
+
+    async def audit_item(self, item_id: str) -> bool | None:
         """Re-run ONLY Stage-2 quality & critical audit on a single item without re-scraping."""
         async with self.db.connect() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
             row = await _fetch_one(
                 conn, "SELECT updated_at, quality_level, quality_override FROM items WHERE id = ?", (item_id,)
             )
             if not row:
-                return False
-        await self.queue_worker.enqueue(
-            item_id=item_id, reparse=False, audit_only=True, force_audit=True,
-            audit_baseline=(row["updated_at"], row["quality_level"], bool(row["quality_override"])),
-        )
-        return True
+                await conn.rollback()
+                return None
+            queued = await self.queue_worker.enqueue(
+                item_id=item_id, reparse=False, audit_only=True, force_audit=True,
+                audit_baseline=(row["updated_at"], row["quality_level"], bool(row["quality_override"])),
+            )
+            await self._save_audit_requests(conn, [item_id] if queued else [])
+            return queued
 
     async def audit_backfill_unaudited(self, limit: int = 200) -> AuditBackfillResponse:
         """Queue Stage-2 quality audit in background for historical completed items lacking an audit."""
         limit = max(1, min(500, limit))
+        accepted = []
         async with self.db.connect() as conn:
-            todo_ids = [
-                r["id"] for r in await conn.execute_fetchall(
-                    "SELECT id FROM items WHERE status IN ('completed', 'degraded') "
-                    "AND quality_level IS NULL AND quality_override = 0 ORDER BY created_at DESC LIMIT ?",
-                    (limit,),
-                )
-            ]
-            already = await _fetch_int(conn, "SELECT COUNT(*) FROM items WHERE quality_level IS NOT NULL")
-
-        for iid in todo_ids:
-            await self.queue_worker.enqueue(
-                item_id=iid, reparse=False, audit_only=True, force_audit=False, priority=3
+            await conn.execute("BEGIN IMMEDIATE")
+            rows = await conn.execute_fetchall(
+                "SELECT id FROM items WHERE status IN ('completed', 'degraded') "
+                "AND quality_level IS NULL AND quality_override = 0 ORDER BY created_at DESC LIMIT ?",
+                (limit,),
             )
+            already = await _fetch_int(conn, "SELECT COUNT(*) FROM items WHERE quality_level IS NOT NULL")
+            for row in rows:
+                if await self.queue_worker.enqueue(
+                    item_id=row["id"], reparse=False, audit_only=True, force_audit=False, priority=3
+                ):
+                    accepted.append(row["id"])
+            await self._save_audit_requests(conn, accepted)
+
         msg = (
-            f"已将 {len(todo_ids)} 条历史收藏加入后台鉴真队列（仅执行第 2 阶段审稿，不重抓网页）"
-            if todo_ids
-            else "当前所有已完成的历史收藏均已完成鉴真评估，无需补全。"
+            f"已将 {len(accepted)} 条历史收藏加入后台鉴真队列（仅执行第 2 阶段审稿，不重抓网页）"
+            if accepted else "当前没有需要新加入队列的历史收藏。"
         )
-        return AuditBackfillResponse(queued=len(todo_ids), already_audited=already, message=msg)
+        return AuditBackfillResponse(queued=len(accepted), already_audited=already, message=msg)
 
     async def batch_archive_quarantine(self, level: str = "low") -> int:
         """Archive active items in the quarantine sub-library by level ('low' / 'caution' / 'all')."""

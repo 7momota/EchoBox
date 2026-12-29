@@ -826,9 +826,18 @@ class Database:
             icur = await conn.execute("PRAGMA table_info(items)")
             item_cols = {r["name"] for r in await icur.fetchall()}
             for name, spec in (("retry_count", "INTEGER NOT NULL DEFAULT 0"),
-                               ("retry_at", "REAL"), ("retry_reparse", "INTEGER NOT NULL DEFAULT 1")):
+                               ("retry_at", "REAL"), ("retry_reparse", "INTEGER NOT NULL DEFAULT 1"),
+                               ("summary_degraded_reason", "TEXT"),
+                               ("audit_status", "TEXT"), ("audit_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                               ("audit_next_retry_at", "TEXT"), ("audit_error", "TEXT"),
+                               ("audit_input_fingerprint", "TEXT")):
                 if name not in item_cols:
                     await conn.execute(f"ALTER TABLE items ADD COLUMN {name} {spec}")
+            if "summary_degraded_reason" not in item_cols:
+                await conn.execute(
+                    "UPDATE items SET summary_degraded_reason=degraded_reason "
+                    "WHERE degraded_reason='llm_json_fallback'"
+                )
             if "canonical_url" not in item_cols:
                 await conn.execute("ALTER TABLE items ADD COLUMN canonical_url TEXT")
             if "remind_at" not in item_cols:

@@ -26,6 +26,8 @@ _UNSET = object()
 
 _LIST_ITEM_COLS = (
     "i.id, i.connector, i.source_type, i.status, i.degraded_reason, i.error_message, "
+    "i.summary_degraded_reason, i.audit_status, i.audit_attempts, i.audit_next_retry_at, "
+    "i.audit_error, i.audit_input_fingerprint, "
     "i.raw_url, i.canonical_url, i.user_note, i.thumb_path, i.parsed_title, "
     "i.summary_tldr, i.category, i.tags_json, i.is_read, i.is_starred, i.is_archived, "
     "i.remind_at, i.last_reviewed_at, i.review_count, i.has_snapshot, "
@@ -269,6 +271,12 @@ def _row_base_item_kwargs(
     return {
         "id": row["id"], "connector": row["connector"], "source_type": row["source_type"],
         "status": row["status"], "degraded_reason": row["degraded_reason"],
+        "summary_degraded_reason": row["summary_degraded_reason"] if "summary_degraded_reason" in keys else None,
+        "audit_status": row["audit_status"] if "audit_status" in keys else None,
+        "audit_attempts": int(row["audit_attempts"] or 0) if "audit_attempts" in keys else 0,
+        "audit_next_retry_at": row["audit_next_retry_at"] if "audit_next_retry_at" in keys else None,
+        "audit_error": row["audit_error"] if "audit_error" in keys else None,
+        "audit_input_fingerprint": row["audit_input_fingerprint"] if "audit_input_fingerprint" in keys else None,
         "error_message": row["error_message"], "raw_url": row["raw_url"],
         "canonical_url": row["canonical_url"] if "canonical_url" in keys else None,
         "user_note": row["user_note"], "thumb_path": row["thumb_path"],

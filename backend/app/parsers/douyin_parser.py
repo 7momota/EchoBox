@@ -35,7 +35,7 @@ from app.parsers.media_utils import (
     download_and_store_article_images,
     normalize_image_url,
 )
-from app.parsers.snapshot_utils import save_offline_snapshot
+from app.parsers.snapshot_utils import run_media_writer, save_offline_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -477,7 +477,7 @@ class DouyinParser(BaseParser):
             interval = max(1, int(bt.get("interval") or 1))
             img_num = int(bt.get("img_num") or 0)
             timestamps = [i * interval for i in range(img_num)] if (img_num > 0 and not partial_failure) else []
-            return await asyncio.to_thread(
+            return await run_media_writer(
                 compose_videoshot_sheets,
                 sheet_bytes,
                 int(bt["img_x_len"]),
